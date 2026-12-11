@@ -112,7 +112,17 @@ struct AnalysisTimingStats {
     double preprocessMs{0.0};
     double parseAndFileRulesMs{0.0};
     double standardRulesMs{0.0};
+    double standardRtlIrBuildMs{0.0};
+    double standardRtlIrRulesMs{0.0};
     double yosysMs{0.0};
+    double yosysPrepareMs{0.0};
+    double yosysProcessMs{0.0};
+    double yosysReadJsonMs{0.0};
+    double yosysParseJsonMs{0.0};
+    double yosysNetlistMs{0.0};
+    double yosysCleanupMs{0.0};
+    std::size_t yosysJsonBytes{0};
+    bool yosysCacheHit{false};
     double totalMs{0.0};
 };
 

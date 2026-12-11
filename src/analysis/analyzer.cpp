@@ -1871,6 +1871,14 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         const auto tYosysStart = Clock::now();
         const auto yosysReport = runYosysNetlistEnhancement(sources, options_, combined);
         combined.timings.yosysMs = elapsedMs(tYosysStart, Clock::now());
+        combined.timings.yosysPrepareMs = yosysReport.prepareMs;
+        combined.timings.yosysProcessMs = yosysReport.processMs;
+        combined.timings.yosysReadJsonMs = yosysReport.readJsonMs;
+        combined.timings.yosysParseJsonMs = yosysReport.parseJsonMs;
+        combined.timings.yosysNetlistMs = yosysReport.netlistMs;
+        combined.timings.yosysCleanupMs = yosysReport.cleanupMs;
+        combined.timings.yosysJsonBytes = yosysReport.jsonBytes;
+        combined.timings.yosysCacheHit = yosysReport.cacheHit;
         combined.yosysBackendExecuted = yosysReport.executed;
         combined.yosysBackendStatus = yosysReport.statusMessage;
     }

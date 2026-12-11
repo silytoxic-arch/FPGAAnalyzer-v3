@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -120,7 +121,7 @@ void hashHeaderAndKeywordPolicies(std::uint64_t& h, const AnalysisOptions& optio
 
 struct CacheEntry {
     std::uint64_t key{0};
-    CachedFileAnalysis data;
+    std::shared_ptr<const CachedFileAnalysis> data;
 };
 
 struct CacheStorage {
@@ -404,20 +405,28 @@ IncrementalAnalysisCache& IncrementalAnalysisCache::global() {
 
 std::optional<CachedFileAnalysis> IncrementalAnalysisCache::lookup(
     const std::filesystem::path& file, std::uint64_t key) const {
-    auto& st = storage();
-    std::lock_guard lock(st.mutex);
-    const auto it = st.entries.find(core::pathToGenericUtf8(file.lexically_normal()));
-    if (it == st.entries.end() || it->second.key != key) return std::nullopt;
-    return it->second.data;
+    const std::string normKey = core::pathToGenericUtf8(file.lexically_normal());
+    std::shared_ptr<const CachedFileAnalysis> found;
+    {
+        auto& st = storage();
+        std::lock_guard lock(st.mutex);
+        const auto it = st.entries.find(normKey);
+        if (it == st.entries.end() || it->second.key != key) return std::nullopt;
+        found = it->second.data;
+    }
+    if (!found) return std::nullopt;
+    return *found;
 }
 
 void IncrementalAnalysisCache::store(
     const std::filesystem::path& file, std::uint64_t key,
     const CachedFileAnalysis& entry) {
+    const std::string normKey = core::pathToGenericUtf8(file.lexically_normal());
+    auto owned = std::make_shared<CachedFileAnalysis>(entry);
     auto& st = storage();
     std::lock_guard lock(st.mutex);
     if (st.entries.size() > 2048) st.entries.clear();
-    st.entries[core::pathToGenericUtf8(file.lexically_normal())] = CacheEntry{key, entry};
+    st.entries[normKey] = CacheEntry{key, std::move(owned)};
 }
 
 void IncrementalAnalysisCache::clear() {

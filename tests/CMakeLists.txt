@@ -625,3 +625,7 @@ add_test(NAME p0_review_regression_unit COMMAND fpga_p0_review_regression_tests)
 add_executable(fpga_industrial_gjb_accuracy_tests industrial_gjb_accuracy_tests.cpp)
 target_link_libraries(fpga_industrial_gjb_accuracy_tests PRIVATE fpga_core fpga_build_options)
 add_test(NAME industrial_gjb_accuracy_unit COMMAND fpga_industrial_gjb_accuracy_tests)
+
+add_executable(fpga_v3_rust_kernel_tests v3_rust_kernel_tests.cpp)
+target_link_libraries(fpga_v3_rust_kernel_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME v3_rust_kernel_unit COMMAND fpga_v3_rust_kernel_tests)

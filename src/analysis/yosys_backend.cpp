@@ -8,11 +8,14 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -488,11 +491,19 @@ findYosysExecutable(const std::optional<std::filesystem::path>& hint) {
 YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                                     const AnalysisOptions& options,
                                     AnalysisResult& result) {
+    using Clock = std::chrono::steady_clock;
+    auto elapsedMs = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
     YosysBackendReport report;
     report.available = true;
+    report.jsonBytes = rtlilJson.size();
 
+    const auto tParseStart = Clock::now();
     JsonParser parser(rtlilJson);
     const auto rootOpt = parser.parse();
+    const auto tParseEnd = Clock::now();
+    report.parseJsonMs = elapsedMs(tParseStart, tParseEnd);
     if (!rootOpt || !rootOpt->isObject()) {
         report.statusMessage = "RTLIL JSON 解析失败";
         return report;
@@ -505,6 +516,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     }
 
     report.executed = true;
+    const auto tNetlistStart = Clock::now();
 
     static const std::unordered_set<std::string_view> kLatchCells{
         "$dlatch", "$adlatch", "$dlatchsr", "$sr"
@@ -575,7 +587,10 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
         ParsedSrcLoc firstSyncLoc = modLoc;
         bool polarityConflictReported = false;
 
-        // Bit-level graphs for combinational loop & multi-driver checks
+        // Bit-level bipartite graph for combinational loop & multi-driver checks:
+        // Positive IDs are Yosys net bits; negative IDs (-1, -2, ...) are virtual cell
+        // junction nodes so wide cells ($pmux/$mux/$add) emit O(O + I) edges instead of
+        // O(O * I) Cartesian bit-to-bit edges while preserving exact cycle reachability.
         struct DriverSite {
             std::string cellName;
             std::string cellType;
@@ -584,6 +599,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
         std::unordered_map<std::int64_t, std::vector<DriverSite>> bitDrivers;
         std::unordered_map<std::int64_t, std::vector<std::int64_t>> combAdj;
         std::unordered_map<std::int64_t, ParsedSrcLoc> bitLoc;
+        std::int64_t nextVirtualCellNode = -1;
 
         for (const auto& [cellName, cellVal] : *cellsObj) {
             if (!cellVal.isObject()) continue;
@@ -748,10 +764,16 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                         bitLoc.try_emplace(ob, cellLoc);
                     }
                 }
-                if (!kSeqBoundaryCells.contains(cellType)) {
-                    for (const auto ob : outBits) {
-                        auto& deps = combAdj[ob];
-                        for (const auto ib : inBits) deps.push_back(ib);
+                if (!kSeqBoundaryCells.contains(cellType) && !outBits.empty() && !inBits.empty()) {
+                    if (outBits.size() == 1) {
+                        auto& deps = combAdj[outBits[0]];
+                        deps.insert(deps.end(), inBits.begin(), inBits.end());
+                    } else {
+                        const std::int64_t cellNode = nextVirtualCellNode--;
+                        for (const auto ob : outBits) {
+                            combAdj[ob].push_back(cellNode);
+                        }
+                        combAdj[cellNode] = std::move(inBits);
                     }
                 }
             }
@@ -802,10 +824,11 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                     const int c = color[nxt];
                     if (c == 1) {
                         loopReported = true;
-                        const auto nameIt = bitToSignalName.find(nxt);
+                        const std::int64_t reportBit = (nxt >= 0) ? nxt : node;
+                        const auto nameIt = bitToSignalName.find(reportBit);
                         const std::string sig = (nameIt != bitToSignalName.end())
-                            ? nameIt->second : ("net#" + std::to_string(nxt));
-                        const auto locIt = bitLoc.find(nxt);
+                            ? nameIt->second : ("net#" + std::to_string(reportBit));
+                        const auto locIt = bitLoc.find(reportBit);
                         const ParsedSrcLoc loc = (locIt != bitLoc.end()) ? locIt->second : modLoc;
                         if (addNetlistViolation(result, options, "GJB10157.7.2.2", "RTL-COMBINATIONAL-LOOP",
                                 Severity::Error,
@@ -829,6 +852,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     }
 
     report.netlistFindingsAdded = added;
+    report.netlistMs = elapsedMs(tNetlistStart, Clock::now());
     report.statusMessage = "RTLIL 综合细化校验完成：细化模块 " +
         std::to_string(report.modulesElaborated) + " 个，黑盒 " +
         std::to_string(report.blackboxModules) + " 个，补充检出 " +
@@ -839,6 +863,11 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
 YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> sources,
                                               const AnalysisOptions& options,
                                               AnalysisResult& result) {
+    using Clock = std::chrono::steady_clock;
+    auto elapsedMs = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto tPrepStart = Clock::now();
     YosysBackendReport report;
     const auto exe = findYosysExecutable(options.yosysPath);
     if (!exe) {
@@ -863,7 +892,96 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         return report;
     }
 
+    // Content-addressed in-memory cache for elaborated Yosys RTLIL JSON (keyed on
+    // executable identity, compile flags, top module, every Verilog source content,
+    // and every resolved include file content) so rule-config tweaks or re-runs skip
+    // spawning external Yosys while any source/header edit invalidates immediately.
+    constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
+    constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
+    auto hashStr = [&](std::uint64_t& h, std::string_view sv) {
+        for (const unsigned char c : sv) {
+            h ^= c;
+            h *= kFnvPrime;
+        }
+        h ^= 0xffU;
+        h *= kFnvPrime;
+    };
+    auto hashNum = [&](std::uint64_t& h, std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (i * 8)) & 0xffU;
+            h *= kFnvPrime;
+        }
+    };
     std::error_code ec;
+    std::uint64_t yosysKey = kFnvOffset;
+    bool cacheKeyValid = true;
+    hashStr(yosysKey, report.executablePath);
+    if (const auto exeSize = std::filesystem::file_size(*exe, ec); !ec) {
+        hashNum(yosysKey, static_cast<std::uint64_t>(exeSize));
+    } else {
+        ec.clear();
+    }
+    if (const auto exeMtime = std::filesystem::last_write_time(*exe, ec); !ec) {
+        hashNum(yosysKey, static_cast<std::uint64_t>(exeMtime.time_since_epoch().count()));
+    } else {
+        ec.clear();
+    }
+    hashStr(yosysKey, options.topModule.value_or(""));
+    hashNum(yosysKey, static_cast<std::uint64_t>(options.defines.size()));
+    for (const auto& def : options.defines) hashStr(yosysKey, def);
+    hashNum(yosysKey, static_cast<std::uint64_t>(options.includeDirectories.size()));
+    for (const auto& inc : options.includeDirectories) hashStr(yosysKey, core::pathToGenericUtf8(inc));
+    for (const auto& s : sources) {
+        if (s.language() != core::HdlLanguage::Verilog &&
+            s.language() != core::HdlLanguage::SystemVerilog) continue;
+        if (!std::filesystem::is_regular_file(s.path(), ec)) {
+            ec.clear();
+            continue;
+        }
+        hashStr(yosysKey, core::pathToGenericUtf8(s.path().lexically_normal()));
+        hashNum(yosysKey, static_cast<std::uint64_t>(s.content().size()));
+        hashStr(yosysKey, s.content());
+    }
+    hashNum(yosysKey, static_cast<std::uint64_t>(result.resolvedIncludes.size()));
+    for (const auto& incPath : result.resolvedIncludes) {
+        hashStr(yosysKey, core::pathToGenericUtf8(incPath.lexically_normal()));
+        std::ifstream inf(incPath, std::ios::binary);
+        if (!inf) {
+            cacheKeyValid = false;
+            break;
+        }
+        char buf[8192];
+        while (inf) {
+            inf.read(buf, sizeof(buf));
+            const auto got = inf.gcount();
+            if (got > 0) hashStr(yosysKey, std::string_view(buf, static_cast<std::size_t>(got)));
+        }
+    }
+
+    struct YosysJsonCache {
+        std::mutex mu;
+        std::unordered_map<std::uint64_t, std::shared_ptr<const std::string>> entries;
+    };
+    static YosysJsonCache sYosysCache;
+
+    if (cacheKeyValid) {
+        std::shared_ptr<const std::string> cachedJson;
+        {
+            std::lock_guard lock(sYosysCache.mu);
+            if (const auto it = sYosysCache.entries.find(yosysKey); it != sYosysCache.entries.end()) {
+                cachedJson = it->second;
+            }
+        }
+        if (cachedJson && !cachedJson->empty()) {
+            const double prepareMs = elapsedMs(tPrepStart, Clock::now());
+            auto analyzed = analyzeRtlilJson(*cachedJson, options, result);
+            analyzed.executablePath = report.executablePath;
+            analyzed.prepareMs = prepareMs;
+            analyzed.cacheHit = true;
+            return analyzed;
+        }
+    }
+
     const auto tempRoot = std::filesystem::temp_directory_path(ec) /
         ("fpga_analyzer_rtlil_" + std::to_string(std::hash<std::string>{}(core::pathToGenericUtf8(verilogFiles.front()))));
     std::filesystem::create_directories(tempRoot, ec);
@@ -906,30 +1024,61 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
            << "opt_clean\n"
            << "write_json " << yosysQuote(core::pathToGenericUtf8(jsonPath)) << "\n";
     }
+    const auto tPrepEnd = Clock::now();
+    const double prepareMs = elapsedMs(tPrepStart, tPrepEnd);
 
     const std::string cmd = shellQuote(core::pathToUtf8(*exe)) + " -q -s " +
         shellQuote(core::pathToUtf8(scriptPath)) + " > " + shellQuote(core::pathToUtf8(logPath)) + " 2>&1";
+    const auto tProcStart = Clock::now();
 #ifdef _WIN32
     const int rc = _wsystem(core::utf8ToWide("\"" + cmd + "\"").c_str());
 #else
     const int rc = std::system(cmd.c_str());
 #endif
+    const auto tProcEnd = Clock::now();
+    const double processMs = elapsedMs(tProcStart, tProcEnd);
 
+    const auto tReadStart = Clock::now();
     std::string jsonText;
     if (rc == 0 && std::filesystem::is_regular_file(jsonPath, ec)) {
-        std::ifstream jf(jsonPath, std::ios::binary);
-        std::ostringstream buf;
-        buf << jf.rdbuf();
-        jsonText = buf.str();
+        std::ifstream jf(jsonPath, std::ios::binary | std::ios::ate);
+        if (jf) {
+            const auto sz = jf.tellg();
+            if (sz > 0) {
+                jsonText.resize(static_cast<std::size_t>(sz));
+                jf.seekg(0, std::ios::beg);
+                jf.read(jsonText.data(), sz);
+            }
+        }
     }
+    const auto tReadEnd = Clock::now();
+    const double readJsonMs = elapsedMs(tReadStart, tReadEnd);
+
+    const auto tCleanStart = Clock::now();
     std::filesystem::remove_all(tempRoot, ec);
+    const auto tCleanEnd = Clock::now();
+    const double cleanupMs = elapsedMs(tCleanStart, tCleanEnd);
 
     if (jsonText.empty()) {
+        report.prepareMs = prepareMs;
+        report.processMs = processMs;
+        report.readJsonMs = readJsonMs;
+        report.cleanupMs = cleanupMs;
         report.statusMessage = "Yosys 细化未生成 RTLIL 网表（已保留内置 C++20 引擎完整结果）";
         return report;
     }
+    if (cacheKeyValid) {
+        auto payload = std::make_shared<std::string>(jsonText);
+        std::lock_guard lock(sYosysCache.mu);
+        if (sYosysCache.entries.size() >= 16) sYosysCache.entries.clear();
+        sYosysCache.entries[yosysKey] = std::move(payload);
+    }
     auto analyzed = analyzeRtlilJson(jsonText, options, result);
     analyzed.executablePath = report.executablePath;
+    analyzed.prepareMs = prepareMs;
+    analyzed.processMs = processMs;
+    analyzed.readJsonMs = readJsonMs;
+    analyzed.cleanupMs = cleanupMs;
     return analyzed;
 }
 

@@ -2,6 +2,7 @@
 build/
 releases/
 out/
+rust/target/
 
 # OS & editor junk
 .DS_Store

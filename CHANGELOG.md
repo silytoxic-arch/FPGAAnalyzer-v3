@@ -1,6 +1,32 @@
 # 修改日志（CHANGELOG）
 
-本文档记录 **FPGA HDL Static Analyzer V3** 独立演进分支的全部界面重构、图标设计与工程发布变更（与 `FPGAAnalyzer-v2` 仓库及目录完全隔离，互不覆盖）。
+本文档记录 **FPGA HDL Static Analyzer V3** 独立演进分支的全部界面重构、图标设计、Rust 混合内核升级与工程发布变更（与 `FPGAAnalyzer-v2` 仓库及目录完全隔离，互不覆盖）。
+
+---
+
+## [3.1.0] - 2026-12-11
+
+### 🦀 C++20 / Qt6 + Rust 混合分析内核（第一阶段落地）
+- **Rust 静态库基础设施**：新增独立 Cargo 工作空间 [rust/Cargo.toml](rust/Cargo.toml)（含锁定依赖 [rust/Cargo.lock](rust/Cargo.lock)）：
+  - `crates/fpga_json`：基于 `serde` + `serde_json` 的严格 RFC 8259 JSON 解析内核；
+  - `crates/fpga_ffi`：`staticlib` + `#[repr(C)]` 纯 C ABI v1 接口（`fpga_rust_abi_version()`、全入口 `catch_unwind` 防 panic 跨界、配套释放函数）与 C++ RAII 封装 [fpga_rust_ffi.h](src/rust_bridge/fpga_rust_ffi.h)。
+- **CMake 无缝集成**：[CMakeLists.txt](CMakeLists.txt) 新增 `FPGA_ENABLE_RUST=ON` 选项，自动拉起 `cargo build --release --locked` 生成静态库并静态链接进 `fpga_core`（macOS `.app` 保持零外部非系统 dylib 依赖，同时预置 Windows MSVC 系统库链接配置），并注册 `rust_workspace_unit` 至 CTest。
+- **渐进式 JSON 迁移与缺陷根治**：
+  - [report_diff.cpp](src/analysis/report_diff.cpp)：由 Rust `serde_json` 接管历史报告解析，彻底修复 `\uXXXX` Unicode 转义被替换为 `?` 导致 `--compare-report --fail-on-regression` 误报回归的真实缺陷；
+  - [ruleset_io.cpp](src/analysis/ruleset_io.cpp)：由 Rust `serde_json` 接管 JSON 规则集解析，彻底摆脱基于字符串查找的格式脆弱性，兼容任意缩进/换行与 Unicode 转义。
+
+### ⚡ 细粒度性能观测与高性价比 C++ 算法优化
+- **全流程分阶段计时**：在 [analyzer.h](src/analysis/analyzer.h)、[yosys_backend.cpp](src/analysis/yosys_backend.cpp)、[standard_evaluator.cpp](src/analysis/standard_evaluator.cpp) 与 [report_writer.cpp](src/report/report_writer.cpp) 中新增 `standardRtlIrBuild`、`standardRtlIrRules` 及 Yosys 6 项细分计时（`yosysPrepare` / `yosysProcess` / `yosysReadJson` / `yosysParseJson` / `yosysNetlist` / `yosysCleanup` / `yosysJsonBytes` / `yosysCacheHit`）。
+- **Yosys 网表组合环路图 12.1× 提速**：在 [yosys_backend.cpp](src/analysis/yosys_backend.cpp) 中以虚拟单元汇聚节点（二部图）替代宽位宽单元的 `O(O × I)` 笛卡尔位级边爆炸，真实 23 文件工程下 `yosysNetlist` 从 **116.48 ms → 9.65 ms**（整包冷分析总耗时 **419.18 ms → 310.06 ms**，-26.0%，检出 1,921 项问题 100% 一致）。
+- **Yosys RTLIL 内容寻址内存缓存**：按 Yosys 可执行文件、宏/包含路径、顶层名、全部 Verilog 源码与递归头文件内容指纹缓存细化网表，规则调整或重复分析零进程启动开销，修改任意源码/嵌套头文件即时失效。
+- **RTL IR 与并发优化**：
+  - [rtl_ir.cpp](src/analysis/rtl_ir.cpp)：为参数化模块建立 `targetKey → InstSpecialization` 反向索引，消除 `O(参数化模块 × 总实例数)` 嵌套全表扫描；
+  - [semantic_analyzer.cpp](src/parser/semantic_analyzer.cpp)：VHDL 实体泛型分析改用 `std::shared_ptr<const std::vector<HdlToken>>` 零拷贝共享视图；
+  - [analysis_cache.cpp](src/analysis/analysis_cache.cpp)：内存缓存改存 `std::shared_ptr<const CachedFileAnalysis>`，将大对象拷贝移出互斥锁临界区。
+
+### ✅ 验证记录（macOS ARM64）
+- 新增 [tests/v3_rust_kernel_tests.cpp](tests/v3_rust_kernel_tests.cpp) 与 Cargo 单元测试（总计 **157 / 157** 项 CTest）。
+- Windows x64 构建待 macOS 版本稳定验收后推送触发。
 
 ---
 

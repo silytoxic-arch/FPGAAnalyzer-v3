@@ -1,0 +1,11 @@
+[package]
+name = "fpga_ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "fpga_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+fpga_json = { path = "../fpga_json" }

@@ -1,6 +1,6 @@
 # macOS 与 Windows 1:1 一致性验收清单
 
-> 适用版本：`FPGA HDL Static Analyzer v3.0.0`
+> 适用版本：`FPGA HDL Static Analyzer v3.1.0`
 > 验收目标：验证 Windows x64 原生版本与 macOS 原版在界面像素级表现、功能逻辑、快捷键、报告导出、CLI 行为及异常边界上保持 100% 一致。
 
 ---
@@ -10,7 +10,7 @@
 - [ ] **干净构建**：在 Windows 10/11 x64（VS 2022 + CMake 3.24+ + Qt 6.8.3 MSVC x64）执行 `.\scripts\package_windows.ps1 -QtRoot <QtPath>` 零报错通过。
 - [ ] **全部 CTest 回归**：`ctest --preset windows-release` 全部 155 项测试（含核心、CLI、Python DOCX 编码回归及 Qt 离屏 GUI 冒烟测试）100% 通过。
 - [ ] **打包校验**：`scripts/verify_windows_bundle.py` 通过并输出 `构建信息.json`，确认 `fpga_analyzer.exe`、`fpga_analyzer_cli.exe`、`Qt6*.dll`、`platforms/qwindows.dll`、`qt.conf`、`translations/qtbase_zh_CN.qm` 完整。
-- [ ] **图标与元信息**：Windows 文件资源管理器中 `fpga_analyzer.exe` 显示高清品牌图标（16~256px）；右键“属性 → 详细信息”显示版本号 `3.0.0.0` 与产品名称 `FPGA HDL Static Analyzer`。
+- [ ] **图标与元信息**：Windows 文件资源管理器中 `fpga_analyzer.exe` 显示高清品牌图标（16~256px）；右键“属性 → 详细信息”显示版本号 `3.1.0.0` 与产品名称 `FPGA HDL Static Analyzer`。
 - [ ] **无 Qt 环境独立运行**：在未安装 Qt SDK 与 Visual Studio 的干净 Windows 10/11 主机上解压 ZIP 或运行 `Setup.exe` 安装后可正常双击启动。
 - [ ] **高 DPI 清晰度**：在 125% / 150% / 200% 缩放及双屏不同 DPI 拖动下文字与矢量 SVG 清晰无模糊、无裁切。
 

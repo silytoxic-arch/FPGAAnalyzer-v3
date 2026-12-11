@@ -491,7 +491,17 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
              << ",\"timingsMs\":{\"preprocess\":" << result.timings.preprocessMs
              << ",\"parseAndFileRules\":" << result.timings.parseAndFileRulesMs
              << ",\"standardRules\":" << result.timings.standardRulesMs
+             << ",\"standardRtlIrBuild\":" << result.timings.standardRtlIrBuildMs
+             << ",\"standardRtlIrRules\":" << result.timings.standardRtlIrRulesMs
              << ",\"yosys\":" << result.timings.yosysMs
+             << ",\"yosysPrepare\":" << result.timings.yosysPrepareMs
+             << ",\"yosysProcess\":" << result.timings.yosysProcessMs
+             << ",\"yosysReadJson\":" << result.timings.yosysReadJsonMs
+             << ",\"yosysParseJson\":" << result.timings.yosysParseJsonMs
+             << ",\"yosysNetlist\":" << result.timings.yosysNetlistMs
+             << ",\"yosysCleanup\":" << result.timings.yosysCleanupMs
+             << ",\"yosysJsonBytes\":" << result.timings.yosysJsonBytes
+             << ",\"yosysCacheHit\":" << (result.timings.yosysCacheHit ? "true" : "false")
              << ",\"total\":" << result.timings.totalMs << '}';
         output << tBuf.str();
     }

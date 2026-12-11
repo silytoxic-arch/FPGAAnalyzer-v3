@@ -1,4 +1,4 @@
-# FPGA HDL Static Analyzer (v3.0.0)
+# FPGA HDL Static Analyzer (v3.1.0)
 
 面向 FPGA RTL 工程的工业级跨平台静态编码规范、设计风险与软件度量分析工具，原生支持 **macOS (Apple Silicon)** 与 **Windows 10 / 11 (x64)**，覆盖 **Verilog / SystemVerilog** 与 **VHDL**。
 
@@ -16,7 +16,7 @@
 
 ---
 
-## 核心特性（v3.0.0）
+## 核心特性（v3.1.0）
 
 1. **细化 RTL IR + 内置 Yosys RTLIL 综合细化校验**
    - 递归下降常量求值（`parameter` / `localparam` / `generic` / `` `include `` 宏 / `$clog2` / `**`）、参数化位宽推导、组合逻辑可达图、跨时钟域（CDC/RDC）与两级同步器链路分析、多进程 FSM 转移图与汉明距离检查。
@@ -73,8 +73,8 @@ fpga_analyzer_cli --standard gjb10157 --mandatory-only --compare-report prev.jso
 
 | 文档 | 说明 |
 | :--- | :--- |
-| [**`CHANGELOG.md`**](CHANGELOG.md) | **V3.0.0 版本演进与修改日志** |
-| [**`docs/software_manual.md`**](docs/software_manual.md) | **软件详细说明与完整使用手册（v3.0.0 总览）** |
+| [**`CHANGELOG.md`**](CHANGELOG.md) | **V3.1.0 / V3.0.0 版本演进与修改日志** |
+| [**`docs/software_manual.md`**](docs/software_manual.md) | **软件详细说明与完整使用手册（v3.1.0 总览）** |
 | [`docs/architecture.md`](docs/architecture.md) | 核心分析引擎与模块架构说明 |
 | [`docs/gjb_rule_matrix.md`](docs/gjb_rule_matrix.md) | GJB 10157-2021 / GJB 9765-2020 规则实现矩阵 |
 | [`docs/rules.md`](docs/rules.md) | 全量规则编号、说明与判定边界 |

@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
-project(FPGAAnalyzer VERSION 3.0.0 LANGUAGES CXX)
+project(FPGAAnalyzer VERSION 3.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(FPGA_ANALYZER_BUILD_GUI "Build the Qt desktop application" ON)
+option(FPGA_ENABLE_RUST "Build and link the Rust static analysis kernel (fpga_ffi)" ON)
 include(CTest)
 include(GNUInstallDirs)
 
@@ -63,6 +64,47 @@ target_link_libraries(fpga_core PRIVATE fpga_build_options Threads::Threads)
 if(NOT WIN32)
     find_package(Iconv REQUIRED)
     target_link_libraries(fpga_core PRIVATE Iconv::Iconv)
+endif()
+
+if(FPGA_ENABLE_RUST)
+    find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+    set(FPGA_RUST_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml")
+    set(FPGA_RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
+    if(WIN32)
+        set(FPGA_RUST_LIB_NAME "fpga_ffi.lib")
+    else()
+        set(FPGA_RUST_LIB_NAME "libfpga_ffi.a")
+    endif()
+    set(FPGA_RUST_LIB_PATH "${FPGA_RUST_TARGET_DIR}/release/${FPGA_RUST_LIB_NAME}")
+    file(GLOB_RECURSE FPGA_RUST_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.lock"
+        "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/*.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/*.rs")
+    add_custom_command(
+        OUTPUT "${FPGA_RUST_LIB_PATH}"
+        COMMAND "${CARGO_EXECUTABLE}" build --release --locked
+                --manifest-path "${FPGA_RUST_MANIFEST}"
+                --target-dir "${FPGA_RUST_TARGET_DIR}"
+                --package fpga_ffi
+        DEPENDS ${FPGA_RUST_SOURCES}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
+        COMMENT "Building Rust static analysis kernel (fpga_ffi --release)"
+        VERBATIM)
+    add_custom_target(fpga_rust_kernel_build DEPENDS "${FPGA_RUST_LIB_PATH}")
+    add_library(fpga_rust_kernel STATIC IMPORTED GLOBAL)
+    set_target_properties(fpga_rust_kernel PROPERTIES
+        IMPORTED_LOCATION "${FPGA_RUST_LIB_PATH}")
+    add_dependencies(fpga_rust_kernel fpga_rust_kernel_build)
+    target_compile_definitions(fpga_core PUBLIC FPGA_HAS_RUST_KERNEL=1)
+    target_link_libraries(fpga_core PUBLIC fpga_rust_kernel)
+    if(WIN32)
+        target_link_libraries(fpga_core PUBLIC ws2_32 userenv bcrypt ntdll advapi32)
+    endif()
+    add_test(NAME rust_workspace_unit
+        COMMAND "${CARGO_EXECUTABLE}" test --locked
+                --manifest-path "${FPGA_RUST_MANIFEST}"
+                --target-dir "${FPGA_RUST_TARGET_DIR}")
 endif()
 
 add_executable(fpga_analyzer_cli src/cli/main.cpp src/cli/command_line.cpp)

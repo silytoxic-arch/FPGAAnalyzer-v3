@@ -2,6 +2,9 @@
 
 #include "analysis/standard_profiles.h"
 #include "core/platform_path.h"
+#if defined(FPGA_HAS_RUST_KERNEL)
+#include "rust_bridge/fpga_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -188,6 +191,39 @@ bool parseTomlRuleset(std::string_view content, RulesetProfile& out) {
 }
 
 bool parseJsonRuleset(std::string_view content, RulesetProfile& out) {
+#if defined(FPGA_HAS_RUST_KERNEL)
+    const fpga::rust::RulesetResultPtr raw(fpga_rust_parse_ruleset_json(
+        reinterpret_cast<const std::uint8_t*>(content.data()), content.size()));
+    if (!raw || raw->status != 0) {
+        return false;
+    }
+    if (raw->name && raw->name[0] != '\0') out.name = raw->name;
+    if (raw->standard_id && raw->standard_id[0] != '\0') out.standardId = raw->standard_id;
+    if (raw->mandatory_only != 0) out.mandatoryOnly = true;
+
+    bool foundAny = false;
+    if (raw->rules && raw->rules_len > 0) {
+        for (std::size_t i = 0; i < raw->rules_len; ++i) {
+            const auto& item = raw->rules[i];
+            if (!item.raw_key) continue;
+            if (const auto resolved = resolveCanonicalClauseId(item.raw_key, out.standardId)) {
+                const auto def = findStandardRule(*resolved);
+                RulesetEntry entry{true, def ? def->severity : Severity::Warning};
+                if (item.has_enabled != 0) {
+                    entry.enabled = (item.enabled != 0);
+                }
+                if (item.severity && item.severity[0] != '\0') {
+                    if (const auto parsed = parseSeverityToken(item.severity)) {
+                        entry.severity = *parsed;
+                    }
+                }
+                out.rules[*resolved] = entry;
+                foundAny = true;
+            }
+        }
+    }
+    return foundAny || !out.standardId.empty();
+#else
     // Lightweight key/object scanner matching our JSON export schema
     auto extractStringField = [&](std::string_view block, std::string_view key) -> std::optional<std::string> {
         const std::string pat = "\"" + std::string(key) + "\"";
@@ -244,6 +280,7 @@ bool parseJsonRuleset(std::string_view content, RulesetProfile& out) {
         }
     }
     return foundAny;
+#endif
 }
 
 } // namespace

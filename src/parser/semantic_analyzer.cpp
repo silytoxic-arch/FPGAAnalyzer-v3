@@ -5228,7 +5228,7 @@ void appendVerilogUnusedParameterIssues(
 std::vector<SemanticIssue> analyzeUnusedVhdlGenericsImpl(
     const std::vector<core::SourceFile>& sources) {
     struct IndexedSource {
-        std::vector<HdlToken> tokens;
+        std::shared_ptr<const std::vector<HdlToken>> tokens;
     };
     struct EntityRecord {
         DesignUnitInfo unit;
@@ -5244,7 +5244,7 @@ std::vector<SemanticIssue> analyzeUnusedVhdlGenericsImpl(
     for (const auto& source : sources) {
         if (source.language() != core::HdlLanguage::Vhdl) continue;
         const auto sourceIndex = indexed.size();
-        indexed.push_back({*tokenizeView(source)});
+        indexed.push_back({tokenizeView(source)});
         for (const auto& unit : *parseDesignUnitsView(source)) {
             if (unit.kind == DesignUnitKind::VhdlEntity && !unit.parameters.empty()) {
                 entities[lower(unit.name)].push_back({unit, sourceIndex});
@@ -5256,7 +5256,7 @@ std::vector<SemanticIssue> analyzeUnusedVhdlGenericsImpl(
         if (definitions.size() != 1) continue;
         const auto& definition = definitions.front();
         std::vector<TokenRange> ranges;
-        const auto& entityTokens = indexed[definition.source].tokens;
+        const auto& entityTokens = *indexed[definition.source].tokens;
         for (std::size_t token = 1; token < entityTokens.size(); ++token) {
             if (entityTokens[token].offset != definition.unit.location.byteOffset ||
                 !tokenIs(entityTokens[token - 1], "entity")) continue;
@@ -5272,7 +5272,7 @@ std::vector<SemanticIssue> analyzeUnusedVhdlGenericsImpl(
         }
         bool hasArchitecture = false;
         for (std::size_t sourceIndex = 0; sourceIndex < indexed.size(); ++sourceIndex) {
-            const auto& tokens = indexed[sourceIndex].tokens;
+            const auto& tokens = *indexed[sourceIndex].tokens;
             for (std::size_t token = 0; token + 3 < tokens.size(); ++token) {
                 if (!tokenIs(tokens[token], "architecture") ||
                     !tokenIs(tokens[token + 2], "of") ||
@@ -5297,7 +5297,7 @@ std::vector<SemanticIssue> analyzeUnusedVhdlGenericsImpl(
             const auto name = lower(parameter.name);
             bool used = false;
             for (const auto& range : ranges) {
-                const auto& tokens = indexed[range.source].tokens;
+                const auto& tokens = *indexed[range.source].tokens;
                 for (std::size_t token = range.begin; token < range.end; ++token) {
                     const bool declaration = range.source == definition.source &&
                         declarationOffsets.contains(tokens[token].offset);

@@ -1,9 +1,9 @@
 ; Inno Setup 6 安装脚本 — FPGA HDL Static Analyzer V3 (Windows x64)
 ; 通过 scripts/package_windows.ps1 自动调用，或手动执行：
-;   iscc /DAppVersion=3.0.0 /DSourceDir=..\releases\FPGA-HDL-Static-Analyzer-3.0.0-Windows-x64 /DOutputDir=..\releases installer\fpga_analyzer.iss
+;   iscc /DAppVersion=3.1.0 /DSourceDir=..\releases\FPGA-HDL-Static-Analyzer-3.1.0-Windows-x64 /DOutputDir=..\releases installer\fpga_analyzer.iss
 
 #ifndef AppVersion
-  #define AppVersion "3.0.0"
+  #define AppVersion "3.1.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\releases\FPGA-HDL-Static-Analyzer-" + AppVersion + "-Windows-x64"

@@ -3127,6 +3127,27 @@ void evaluateIndustrialVerilogRules(
     const AnalysisOptions& options,
     AnalysisResult& result,
     const project::ConstraintModel* constraints) {
+    // Pre-build reverse targetKey -> deduplicated parameter override specializations
+    // once in O(total_instances) instead of O(parameterized_units * total_instances).
+    struct InstSpecialization {
+        std::string parentName;
+        std::string instName;
+        std::map<std::string, std::int64_t> overrides;
+    };
+    std::unordered_map<std::string, std::vector<InstSpecialization>> specializationsByTarget;
+    {
+        std::unordered_map<std::string, std::set<std::map<std::string, std::int64_t>>> seenByTarget;
+        for (const auto& other : design.units) {
+            for (const auto& inst : other.instances) {
+                if (inst.paramOverrides.empty()) continue;
+                if (seenByTarget[inst.targetKey].insert(inst.paramOverrides).second) {
+                    specializationsByTarget[inst.targetKey].push_back(
+                        {other.name, inst.name, inst.paramOverrides});
+                }
+            }
+        }
+    }
+
     for (const auto& unit : design.units) {
         if (unit.language != core::HdlLanguage::Verilog &&
             unit.language != core::HdlLanguage::SystemVerilog) continue;
@@ -3261,22 +3282,10 @@ void evaluateIndustrialVerilogRules(
         // 4. GJB10157.9.1.2 (R-10-2): Parameterized assignment width mismatch
         // Supports true cross-module per-instance parameter elaboration!
         if (!unit.constants.empty()) {
-            struct InstSpecialization {
-                std::string parentName;
-                std::string instName;
-                std::map<std::string, std::int64_t> overrides;
-            };
-            std::vector<InstSpecialization> specializations;
-            std::set<std::map<std::string, std::int64_t>> seenOverrideSets;
-            for (const auto& other : design.units) {
-                for (const auto& inst : other.instances) {
-                    if (inst.targetKey == unit.key && !inst.paramOverrides.empty()) {
-                        if (seenOverrideSets.insert(inst.paramOverrides).second) {
-                            specializations.push_back({other.name, inst.name, inst.paramOverrides});
-                        }
-                    }
-                }
-            }
+            static const std::vector<InstSpecialization> kEmptySpecializations;
+            const auto specIt = specializationsByTarget.find(unit.key);
+            const auto& specializations =
+                (specIt != specializationsByTarget.end()) ? specIt->second : kEmptySpecializations;
             auto checkUnitParamAssigns = [&](const UnitIr& targetUnit, const std::string& instContext) {
                 auto checkParamAssign = [&](const AssignmentIr& asg) {
                     if (asg.targetKey.empty() || asg.drivesZ) return;

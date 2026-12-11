@@ -50,6 +50,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cctype>
 #include <cstdint>
 #include <functional>
@@ -6586,7 +6587,11 @@ static void evaluateStandardProfile(AnalysisResult& result,
             irTokens.push_back(standardTokensView(sources[i]));
             irViews.push_back(nullptr);
         }
+        const auto tIrBuildStart = std::chrono::steady_clock::now();
         const auto designIr = ir::buildDesignIr(irSources, irTokens);
+        const auto tIrBuildEnd = std::chrono::steady_clock::now();
+        result.timings.standardRtlIrBuildMs =
+            std::chrono::duration<double, std::milli>(tIrBuildEnd - tIrBuildStart).count();
         project::ConstraintModel constraintModel;
         if (!options.constraintFiles.empty()) {
             constraintModel = project::loadConstraintFiles(options.constraintFiles);
@@ -6596,11 +6601,14 @@ static void evaluateStandardProfile(AnalysisResult& result,
         }
         const auto* constraintsPtr = constraintModel.empty() ? nullptr : &constraintModel;
         const auto firstIrViolation = result.violations.size();
+        const auto tIrRulesStart = std::chrono::steady_clock::now();
         if (profile->id == "GJB10157-2021") {
             ir::evaluateIndustrialVerilogRules(designIr, options, result, constraintsPtr);
         } else if (profile->id == "GJB9765-2020") {
             ir::evaluateIndustrialVhdlRules(designIr, options, result, constraintsPtr);
         }
+        result.timings.standardRtlIrRulesMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tIrRulesStart).count();
         if (profile->id == "GJB10157-2021") {
             for (std::size_t v = firstIrViolation; v < result.violations.size(); ++v) {
                 auto& viol = result.violations[v];
@@ -6850,6 +6858,8 @@ void applyStandardProfile(AnalysisResult& result,std::span<const core::SourceFil
     result.violations=std::move(evaluation.violations);
     result.errors=std::move(evaluation.errors);
     result.standardAssessments=std::move(evaluation.standardAssessments);
+    result.timings.standardRtlIrBuildMs = evaluation.timings.standardRtlIrBuildMs;
+    result.timings.standardRtlIrRulesMs = evaluation.timings.standardRtlIrRulesMs;
     // Preserve cross-module / opposite-edge CDC summaries discovered prior to standard
     // evaluation and merge with IR-level CDC summaries (IR-verified status takes precedence
     // over scalar-only legacy direct-crossing checks).

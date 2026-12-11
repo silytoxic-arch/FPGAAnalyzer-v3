@@ -3,6 +3,9 @@
 #include "analysis/analyzer.h"
 #include "analysis/standard_profiles.h"
 #include "core/platform_path.h"
+#if defined(FPGA_HAS_RUST_KERNEL)
+#include "rust_bridge/fpga_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -14,6 +17,7 @@
 namespace fpga::analysis {
 namespace {
 
+#if !defined(FPGA_HAS_RUST_KERNEL)
 struct JsonCursor {
     std::string_view text;
     std::size_t pos{0};
@@ -100,6 +104,7 @@ struct JsonCursor {
         return true;
     }
 };
+#endif
 
 std::string normalizeFilename(std::string_view p) {
     const auto path = core::pathFromUtf8(p);
@@ -116,6 +121,34 @@ std::string fingerprintOf(std::string_view ruleId, std::string_view file,
 
 PreviousReportLoadResult parsePreviousJsonReportText(std::string_view jsonText) {
     PreviousReportLoadResult out;
+#if defined(FPGA_HAS_RUST_KERNEL)
+    const fpga::rust::ReportResultPtr raw(fpga_rust_parse_previous_report_json(
+        reinterpret_cast<const std::uint8_t*>(jsonText.data()), jsonText.size()));
+    if (!raw) {
+        out.errors.push_back("Rust JSON 解析器返回空结果。");
+        return out;
+    }
+    if (raw->errors && raw->errors_len > 0) {
+        out.errors.reserve(raw->errors_len);
+        for (std::size_t i = 0; i < raw->errors_len; ++i) {
+            out.errors.emplace_back(raw->errors[i] ? raw->errors[i] : "");
+        }
+    }
+    if (raw->violations && raw->violations_len > 0) {
+        out.violations.reserve(raw->violations_len);
+        for (std::size_t i = 0; i < raw->violations_len; ++i) {
+            const auto& v = raw->violations[i];
+            ReportViolationSnapshot snap;
+            snap.ruleId = v.rule_id ? v.rule_id : "";
+            snap.severity = v.severity ? v.severity : "";
+            snap.file = v.file ? v.file : "";
+            snap.line = static_cast<std::size_t>(v.line);
+            snap.message = v.message ? v.message : "";
+            out.violations.push_back(std::move(snap));
+        }
+    }
+    return out;
+#else
     JsonCursor cur{jsonText, 0};
     if (!cur.consume('{')) {
         out.errors.push_back("对比报告不是有效的 JSON 对象。");
@@ -182,6 +215,7 @@ PreviousReportLoadResult parsePreviousJsonReportText(std::string_view jsonText) 
         }
     }
     return out;
+#endif
 }
 
 PreviousReportLoadResult loadPreviousJsonReport(const std::filesystem::path& path) {
