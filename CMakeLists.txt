@@ -101,7 +101,7 @@ if(FPGA_ENABLE_RUST)
     target_compile_definitions(fpga_core PUBLIC FPGA_HAS_RUST_KERNEL=1)
     target_link_libraries(fpga_core PUBLIC fpga_rust_kernel)
     if(WIN32)
-        target_link_libraries(fpga_core PUBLIC ws2_32 userenv bcrypt ntdll advapi32)
+        target_link_libraries(fpga_core PUBLIC ws2_32 userenv bcrypt ntdll advapi32 synchronization)
     endif()
     add_test(NAME rust_workspace_unit
         COMMAND "${CARGO_EXECUTABLE}" test --locked
