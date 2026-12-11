@@ -1,11 +1,20 @@
-name: Windows Release Build & Package
+name: Release Build & Package (Windows x64)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
+    tags: [ 'v*' ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '可选：填写版本标签（如 v3.1.0）以同步发布到 GitHub Releases，留空则仅构建工件'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
 
 jobs:
   build-windows-x64:
@@ -13,6 +22,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
 
       - name: Install Qt 6.8.3 (MSVC 2022 x64)
         id: install-qt
@@ -39,3 +54,16 @@ jobs:
             releases/FPGA-HDL-Static-Analyzer-*-Windows-x64-Setup.exe
             releases/FPGA-HDL-Static-Analyzer-*-Windows-x64-Setup.exe.sha256
           if-no-files-found: error
+
+      - name: Publish to GitHub Releases (on v* tag or manual release_tag)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: FPGA HDL Static Analyzer ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          generate_release_notes: true
+          files: |
+            releases/FPGA-HDL-Static-Analyzer-*-Windows-x64.zip
+            releases/FPGA-HDL-Static-Analyzer-*-Windows-x64.zip.sha256
+            releases/FPGA-HDL-Static-Analyzer-*-Windows-x64-Setup.exe
+            releases/FPGA-HDL-Static-Analyzer-*-Windows-x64-Setup.exe.sha256

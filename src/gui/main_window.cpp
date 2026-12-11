@@ -3519,16 +3519,17 @@ void MainWindow::showExportResultDialog(bool success, const QString& format,
     }
     btnRow->addStretch(1);
     auto* okBtn = new QPushButton(tr("确定"), dlg);
-    okBtn->setObjectName(QStringLiteral("exportResultOkBtn"));
-    okBtn->setProperty("primary", true);
-    okBtn->setMinimumWidth(84);
+    okBtn->setObjectName(QStringLiteral("primary"));
+    okBtn->setMinimumWidth(88);
     okBtn->setDefault(true);
+    okBtn->setAutoDefault(true);
     connect(okBtn, &QPushButton::clicked, dlg, &QDialog::accept);
     btnRow->addWidget(okBtn);
     root->addLayout(btnRow);
 
     dlg->adjustSize();
     dlg->open();
+    okBtn->setFocus();
     applyNativeWindowTheme(dlg, dark);
 }
 

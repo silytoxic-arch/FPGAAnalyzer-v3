@@ -4,6 +4,7 @@
 #include "analysis/ruleset_io.h"
 #include "analysis/verilog_header_policy.h"
 #include "analysis/yosys_backend.h"
+#include "core/platform_path.h"
 #if defined(FPGA_HAS_RUST_KERNEL)
 #include "rust_bridge/fpga_rust_ffi.h"
 #endif
@@ -73,7 +74,7 @@ void testRustAbiAndUnicodeReportDiff() {
     fpga::analysis::Violation v;
     v.ruleId = "A-1-1";
     v.severity = fpga::analysis::Severity::Info;
-    v.file = std::filesystem::path("rtl/时钟模块.v");
+    v.file = fpga::core::pathFromUtf8("rtl/时钟模块.v");
     v.line = 1;
     v.message = "建议采用标准文件头。";
     current.violations.push_back(v);

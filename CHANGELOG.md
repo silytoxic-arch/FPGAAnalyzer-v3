@@ -37,6 +37,13 @@
   - 成功态展示绿色矢量对勾徽章、文件类型、导出条目数、文件大小、可复制保存路径，并提供一键「打开所在目录」与「打开文件」；失败态展示红色警告徽章、目标路径与具体失败原因（含 Word 占用提示）。
 - **分析引擎算法速赢**：优化 Yosys 网表组合环路图构建为虚拟单元节点二分图（消除宽位 `$pmux`/`$mux` 的 `O(O×I)` 笛卡尔边爆炸，`yosysNetlist` 耗时由 116.5 ms 降至 9.7 ms），新增 RTL IR 参数化实例反向索引、VHDL Token 零拷贝、增量缓存无锁复制与 Yosys 内容寻址内存缓存。
 
+### 🎨 完整继承 V3.0.0（`release/3.0.0`）最新桌面界面改进
+- 同步合并 `release/3.0.0` 分支（`7d8ed08`）全部桌面 UI 优化：消除 Windows 端菜单与下拉弹层圆角叠加方角问题、新增 V3 原生风格导出结果对话框（主按钮蓝色实心胶囊与默认焦点），并在 `3.1.0` 完整继承。
+
+### 📦 版本分支化管理与 GitHub Releases 自动发布
+- 仓库采用多版本分支管理：`main`（主干最新）、`release/3.0.0`（V3.0.0 稳定分支）、`release/3.1.0`（V3.1.0 稳定分支）。
+- 升级 [.github/workflows/windows-build.yml](.github/workflows/windows-build.yml)：支持 `main` 与 `release/**` 分支构建，并在推送 `v*` 标签或手动指定 `release_tag` 时自动构建并发布安装包至 GitHub **Releases** 页面。
+
 ### ✅ 验证记录（macOS ARM64）
 - 新增 [tests/v3_rust_kernel_tests.cpp](tests/v3_rust_kernel_tests.cpp) 与 Cargo 单元测试（总计 **157 / 157** 项 CTest）。
 - Windows x64 构建待 macOS 版本稳定验收后推送触发。
