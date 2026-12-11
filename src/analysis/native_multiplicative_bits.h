@@ -1,9 +1,13 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <vector>
+#if defined(FPGA_HAS_RUST_KERNEL)
+#include "rust_bridge/fpga_rust_ffi.h"
+#endif
 
 namespace fpga::analysis::detail {
 // Bounded constant-value counterpart of native $mul/$div/$mod. Callers must
@@ -15,6 +19,25 @@ inline std::optional<std::vector<std::int64_t>> nativeMultiplicativeBits(
     const auto width=left.size();
     if(!width||width>4096||right.size()!=width||
        (operation!='*'&&operation!='/'&&operation!='%'))return {};
+#if defined(FPGA_HAS_RUST_KERNEL)
+    std::array<std::uint8_t, 4096> lhsBuf{};
+    std::array<std::uint8_t, 4096> rhsBuf{};
+    std::array<std::uint8_t, 4096> outBuf{};
+    for(std::size_t i=0;i<width;++i) {
+        if(left[i]<0||left[i]>4||right[i]<0||right[i]>4) return {};
+        lhsBuf[i]=static_cast<std::uint8_t>(left[i]);
+        rhsBuf[i]=static_cast<std::uint8_t>(right[i]);
+    }
+    if(fpga_rust_eval_mul_bits(lhsBuf.data(), rhsBuf.data(), width,
+                               static_cast<std::uint8_t>(operation),
+                               sign ? std::uint8_t{1} : std::uint8_t{0},
+                               outBuf.data()) == 0) {
+        return {};
+    }
+    Bits result(width, 0);
+    for(std::size_t i=0;i<width;++i) result[i]=static_cast<std::int64_t>(outBuf[i]);
+    return result;
+#else
     const auto invalid=[](auto state){return state<0||state>4;};
     if(std::any_of(left.begin(),left.end(),invalid)||std::any_of(right.begin(),right.end(),invalid))return {};
     const auto unknown=[](auto state){return state>1;};
@@ -69,5 +92,6 @@ inline std::optional<std::vector<std::int64_t>> nativeMultiplicativeBits(
     }
     if(negativeA!=negativeB)negate(result);
     return result;
+#endif
 }
 }

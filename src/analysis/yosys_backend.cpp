@@ -3,6 +3,9 @@
 #include "analysis/rule_catalog.h"
 #include "analysis/standard_profiles.h"
 #include "core/platform_path.h"
+#if defined(FPGA_HAS_RUST_KERNEL)
+#include "rust_bridge/fpga_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -38,6 +41,7 @@
 namespace fpga::analysis {
 namespace {
 
+#if !defined(FPGA_HAS_RUST_KERNEL)
 // ============================================================================
 // Lightweight Zero-Dependency Recursive-Descent JSON Parser (for RTLIL JSON)
 // ============================================================================
@@ -206,6 +210,7 @@ private:
     std::string_view in_;
     std::size_t pos_{0};
 };
+#endif
 
 // ============================================================================
 // RTLIL Helpers
@@ -217,6 +222,7 @@ struct ParsedSrcLoc {
     std::size_t column{1};
 };
 
+#if !defined(FPGA_HAS_RUST_KERNEL)
 // Parse Yosys `src` attribute like "rtl/top.v:42.5-45.8" or "a.v:10|b.v:20".
 ParsedSrcLoc parseYosysSrc(std::string_view src) {
     ParsedSrcLoc out;
@@ -277,6 +283,7 @@ bool isBlackboxAttr(const JsonValue* attrs) {
     if (const auto i = parseRtlilParamInt(*bb)) return *i != 0;
     return false;
 }
+#endif
 
 bool isDisabledRule(const AnalysisOptions& options, std::string_view ruleId) {
     const auto pubId = standardRuleDisplayId(ruleId);
@@ -491,13 +498,64 @@ findYosysExecutable(const std::optional<std::filesystem::path>& hint) {
 YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                                     const AnalysisOptions& options,
                                     AnalysisResult& result) {
+    YosysBackendReport report;
+    report.available = true;
+    report.jsonBytes = rtlilJson.size();
+
+#if defined(FPGA_HAS_RUST_KERNEL)
+    const fpga::rust::YosysResultPtr raw(fpga_rust_analyze_yosys_rtlil_json(
+        reinterpret_cast<const std::uint8_t*>(rtlilJson.data()), rtlilJson.size()));
+    if (!raw) {
+        report.statusMessage = "RTLIL JSON 解析失败";
+        return report;
+    }
+    report.parseJsonMs = raw->parse_json_ms;
+    report.netlistMs = raw->netlist_ms;
+    if (raw->executed == 0) {
+        report.statusMessage = (raw->error && raw->error[0] != '\0')
+            ? std::string(raw->error)
+            : "RTLIL JSON 解析失败";
+        return report;
+    }
+    report.executed = true;
+    report.modulesElaborated = raw->modules_elaborated;
+    report.blackboxModules = raw->blackbox_modules;
+
+    std::size_t added = 0;
+    if (raw->findings && raw->findings_len > 0) {
+        for (std::size_t i = 0; i < raw->findings_len; ++i) {
+            const auto& f = raw->findings[i];
+            ParsedSrcLoc loc;
+            if (f.file && f.file[0] != '\0') loc.file = core::pathFromUtf8(f.file);
+            loc.line = static_cast<std::size_t>(f.line > 0 ? f.line : 1);
+            loc.column = static_cast<std::size_t>(f.column > 0 ? f.column : 1);
+            const Severity sev = (f.severity == 0) ? Severity::Warning : Severity::Error;
+            if (addNetlistViolation(
+                    result, options,
+                    f.gjb_clause_id ? f.gjb_clause_id : "",
+                    f.generic_rule_id ? f.generic_rule_id : "",
+                    sev,
+                    f.message ? f.message : "",
+                    f.description ? f.description : "",
+                    f.recommendation ? f.recommendation : "",
+                    loc,
+                    f.module_name ? f.module_name : "",
+                    f.signal_name ? f.signal_name : "")) {
+                ++added;
+            }
+        }
+    }
+    report.netlistFindingsAdded = added;
+    report.statusMessage = "RTLIL 综合细化校验完成：细化模块 " +
+        std::to_string(report.modulesElaborated) + " 个，黑盒 " +
+        std::to_string(report.blackboxModules) + " 个，补充检出 " +
+        std::to_string(added) + " 项网表级问题";
+    return report;
+#else
     using Clock = std::chrono::steady_clock;
     auto elapsedMs = [](Clock::time_point a, Clock::time_point b) -> double {
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
-    YosysBackendReport report;
-    report.available = true;
-    report.jsonBytes = rtlilJson.size();
 
     const auto tParseStart = Clock::now();
     JsonParser parser(rtlilJson);
@@ -858,6 +916,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
         std::to_string(report.blackboxModules) + " 个，补充检出 " +
         std::to_string(added) + " 项网表级问题";
     return report;
+#endif
 }
 
 YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> sources,

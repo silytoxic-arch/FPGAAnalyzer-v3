@@ -1,0 +1,6 @@
+[package]
+name = "fpga_bits"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

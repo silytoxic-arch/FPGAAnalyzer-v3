@@ -3,20 +3,25 @@
 version = 4
 
 [[package]]
+name = "fpga_bits"
+version = "3.2.0"
+
+[[package]]
 name = "fpga_engine"
-version = "3.1.0"
+version = "3.2.0"
 
 [[package]]
 name = "fpga_ffi"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
+ "fpga_bits",
  "fpga_engine",
  "fpga_json",
 ]
 
 [[package]]
 name = "fpga_json"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "serde",
  "serde_json",

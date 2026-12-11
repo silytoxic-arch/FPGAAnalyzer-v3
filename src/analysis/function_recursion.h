@@ -1,6 +1,9 @@
 #pragma once
 
 #include "parser/design_parser.h"
+#if defined(FPGA_HAS_RUST_KERNEL)
+#include "rust_bridge/fpga_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -171,6 +174,51 @@ struct FunctionRecursionResult {
     }
     if (adjacency.size() > 4096) { result.incomplete = true; return result; }
 
+#if defined(FPGA_HAS_RUST_KERNEL)
+    // Build compact integer graph [0..N) in sorted key order and delegate cycle
+    // detection to Rust iterative O(V+E) Tarjan SCC + elementary cycle engine.
+    std::vector<std::size_t> nodeToFuncIdx;
+    std::map<std::string, std::uint32_t> nameToNode;
+    nodeToFuncIdx.reserve(adjacency.size());
+    for (const auto& [name, _] : adjacency) {
+        const auto found = candidates.find(name);
+        if (found == candidates.end()) continue;
+        nameToNode[name] = static_cast<std::uint32_t>(nodeToFuncIdx.size());
+        nodeToFuncIdx.push_back(found->second);
+    }
+    std::vector<std::uint32_t> edgeFrom;
+    std::vector<std::uint32_t> edgeTo;
+    for (const auto& [caller, callees] : adjacency) {
+        const auto uIt = nameToNode.find(caller);
+        if (uIt == nameToNode.end()) continue;
+        for (const auto& callee : callees) {
+            const auto vIt = nameToNode.find(callee);
+            if (vIt == nameToNode.end()) continue;
+            edgeFrom.push_back(uIt->second);
+            edgeTo.push_back(vIt->second);
+        }
+    }
+    const fpga::rust::GraphCyclesPtr rawCycles(fpga_rust_find_graph_cycles(
+        nodeToFuncIdx.size(),
+        edgeFrom.empty() ? nullptr : edgeFrom.data(),
+        edgeTo.empty() ? nullptr : edgeTo.data(),
+        edgeFrom.size()));
+    if (rawCycles && rawCycles->cycles && rawCycles->cycles_len > 0) {
+        for (std::size_t ci = 0; ci < rawCycles->cycles_len; ++ci) {
+            const auto& rc = rawCycles->cycles[ci];
+            FunctionRecursionCycle cycle;
+            cycle.functions.reserve(rc.nodes_len);
+            for (std::size_t ni = 0; ni < rc.nodes_len; ++ni) {
+                const auto nodeIdx = static_cast<std::size_t>(rc.nodes[ni]);
+                if (nodeIdx < nodeToFuncIdx.size()) {
+                    cycle.functions.push_back(nodeToFuncIdx[nodeIdx]);
+                }
+            }
+            if (!cycle.functions.empty()) result.cycles.push_back(std::move(cycle));
+        }
+    }
+    return result;
+#else
     std::set<std::set<std::string>> reported;
     for (const auto& [caller, callees] : adjacency) {
         for (const auto& callee : callees) {
@@ -205,6 +253,7 @@ struct FunctionRecursionResult {
         }
     }
     return result;
+#endif
 }
 
 } // namespace fpga::analysis::detail

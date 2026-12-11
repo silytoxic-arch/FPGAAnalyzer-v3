@@ -1,5 +1,9 @@
 #include "analysis/analyzer.h"
 #include "analysis/line_statistics.h"
+#include "analysis/native_comparison_bits.h"
+#include "analysis/native_multiplicative_bits.h"
+#include "analysis/native_reduction_bits.h"
+#include "analysis/native_shift_bits.h"
 #include "analysis/report_diff.h"
 #include "analysis/ruleset_io.h"
 #include "analysis/verilog_header_policy.h"
@@ -28,7 +32,7 @@ void check(bool cond, const std::string& msg) {
 void testRustAbiAndUnicodeReportDiff() {
 #if defined(FPGA_HAS_RUST_KERNEL)
     check(fpga_rust_abi_version() == kFpgaRustExpectedAbiVersion,
-          "Rust FFI ABI version must equal expected version 2");
+          "Rust FFI ABI version must equal expected version 3");
 #endif
     // Exact Unicode escape regression case reproduced in V3.0.0:
     // Same report serialized with UTF-8 Chinese vs \uXXXX escapes must yield 0 regression.
@@ -160,6 +164,64 @@ void testYosysVirtualNodeCombinationalLoop() {
         }
     }
     check(foundLoop, "Virtual cell-node bipartite graph detects multi-bit combinational loop");
+
+    // Verify Unicode-escaped src path in Yosys RTLIL JSON decodes properly via Rust serde_json
+    const std::string unicodeRtlil = R"({
+        "modules": {
+            "clk_mod": {
+                "attributes": { "src": "rtl/\u65f6\u949f\u6a21\u5757.v:1.1-10.1" },
+                "netnames": { "q": { "bits": [2] } },
+                "cells": {
+                    "$dlatch$1": {
+                        "type": "$dlatch",
+                        "attributes": { "src": "rtl/\u65f6\u949f\u6a21\u5757.v:6.3-6.15" },
+                        "connections": { "D": [3], "EN": [4], "Q": [2] }
+                    }
+                }
+            }
+        }
+    })";
+    fpga::analysis::AnalysisResult ures;
+    const auto urep = fpga::analysis::analyzeRtlilJson(unicodeRtlil, opts, ures);
+    check(urep.executed && ures.violations.size() == 1, "Unicode Yosys RTLIL JSON yields 1 latch finding");
+    if (!ures.violations.empty()) {
+        check(fpga::core::pathToGenericUtf8(ures.violations[0].file) == "rtl/时钟模块.v",
+              "Yosys RTLIL Unicode-escaped src path decodes to UTF-8");
+    }
+}
+
+void testRustBits4096AndTarjanGraph() {
+    // 256-bit exact multiply -> divide round-trip via Rust fpga_bits limb kernel
+    std::vector<std::int64_t> a(256, 0);
+    a[200] = 1; a[3] = 1; a[0] = 1; // 2^200 + 9
+    std::vector<std::int64_t> b(256, 0);
+    b[2] = 1; b[0] = 1; // 5
+    const auto prod = fpga::analysis::detail::nativeMultiplicativeBits(a, b, '*', false);
+    check(prod.has_value(), "256-bit Rust multiply succeeds");
+    if (prod) {
+        const auto quot = fpga::analysis::detail::nativeMultiplicativeBits(*prod, b, '/', false);
+        const auto rem = fpga::analysis::detail::nativeMultiplicativeBits(*prod, b, '%', false);
+        check(quot.has_value() && *quot == a, "256-bit Rust divide recovers exact dividend");
+        check(rem.has_value() && std::all_of(rem->begin(), rem->end(), [](auto x) { return x == 0; }),
+              "256-bit Rust modulo is exact zero");
+    }
+
+    // 4096-bit signed negative division (-16 / 4 = -4)
+    std::vector<std::int64_t> bigNeg(4096, 1);
+    bigNeg[0] = 0; bigNeg[1] = 0; bigNeg[2] = 0; bigNeg[3] = 0; // -16
+    std::vector<std::int64_t> four(4096, 0);
+    four[2] = 1; // 4
+    const auto bigQ = fpga::analysis::detail::nativeMultiplicativeBits(bigNeg, four, '/', true);
+    check(bigQ.has_value() && (*bigQ)[0] == 0 && (*bigQ)[1] == 0 && (*bigQ)[2] == 1 && (*bigQ)[4095] == 1,
+          "4096-bit signed negative division via Rust limb kernel is exact");
+
+#if defined(FPGA_HAS_RUST_KERNEL)
+    // Iterative Tarjan SCC + cycle detection FFI test (self-loop 0->0 + mutual 1<->2)
+    const std::uint32_t froms[] = {0, 1, 2, 3};
+    const std::uint32_t tos[] = {0, 2, 1, 1};
+    const fpga::rust::GraphCyclesPtr cyc(fpga_rust_find_graph_cycles(4, froms, tos, 4));
+    check(cyc && cyc->cycles && cyc->cycles_len == 2, "Rust Tarjan graph finds exact 2 cycles");
+#endif
 }
 
 void testRustFileEngineBatchAndDifferential() {
@@ -228,6 +290,7 @@ int main() {
     testRustJsonRulesetArbitraryFormatting();
     testYosysVirtualNodeCombinationalLoop();
     testRustFileEngineBatchAndDifferential();
+    testRustBits4096AndTarjanGraph();
     if (gFailures > 0) {
         std::cerr << gFailures << " V3 Rust kernel / optimization check(s) failed.\n";
         return 1;

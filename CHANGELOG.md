@@ -4,6 +4,29 @@
 
 ---
 
+## [3.2.0] - 2026-12-11
+
+### 🦀 Rust 分析内核深度升级（ABI v3：4 大独立 Crate 全链路贯通）
+- **彻底清零全库手写 JSON 解析器（`crates/fpga_json::yosys`）**：
+  - 将 [yosys_backend.cpp](src/analysis/yosys_backend.cpp) 的 `analyzeRtlilJson` 整体迁入 Rust，采用**零缓冲自定义 `serde::de::Visitor`** 直接从 JSON 字节流反序列化至类型化结构（彻底消除通用 DOM 树与 `#[serde(untagged)]` 中间缓冲，同步修复最后一处 `\uXXXX` 中文路径转义问题）。
+  - 配合**非递归三色 DFS + 虚拟单元汇聚二部图**，杜绝超大型 SoC 网表的递归栈溢出风险。
+  - **实测性能（23 文件 · 2.74 MB RTLIL JSON）**：
+    - `yosysParseJson`：**10.67 ms（C++ 手写）→ 6.42 ms（Rust 零缓冲 Visitor，1.66× 提速）**；
+    - `yosysNetlist`：**116.48 ms（V3.0.0）→ 8.39 ms（V3.2.0 Rust 非递归二部图，13.9× 提速）**；
+    - 合并 `yosysParseJson + yosysNetlist`：**126.26 ms → 14.81 ms（8.5× 提速）**，1,921 项违规 100% 一致。
+- **独立多位宽 5 态 HDL 位运算内核（`crates/fpga_bits`）**：
+  - 覆盖 1..4096 位 5 态（`0 / 1 / X / Z / unknown`）乘法、除法、取模、移位、比较与归约运算，接入 [native_multiplicative_bits.h](src/analysis/native_multiplicative_bits.h)、[native_shift_bits.h](src/analysis/native_shift_bits.h)、[native_comparison_bits.h](src/analysis/native_comparison_bits.h) 与 [native_reduction_bits.h](src/analysis/native_reduction_bits.h)。
+  - 128 位以内走原生 `u128` 硬件快路径，129..4096 位采用栈分配 64-bit limb（`[u64; 64]`）零堆分配字级运算；**实测乘法提速：64 位 `2.0×`、512 位 `30.1×`、4096 位 `211.0×`（4,395.6 µs → 20.8 µs）**。
+- **通用非递归图算法基础库（`crates/fpga_engine::graph`）**：
+  - 实现 `O(V + E)` 非递归 Tarjan 强连通分量（SCC）、Kahn 拓扑排序与 SCC 预剪枝环路提取，已接入 [function_recursion.h](src/analysis/function_recursion.h) 替换原有指数级递归回溯，并可直接作为未来独立 CDC 软件的共用 Rust 图分析底座。
+
+### ✅ 验证记录
+- Rust 单元测试：**18 / 18** 通过（`fpga_bits` 3 + `fpga_engine` 9 + `fpga_json` 5 + `fpga_ffi` 1），0 警告。
+- macOS ARM64 Release：**157 / 157** 项 CTest 全部通过，33 项 Mach-O 二进制零外部非系统依赖。
+- Windows x64 Release（GitHub Actions MSVC 2022 + Rust + Qt 6.8.3）：随 `release/3.2.0` 分支与 `v3.2.0` 标签自动构建并发布至 GitHub Releases。
+
+---
+
 ## [3.1.0] - 2026-12-11
 
 ### 🦀 C++20 / Qt6 + Rust 混合分析内核（JSON 解析 + 文件级词法规则引擎全面落地）

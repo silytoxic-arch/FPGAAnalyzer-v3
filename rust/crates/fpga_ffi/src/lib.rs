@@ -4,13 +4,17 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
+use fpga_bits::{
+    eval_comparison_scalar, eval_multiplicative_bits_into, eval_reduction_scalar,
+    eval_shift_bits_into, CmpOp, ReductionOp, ShiftOp,
+};
 use fpga_engine::{
-    analyze_files_batch, count_source_lines, evaluate_header_policy, native_verilog_comment_counts,
-    scan_verilog_long_lines, strip_comments_preserving_lines, FileBatchInput, HdlLanguage,
-    HeaderKeyword, LineCounts, LongLineMatch, NativeCommentCounts,
+    analyze_files_batch, count_source_lines, evaluate_header_policy, find_cycles_dedup_by_nodes,
+    native_verilog_comment_counts, scan_verilog_long_lines, strip_comments_preserving_lines,
+    FileBatchInput, HdlLanguage, HeaderKeyword, LineCounts, LongLineMatch, NativeCommentCounts,
 };
 
-pub const FPGA_RUST_ABI_VERSION: u32 = 2;
+pub const FPGA_RUST_ABI_VERSION: u32 = 3;
 
 #[repr(C)]
 pub struct FpgaReportViolationC {
@@ -96,6 +100,45 @@ pub struct FpgaFileBatchItemC {
 pub struct FpgaFileBatchResultC {
     pub items: *mut FpgaFileBatchItemC,
     pub items_len: usize,
+}
+
+#[repr(C)]
+pub struct FpgaNetlistFindingC {
+    pub gjb_clause_id: *mut c_char,
+    pub generic_rule_id: *mut c_char,
+    pub severity: u8,
+    pub message: *mut c_char,
+    pub description: *mut c_char,
+    pub recommendation: *mut c_char,
+    pub file: *mut c_char,
+    pub line: u64,
+    pub column: u64,
+    pub module_name: *mut c_char,
+    pub signal_name: *mut c_char,
+}
+
+#[repr(C)]
+pub struct FpgaYosysAnalysisResultC {
+    pub executed: u8,
+    pub modules_elaborated: usize,
+    pub blackbox_modules: usize,
+    pub parse_json_ms: f64,
+    pub netlist_ms: f64,
+    pub findings: *mut FpgaNetlistFindingC,
+    pub findings_len: usize,
+    pub error: *mut c_char,
+}
+
+#[repr(C)]
+pub struct FpgaGraphCycleC {
+    pub nodes: *mut u32,
+    pub nodes_len: usize,
+}
+
+#[repr(C)]
+pub struct FpgaGraphCyclesResultC {
+    pub cycles: *mut FpgaGraphCycleC,
+    pub cycles_len: usize,
 }
 
 fn to_c_string_sanitized(s: &str) -> *mut c_char {
@@ -617,13 +660,281 @@ pub unsafe extern "C" fn fpga_rust_free_batch_file_result(ptr_res: *mut FpgaFile
     }
 }
 
+// ============================================================================
+// Multi-Width HDL Bit-Vector Kernel (fpga_bits) — Zero Heap Allocation FFI
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_eval_mul_bits(
+    left_ptr: *const u8,
+    right_ptr: *const u8,
+    width: usize,
+    op: u8,
+    signed: u8,
+    out_ptr: *mut u8,
+) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if width == 0 || left_ptr.is_null() || right_ptr.is_null() || out_ptr.is_null() {
+            return 0;
+        }
+        let left = slice::from_raw_parts(left_ptr, width);
+        let right = slice::from_raw_parts(right_ptr, width);
+        let out = slice::from_raw_parts_mut(out_ptr, width);
+        if eval_multiplicative_bits_into(left, right, op, signed != 0, out) {
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_eval_shift_bits(
+    data_ptr: *const u8,
+    width: usize,
+    amount_ptr: *const u8,
+    amount_len: usize,
+    op_code: u8,
+    signed: u8,
+    out_ptr: *mut u8,
+) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(op) = ShiftOp::from_u8(op_code) else {
+            return 0;
+        };
+        if width == 0
+            || amount_len == 0
+            || data_ptr.is_null()
+            || amount_ptr.is_null()
+            || out_ptr.is_null()
+        {
+            return 0;
+        }
+        let data = slice::from_raw_parts(data_ptr, width);
+        let amount = slice::from_raw_parts(amount_ptr, amount_len);
+        let out = slice::from_raw_parts_mut(out_ptr, width);
+        if eval_shift_bits_into(data, amount, op, signed != 0, out) {
+            1
+        } else {
+            0
+        }
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_eval_cmp_scalar(
+    left_ptr: *const u8,
+    right_ptr: *const u8,
+    width: usize,
+    op_code: u8,
+    signed: u8,
+) -> i8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(op) = CmpOp::from_u8(op_code) else {
+            return -1;
+        };
+        if width == 0 || left_ptr.is_null() || right_ptr.is_null() {
+            return -1;
+        }
+        let left = slice::from_raw_parts(left_ptr, width);
+        let right = slice::from_raw_parts(right_ptr, width);
+        match eval_comparison_scalar(left, right, op, signed != 0) {
+            Some(v) => v as i8,
+            None => -1,
+        }
+    }))
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_eval_reduction_scalar(
+    input_ptr: *const u8,
+    len: usize,
+    op_code: u8,
+) -> i8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(op) = ReductionOp::from_u8(op_code) else {
+            return -1;
+        };
+        if len == 0 || input_ptr.is_null() {
+            return -1;
+        }
+        let input = slice::from_raw_parts(input_ptr, len);
+        match eval_reduction_scalar(input, op) {
+            Some(v) => v as i8,
+            None => -1,
+        }
+    }))
+    .unwrap_or(-1)
+}
+
+// ============================================================================
+// Yosys RTLIL JSON + Iterative Netlist Analyzer (fpga_json::yosys)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_analyze_yosys_rtlil_json(
+    json_ptr: *const u8,
+    json_len: usize,
+) -> *mut FpgaYosysAnalysisResultC {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let bytes = input_bytes(json_ptr, json_len);
+        let analyzed = fpga_json::analyze_yosys_rtlil_json(bytes);
+        let findings_vec: Vec<FpgaNetlistFindingC> = analyzed
+            .findings
+            .into_iter()
+            .map(|f| FpgaNetlistFindingC {
+                gjb_clause_id: to_c_string_sanitized(f.gjb_clause_id),
+                generic_rule_id: to_c_string_sanitized(f.generic_rule_id),
+                severity: f.severity as u8,
+                message: to_c_string_sanitized(&f.message),
+                description: to_c_string_sanitized(f.description),
+                recommendation: to_c_string_sanitized(f.recommendation),
+                file: to_c_string_sanitized(&f.file),
+                line: f.line,
+                column: f.column,
+                module_name: to_c_string_sanitized(&f.module_name),
+                signal_name: to_c_string_sanitized(&f.signal_name),
+            })
+            .collect();
+        let findings_len = findings_vec.len();
+        let findings = if findings_len == 0 {
+            ptr::null_mut()
+        } else {
+            let mut boxed = findings_vec.into_boxed_slice();
+            let p = boxed.as_mut_ptr();
+            std::mem::forget(boxed);
+            p
+        };
+        FpgaYosysAnalysisResultC {
+            executed: if analyzed.executed { 1 } else { 0 },
+            modules_elaborated: analyzed.modules_elaborated,
+            blackbox_modules: analyzed.blackbox_modules,
+            parse_json_ms: analyzed.parse_json_ms,
+            netlist_ms: analyzed.netlist_ms,
+            findings,
+            findings_len,
+            error: if analyzed.error.is_empty() {
+                ptr::null_mut()
+            } else {
+                to_c_string_sanitized(&analyzed.error)
+            },
+        }
+    }))
+    .unwrap_or_else(|_| FpgaYosysAnalysisResultC {
+        executed: 0,
+        modules_elaborated: 0,
+        blackbox_modules: 0,
+        parse_json_ms: 0.0,
+        netlist_ms: 0.0,
+        findings: ptr::null_mut(),
+        findings_len: 0,
+        error: to_c_string_sanitized("Rust Yosys RTLIL 分析发生内部异常。"),
+    });
+    Box::into_raw(Box::new(out))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_free_yosys_result(ptr_res: *mut FpgaYosysAnalysisResultC) {
+    if ptr_res.is_null() {
+        return;
+    }
+    let res = Box::from_raw(ptr_res);
+    free_c_string(res.error);
+    if !res.findings.is_null() && res.findings_len > 0 {
+        let findings = Box::from_raw(slice::from_raw_parts_mut(res.findings, res.findings_len));
+        for f in findings.iter() {
+            free_c_string(f.gjb_clause_id);
+            free_c_string(f.generic_rule_id);
+            free_c_string(f.message);
+            free_c_string(f.description);
+            free_c_string(f.recommendation);
+            free_c_string(f.file);
+            free_c_string(f.module_name);
+            free_c_string(f.signal_name);
+        }
+    }
+}
+
+// ============================================================================
+// Iterative Tarjan SCC + Cycle Detection (fpga_engine::graph)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_find_graph_cycles(
+    node_count: usize,
+    edge_from: *const u32,
+    edge_to: *const u32,
+    edge_count: usize,
+) -> *mut FpgaGraphCyclesResultC {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let mut adj = vec![Vec::new(); node_count];
+        if edge_count > 0 && !edge_from.is_null() && !edge_to.is_null() {
+            let froms = slice::from_raw_parts(edge_from, edge_count);
+            let tos = slice::from_raw_parts(edge_to, edge_count);
+            for (&u, &v) in froms.iter().zip(tos.iter()) {
+                let ui = u as usize;
+                let vi = v as usize;
+                if ui < node_count && vi < node_count {
+                    adj[ui].push(vi);
+                }
+            }
+        }
+        let raw_cycles = find_cycles_dedup_by_nodes(node_count, &adj);
+        let cycles_vec: Vec<FpgaGraphCycleC> = raw_cycles
+            .into_iter()
+            .map(|c| {
+                let nodes_u32: Vec<u32> = c.into_iter().map(|n| n as u32).collect();
+                let nodes_len = nodes_u32.len();
+                let mut boxed = nodes_u32.into_boxed_slice();
+                let nodes = boxed.as_mut_ptr();
+                std::mem::forget(boxed);
+                FpgaGraphCycleC { nodes, nodes_len }
+            })
+            .collect();
+        let cycles_len = cycles_vec.len();
+        let cycles = if cycles_len == 0 {
+            ptr::null_mut()
+        } else {
+            let mut boxed = cycles_vec.into_boxed_slice();
+            let p = boxed.as_mut_ptr();
+            std::mem::forget(boxed);
+            p
+        };
+        FpgaGraphCyclesResultC { cycles, cycles_len }
+    }))
+    .unwrap_or(FpgaGraphCyclesResultC {
+        cycles: ptr::null_mut(),
+        cycles_len: 0,
+    });
+    Box::into_raw(Box::new(out))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_free_graph_cycles(ptr_res: *mut FpgaGraphCyclesResultC) {
+    if ptr_res.is_null() {
+        return;
+    }
+    let res = Box::from_raw(ptr_res);
+    if !res.cycles.is_null() && res.cycles_len > 0 {
+        let cycles = Box::from_raw(slice::from_raw_parts_mut(res.cycles, res.cycles_len));
+        for c in cycles.iter() {
+            if !c.nodes.is_null() && c.nodes_len > 0 {
+                let _ = Box::from_raw(slice::from_raw_parts_mut(c.nodes, c.nodes_len));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn ffi_roundtrip_report_and_file_engine() {
-        assert_eq!(fpga_rust_abi_version(), 2);
+        assert_eq!(fpga_rust_abi_version(), 3);
         let sample = br#"{"violations":[{"ruleId":"R-1","severity":"error","file":"a.v","line":7,"message":"\u65f6\u949f"}]}"#;
         unsafe {
             let res = fpga_rust_parse_previous_report_json(sample.as_ptr(), sample.len());

@@ -1,9 +1,13 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string_view>
 #include <vector>
+#if defined(FPGA_HAS_RUST_KERNEL)
+#include "rust_bridge/fpga_rust_ffi.h"
+#endif
 namespace fpga::analysis::detail {
 // Native value helpers, with inputs already jointly resized. Case equality is
 // retained at this primitive layer; its source/optimizer admission is separate.
@@ -12,6 +16,32 @@ inline std::optional<std::vector<std::int64_t>> nativeComparisonBits(
     std::string_view operation,bool sign,std::size_t width) {
     using Bits=std::vector<std::int64_t>;
     if(left.empty()||left.size()>4096||left.size()!=right.size()||!width||width>4096)return {};
+#if defined(FPGA_HAS_RUST_KERNEL)
+    std::uint8_t opCode = 255;
+    if(operation=="==") opCode = 0;
+    else if(operation=="!=") opCode = 1;
+    else if(operation=="===") opCode = 2;
+    else if(operation=="!==") opCode = 3;
+    else if(operation=="<") opCode = 4;
+    else if(operation=="<=") opCode = 5;
+    else if(operation==">") opCode = 6;
+    else if(operation==">=") opCode = 7;
+    else return {};
+    std::array<std::uint8_t, 4096> lhsBuf{};
+    std::array<std::uint8_t, 4096> rhsBuf{};
+    for(std::size_t i=0;i<left.size();++i) {
+        if(left[i]<0||left[i]>4||right[i]<0||right[i]>4) return {};
+        lhsBuf[i]=static_cast<std::uint8_t>(left[i]);
+        rhsBuf[i]=static_cast<std::uint8_t>(right[i]);
+    }
+    const auto scalar = fpga_rust_eval_cmp_scalar(
+        lhsBuf.data(), rhsBuf.data(), left.size(), opCode,
+        sign ? std::uint8_t{1} : std::uint8_t{0});
+    if(scalar < 0) return {};
+    Bits result(width, 0);
+    result[0] = static_cast<std::int64_t>(scalar);
+    return result;
+#else
     const auto invalid=[](auto state){return state<0||state>4;};
     if(std::any_of(left.begin(),left.end(),invalid)||std::any_of(right.begin(),right.end(),invalid))return {};
     std::int64_t value=2;
@@ -36,5 +66,6 @@ inline std::optional<std::vector<std::int64_t>> nativeComparisonBits(
     } else return {};
     if((operation=="!="||operation=="!==")&&value<2)value^=1;
     Bits result(width,0);result[0]=value;return result;
+#endif
 }
 }

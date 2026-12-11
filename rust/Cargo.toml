@@ -1,13 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/fpga_bits",
     "crates/fpga_json",
     "crates/fpga_engine",
     "crates/fpga_ffi",
 ]
 
 [workspace.package]
-version = "3.1.0"
+version = "3.2.0"
 edition = "2021"
 license = "MIT"
 

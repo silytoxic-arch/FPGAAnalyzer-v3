@@ -1,6 +1,6 @@
-# FPGA HDL Static Analyzer v3.1.0 软件详细说明与使用手册
+# FPGA HDL Static Analyzer v3.2.0 软件详细说明与使用手册
 
-本文档全面介绍 **FPGA HDL Static Analyzer v3.1.0** 的设计目标、系统架构、规则体系、8 项软件度量指标、桌面工作台操作方法、命令行参数、配置文件格式、多形态报告以及 macOS / Windows 双端部署说明。
+本文档全面介绍 **FPGA HDL Static Analyzer v3.2.0** 的设计目标、系统架构、规则体系、8 项软件度量指标、桌面工作台操作方法、命令行参数、配置文件格式、多形态报告以及 macOS / Windows 双端部署说明。
 
 ---
 
@@ -135,7 +135,7 @@ fpga_analyzer_cli [选项] <文件或目录...>
 
 ### macOS (Apple Silicon)
 - 环境要求：macOS 14+、Xcode Command Line Tools、CMake 3.24+、Qt 6（Homebrew）。
-- 构建命令：`MAC_BUILD_JOBS=8 ./scripts/build_macos.sh`，产物位于 `releases/FPGA-HDL-Static-Analyzer-3.1.0-macOS-arm64.zip`。
+- 构建命令：`MAC_BUILD_JOBS=8 ./scripts/build_macos.sh`，产物位于 `releases/FPGA-HDL-Static-Analyzer-3.2.0-macOS-arm64.zip`。
 
 ### Windows 10 / 11 (x64)
 - 环境要求：Windows 10（1903 及以上）或 Windows 11 x64；编译需 Visual Studio 2022（MSVC v143）、CMake 3.24+、Qt 6.8+（msvc2022_64），可选 Inno Setup 6。

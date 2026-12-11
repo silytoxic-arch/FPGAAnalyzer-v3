@@ -47,7 +47,7 @@ try {
     $cliExe = Join-Path $installDir "bin\fpga_analyzer_cli.exe"
     $versionOut = (& $cliExe --version).Trim()
     $version = ($versionOut -split "\s+")[-1]
-    if (-not $version) { $version = "3.1.0" }
+    if (-not $version) { $version = "3.2.0" }
 
     Write-Host "[5/6] 组装自包含发布目录并校验完整性（版本：$version）..."
     $releaseName = "FPGA-HDL-Static-Analyzer-$version-Windows-x64"

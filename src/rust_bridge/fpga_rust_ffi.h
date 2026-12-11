@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-constexpr std::uint32_t kFpgaRustExpectedAbiVersion = 2;
+constexpr std::uint32_t kFpgaRustExpectedAbiVersion = 3;
 
 struct FpgaReportViolationC {
     char* rule_id;
@@ -102,6 +102,41 @@ struct FpgaFileBatchResultC {
     std::size_t items_len;
 };
 
+struct FpgaNetlistFindingC {
+    char* gjb_clause_id;
+    char* generic_rule_id;
+    std::uint8_t severity;
+    char* message;
+    char* description;
+    char* recommendation;
+    char* file;
+    std::uint64_t line;
+    std::uint64_t column;
+    char* module_name;
+    char* signal_name;
+};
+
+struct FpgaYosysAnalysisResultC {
+    std::uint8_t executed;
+    std::size_t modules_elaborated;
+    std::size_t blackbox_modules;
+    double parse_json_ms;
+    double netlist_ms;
+    FpgaNetlistFindingC* findings;
+    std::size_t findings_len;
+    char* error;
+};
+
+struct FpgaGraphCycleC {
+    std::uint32_t* nodes;
+    std::size_t nodes_len;
+};
+
+struct FpgaGraphCyclesResultC {
+    FpgaGraphCycleC* cycles;
+    std::size_t cycles_len;
+};
+
 std::uint32_t fpga_rust_abi_version();
 
 FpgaReportParseResultC* fpga_rust_parse_previous_report_json(
@@ -135,6 +170,28 @@ void fpga_rust_free_header_policy_result(FpgaHeaderPolicyResultC* ptr_res);
 FpgaFileBatchResultC* fpga_rust_analyze_files_batch(
     const FpgaFileBatchInputC* inputs_ptr, std::size_t inputs_len);
 void fpga_rust_free_batch_file_result(FpgaFileBatchResultC* ptr_res);
+
+std::uint8_t fpga_rust_eval_mul_bits(
+    const std::uint8_t* left_ptr, const std::uint8_t* right_ptr,
+    std::size_t width, std::uint8_t op, std::uint8_t is_signed, std::uint8_t* out_ptr);
+std::uint8_t fpga_rust_eval_shift_bits(
+    const std::uint8_t* data_ptr, std::size_t width,
+    const std::uint8_t* amount_ptr, std::size_t amount_len,
+    std::uint8_t op_code, std::uint8_t is_signed, std::uint8_t* out_ptr);
+std::int8_t fpga_rust_eval_cmp_scalar(
+    const std::uint8_t* left_ptr, const std::uint8_t* right_ptr,
+    std::size_t width, std::uint8_t op_code, std::uint8_t is_signed);
+std::int8_t fpga_rust_eval_reduction_scalar(
+    const std::uint8_t* input_ptr, std::size_t len, std::uint8_t op_code);
+
+FpgaYosysAnalysisResultC* fpga_rust_analyze_yosys_rtlil_json(
+    const std::uint8_t* json_ptr, std::size_t json_len);
+void fpga_rust_free_yosys_result(FpgaYosysAnalysisResultC* ptr_res);
+
+FpgaGraphCyclesResultC* fpga_rust_find_graph_cycles(
+    std::size_t node_count, const std::uint32_t* edge_from,
+    const std::uint32_t* edge_to, std::size_t edge_count);
+void fpga_rust_free_graph_cycles(FpgaGraphCyclesResultC* ptr_res);
 
 #ifdef __cplusplus
 } // extern "C"
@@ -184,6 +241,20 @@ struct BatchFileResultDeleter {
     }
 };
 using BatchFileResultPtr = std::unique_ptr<FpgaFileBatchResultC, BatchFileResultDeleter>;
+
+struct YosysResultDeleter {
+    void operator()(FpgaYosysAnalysisResultC* p) const noexcept {
+        if (p) fpga_rust_free_yosys_result(p);
+    }
+};
+using YosysResultPtr = std::unique_ptr<FpgaYosysAnalysisResultC, YosysResultDeleter>;
+
+struct GraphCyclesDeleter {
+    void operator()(FpgaGraphCyclesResultC* p) const noexcept {
+        if (p) fpga_rust_free_graph_cycles(p);
+    }
+};
+using GraphCyclesPtr = std::unique_ptr<FpgaGraphCyclesResultC, GraphCyclesDeleter>;
 
 } // namespace fpga::rust
 #endif

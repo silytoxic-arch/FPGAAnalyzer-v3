@@ -8,5 +8,6 @@ name = "fpga_ffi"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+fpga_bits = { path = "../fpga_bits" }
 fpga_json = { path = "../fpga_json" }
 fpga_engine = { path = "../fpga_engine" }
