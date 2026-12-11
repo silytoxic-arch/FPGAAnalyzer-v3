@@ -1,3 +1,4 @@
+#include "core/application_info.h"
 #include "gui/main_window.h"
 #include <QApplication>
 #include <QCoreApplication>
@@ -131,8 +132,8 @@ int main(int argc, char* argv[]) {
     if (loadedFromApp) {
         application.installTranslator(&qtTranslator);
     }
-    QApplication::setApplicationName("FPGA HDL Static Analyzer");
-    QApplication::setApplicationVersion("3.0.0");
+    QApplication::setApplicationName(QString::fromUtf8(fpga::application_info().name));
+    QApplication::setApplicationVersion(QString::fromUtf8(fpga::application_info().version));
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/branding/app-icon.png")));
     fpga::gui::MainWindow window;
     window.show();

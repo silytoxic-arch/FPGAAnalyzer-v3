@@ -10,6 +10,7 @@ include(GNUInstallDirs)
 
 add_library(fpga_build_options INTERFACE)
 target_compile_definitions(fpga_build_options INTERFACE
+    FPGA_ANALYZER_VERSION="${PROJECT_VERSION}"
     $<$<PLATFORM_ID:Windows>:NOMINMAX>
     $<$<CXX_COMPILER_ID:MSVC>:_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR>)
 target_compile_options(fpga_build_options INTERFACE

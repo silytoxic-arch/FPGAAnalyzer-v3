@@ -34,8 +34,9 @@
 
 ### ⚙️ 继承自 V2.3.0 的核心引擎优化与 Windows 独立发布配置
 - 完整继承 V2.3.0 的增量分析缓存修复（含嵌套头文件变更检测、CWD 同名头文件搜索优先级对齐、损坏缓存自愈、层次 XML 导出修复及 2× 分析性能提速）。
-- **Windows 安装与仓库隔离**：
-  - 将版本号统一升级至 `3.0.0`（[CMakeLists.txt](CMakeLists.txt)、[assets/windows/fpga_analyzer.rc](assets/windows/fpga_analyzer.rc)、[installer/fpga_analyzer.iss](installer/fpga_analyzer.iss)、[scripts/package_windows.ps1](scripts/package_windows.ps1)）。
+- **全局版本号单一事实源（统一从 `3.0.0` 起算）**：
+  - 在 [CMakeLists.txt](CMakeLists.txt) 注入全局编译宏 `FPGA_ANALYZER_VERSION="${PROJECT_VERSION}"`，由 [application_info.cpp](src/core/application_info.cpp)、[main.cpp](src/gui/main.cpp)、[main_window.cpp](src/gui/main_window.cpp) 与 [v2_dialogs.cpp](src/gui/v2_dialogs.cpp) 统一引用，彻底消除多处硬编码版本漂移。
+  - 全面同步 Windows 资源清单（[fpga_analyzer.rc](assets/windows/fpga_analyzer.rc)、[fpga_analyzer_cli.rc](assets/windows/fpga_analyzer_cli.rc)、[fpga_analyzer.manifest](assets/windows/fpga_analyzer.manifest)）、安装脚本（[fpga_analyzer.iss](installer/fpga_analyzer.iss)）及全部使用文档（[README.md](README.md)、[software_manual.md](docs/software_manual.md)、[windows_parity_checklist.md](docs/windows_parity_checklist.md)）为 `3.0.0` / `3.0.0.0`。
   - 为 Inno Setup 分配独立 V3 `AppId` 与默认安装目录 `FPGA HDL Static Analyzer V3`，确保在 Windows 上安装 V3 不会覆盖已有 V2 安装。
   - 清理 `scripts/package_windows.ps1` 生成说明中的遗留 CDC 描述，同步为 V3 四区停靠工作台说明。
   - 创建全新独立 GitHub 仓库 `silytoxic-arch/FPGAAnalyzer-v3` 并接入 GitHub Actions (`windows-2022` + Qt 6.8.3 MSVC 2022 x64) 自动构建、执行 155 项 CTest 回归并产出便携 `.zip` 与 `Setup.exe`。

@@ -1738,7 +1738,8 @@ void MainWindow::showAnalysisSettings() {
             tr("FPGA Lint 配置 (*.conf);;所有文件 (*)"));
         if (target.isEmpty()) return;
         QString out;
-        out += QStringLiteral("# FPGA HDL Static Analyzer v2.1 工程配置\n");
+        out += QStringLiteral("# FPGA HDL Static Analyzer v%1 工程配置\n")
+                   .arg(QString::fromUtf8(fpga::application_info().version));
         out += QStringLiteral("standard %1\n").arg(choice->currentData().toString() == "GJB9765-2020" ? "gjb9765" : "gjb10157");
         if (!topModuleEdit->text().trimmed().isEmpty())
             out += QStringLiteral("top-module %1\n").arg(topModuleEdit->text().trimmed());

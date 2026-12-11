@@ -4,6 +4,7 @@
 
 #include "analysis/ruleset_io.h"
 #include "analysis/standard_profiles.h"
+#include "core/application_info.h"
 #include "core/platform_path.h"
 #include "report/report_writer.h"
 
@@ -1090,7 +1091,8 @@ void RuleTreeDialog::exportTemplate() {
         return;
     }
     QString content;
-    content += QStringLiteral("# FPGA HDL Static Analyzer v2.0 规则模板\n");
+    content += QStringLiteral("# FPGA HDL Static Analyzer v%1 规则模板\n")
+                   .arg(QString::fromUtf8(fpga::application_info().version));
     content += QStringLiteral("standard %1\n").arg(standardId_ == "GJB9765-2020" ? "gjb9765" : "gjb10157");
     if (mandatoryOnly()) content += QStringLiteral("mandatory-only true\n");
     for (const auto& d : disabledRules()) content += QStringLiteral("disable %1\n").arg(d);
