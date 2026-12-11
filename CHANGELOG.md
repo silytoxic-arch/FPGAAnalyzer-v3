@@ -41,5 +41,7 @@
   - 创建全新独立 GitHub 仓库 `silytoxic-arch/FPGAAnalyzer-v3` 并接入 GitHub Actions (`windows-2022` + Qt 6.8.3 MSVC 2022 x64) 自动构建、执行 155 项 CTest 回归并产出便携 `.zip` 与 `Setup.exe`。
 
 ### ✅ 验证记录
-- macOS arm64 Release：155 / 155 项 CTest 全部通过，33 项 Mach-O 二进制零外部非系统绝对路径依赖。
-- Windows x64 Release（GitHub Actions MSVC 2022）：待本提交推送后自动构建并回填验证哈希。
+- **macOS arm64 Release**：155 / 155 项 CTest 全部通过，33 项 Mach-O 二进制零外部非系统绝对路径依赖。
+- **Windows x64 Release（GitHub Actions MSVC 2022 + Qt 6.8.3）**：Run [`#48688196386`](https://github.com/silytoxic-arch/FPGAAnalyzer-v3/actions/runs/48688196386) 一次性成功通过（6m13s，155 / 155 项 CTest 通过），SHA-256 校验通过：
+  - `FPGA-HDL-Static-Analyzer-3.0.0-Windows-x64-Setup.exe`（15 MB）：`be1508193d97bf0568404abbf89ff573efe2f075f891566442c29b189a59cade`
+  - `FPGA-HDL-Static-Analyzer-3.0.0-Windows-x64.zip`（21 MB）：`f3bf42653161c565f4adda60f200720167b59edc0d84c79f208ed074926dea78`
