@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/fpga_json",
+    "crates/fpga_engine",
     "crates/fpga_ffi",
 ]
 

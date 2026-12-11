@@ -45,6 +45,9 @@
 #include "analysis/verilog_fsm_state_count.h"
 #include "analysis/verilog_gate_feedback.h"
 #include "analysis/verilog_power_initialization.h"
+#if defined(FPGA_HAS_RUST_KERNEL)
+#include "rust_bridge/fpga_rust_ffi.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -752,6 +755,13 @@ bool nativeVhdlPreviousLineHasCode(std::string_view line) {
 std::string codeWithoutComments(const core::SourceFile& source) {
     const auto& text = source.content();
     const bool vhdl = source.language() == core::HdlLanguage::Vhdl;
+#if defined(FPGA_HAS_RUST_KERNEL)
+    const fpga::rust::ByteBufPtr raw(fpga_rust_strip_comments(
+        reinterpret_cast<const std::uint8_t*>(text.data()), text.size(),
+        vhdl ? std::uint8_t{1} : std::uint8_t{0}));
+    if (!raw || !raw->data || raw->len == 0) return {};
+    return std::string(reinterpret_cast<const char*>(raw->data), raw->len);
+#else
     std::string result;
     bool block = false, line = false, quoted = false;
     for (std::size_t at = 0; at < text.size(); ++at) {
@@ -779,6 +789,7 @@ std::string codeWithoutComments(const core::SourceFile& source) {
         } else result += c;
     }
     return result;
+#endif
 }
 
 // The public lexer excludes comments and preserves source locations. Join its

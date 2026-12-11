@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-constexpr std::uint32_t kFpgaRustExpectedAbiVersion = 1;
+constexpr std::uint32_t kFpgaRustExpectedAbiVersion = 2;
 
 struct FpgaReportViolationC {
     char* rule_id;
@@ -42,6 +42,66 @@ struct FpgaRulesetParseResultC {
     char* error;
 };
 
+struct FpgaLineCountsC {
+    std::uint64_t total;
+    std::uint64_t code;
+    std::uint64_t comment;
+    std::uint64_t blank;
+};
+
+struct FpgaNativeCommentCountsC {
+    std::uint64_t total_lines;
+    std::uint64_t comment_lines;
+};
+
+struct FpgaByteBufC {
+    std::uint8_t* data;
+    std::size_t len;
+};
+
+struct FpgaLongLineMatchC {
+    std::uint64_t line;
+    std::uint64_t ascii_len;
+    std::uint8_t needs_acp_check;
+};
+
+struct FpgaLongLinesResultC {
+    FpgaLongLineMatchC* matches;
+    std::size_t matches_len;
+};
+
+struct FpgaHeaderKeywordC {
+    const char* keyword;
+    std::uint8_t case_sensitive;
+};
+
+struct FpgaHeaderPolicyResultC {
+    std::uint8_t status;
+    std::uint8_t missing_header;
+    char** missing_keywords;
+    std::size_t missing_keywords_len;
+};
+
+struct FpgaFileBatchInputC {
+    const std::uint8_t* data;
+    std::size_t len;
+    std::uint8_t language;
+    std::uint8_t scan_long_lines;
+    std::size_t line_length_threshold;
+};
+
+struct FpgaFileBatchItemC {
+    FpgaLineCountsC line_counts;
+    FpgaNativeCommentCountsC native_comment_counts;
+    FpgaLongLineMatchC* long_lines;
+    std::size_t long_lines_len;
+};
+
+struct FpgaFileBatchResultC {
+    FpgaFileBatchItemC* items;
+    std::size_t items_len;
+};
+
 std::uint32_t fpga_rust_abi_version();
 
 FpgaReportParseResultC* fpga_rust_parse_previous_report_json(
@@ -51,6 +111,30 @@ void fpga_rust_free_report_result(FpgaReportParseResultC* ptr_res);
 FpgaRulesetParseResultC* fpga_rust_parse_ruleset_json(
     const std::uint8_t* json_ptr, std::size_t json_len);
 void fpga_rust_free_ruleset_result(FpgaRulesetParseResultC* ptr_res);
+
+FpgaLineCountsC fpga_rust_count_source_lines(
+    const std::uint8_t* ptr, std::size_t len, std::uint8_t language);
+FpgaNativeCommentCountsC fpga_rust_native_comment_counts(
+    const std::uint8_t* ptr, std::size_t len);
+
+FpgaByteBufC* fpga_rust_strip_comments(
+    const std::uint8_t* ptr, std::size_t len, std::uint8_t vhdl);
+void fpga_rust_free_byte_buf(FpgaByteBufC* ptr_buf);
+
+FpgaLongLinesResultC* fpga_rust_scan_verilog_long_lines(
+    const std::uint8_t* ptr, std::size_t len, std::size_t threshold);
+void fpga_rust_free_long_lines_result(FpgaLongLinesResultC* ptr_res);
+
+FpgaHeaderPolicyResultC* fpga_rust_eval_header_policy(
+    const std::uint8_t* ptr, std::size_t len, std::size_t declaration_line,
+    std::uint8_t source_language, std::uint8_t expected_language,
+    std::uint8_t config_known,
+    const FpgaHeaderKeywordC* reqs_ptr, std::size_t reqs_len);
+void fpga_rust_free_header_policy_result(FpgaHeaderPolicyResultC* ptr_res);
+
+FpgaFileBatchResultC* fpga_rust_analyze_files_batch(
+    const FpgaFileBatchInputC* inputs_ptr, std::size_t inputs_len);
+void fpga_rust_free_batch_file_result(FpgaFileBatchResultC* ptr_res);
 
 #ifdef __cplusplus
 } // extern "C"
@@ -72,6 +156,34 @@ struct RulesetResultDeleter {
     }
 };
 using RulesetResultPtr = std::unique_ptr<FpgaRulesetParseResultC, RulesetResultDeleter>;
+
+struct ByteBufDeleter {
+    void operator()(FpgaByteBufC* p) const noexcept {
+        if (p) fpga_rust_free_byte_buf(p);
+    }
+};
+using ByteBufPtr = std::unique_ptr<FpgaByteBufC, ByteBufDeleter>;
+
+struct LongLinesDeleter {
+    void operator()(FpgaLongLinesResultC* p) const noexcept {
+        if (p) fpga_rust_free_long_lines_result(p);
+    }
+};
+using LongLinesPtr = std::unique_ptr<FpgaLongLinesResultC, LongLinesDeleter>;
+
+struct HeaderPolicyDeleter {
+    void operator()(FpgaHeaderPolicyResultC* p) const noexcept {
+        if (p) fpga_rust_free_header_policy_result(p);
+    }
+};
+using HeaderPolicyPtr = std::unique_ptr<FpgaHeaderPolicyResultC, HeaderPolicyDeleter>;
+
+struct BatchFileResultDeleter {
+    void operator()(FpgaFileBatchResultC* p) const noexcept {
+        if (p) fpga_rust_free_batch_file_result(p);
+    }
+};
+using BatchFileResultPtr = std::unique_ptr<FpgaFileBatchResultC, BatchFileResultDeleter>;
 
 } // namespace fpga::rust
 #endif

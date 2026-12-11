@@ -9,3 +9,4 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 fpga_json = { path = "../fpga_json" }
+fpga_engine = { path = "../fpga_engine" }

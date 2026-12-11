@@ -1,4 +1,7 @@
 #include "analysis/line_statistics.h"
+#if defined(FPGA_HAS_RUST_KERNEL)
+#include "rust_bridge/fpga_rust_ffi.h"
+#endif
 #include <algorithm>
 #include <cctype>
 
@@ -35,6 +38,19 @@ std::string_view lineStatisticsLanguageName(core::HdlLanguage language) {
 FileLineStatistics countSourceLines(const core::SourceFile& source) {
     FileLineStatistics result{source.path(), source.language(), {}};
     const auto& text = source.content();
+#if defined(FPGA_HAS_RUST_KERNEL)
+    const std::uint8_t langCode =
+        source.language() == core::HdlLanguage::Verilog ? 0
+        : (source.language() == core::HdlLanguage::SystemVerilog ? 1
+           : (source.language() == core::HdlLanguage::Vhdl ? 2 : 3));
+    const auto rc = fpga_rust_count_source_lines(
+        reinterpret_cast<const std::uint8_t*>(text.data()), text.size(), langCode);
+    result.lines.total = static_cast<std::size_t>(rc.total);
+    result.lines.code = static_cast<std::size_t>(rc.code);
+    result.lines.comment = static_cast<std::size_t>(rc.comment);
+    result.lines.blank = static_cast<std::size_t>(rc.blank);
+    return result;
+#else
     const bool vhdl = source.language() == core::HdlLanguage::Vhdl;
     bool blockComment = false;
     bool string = false;
@@ -90,5 +106,6 @@ FileLineStatistics countSourceLines(const core::SourceFile& source) {
         start = end == text.size() ? end : end + 1;
     }
     return result;
+#endif
 }
 } // namespace fpga::analysis

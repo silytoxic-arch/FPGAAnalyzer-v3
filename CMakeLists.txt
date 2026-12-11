@@ -67,7 +67,9 @@ if(NOT WIN32)
 endif()
 
 if(FPGA_ENABLE_RUST)
-    find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+    find_program(CARGO_EXECUTABLE cargo
+        HINTS "$ENV{HOME}/.cargo/bin" "$ENV{USERPROFILE}/.cargo/bin"
+        REQUIRED)
     set(FPGA_RUST_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml")
     set(FPGA_RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
     if(WIN32)

@@ -1,4 +1,7 @@
 #include "analysis/standard_evaluator_internal.h"
+#if defined(FPGA_HAS_RUST_KERNEL)
+#include "rust_bridge/fpga_rust_ffi.h"
+#endif
 #include "core/platform_path.h"
 
 #include "analysis/verilog_hierarchy_lines.h"
@@ -2316,6 +2319,31 @@ void checkNativeVerilogLineLength(AnalysisResult& result,
         const auto found = sourceByPath.find(
             definitions.front()->location.file.lexically_normal());
         if (found == sourceByPath.end()) continue;
+#if defined(FPGA_HAS_RUST_KERNEL)
+        const auto& rawText = found->second->content();
+        const fpga::rust::LongLinesPtr hits(fpga_rust_scan_verilog_long_lines(
+            reinterpret_cast<const std::uint8_t*>(rawText.data()), rawText.size(), threshold));
+        if (hits && hits->matches && hits->matches_len > 0) {
+            std::optional<std::vector<std::string>> strippedLinesCache;
+            for (std::size_t idx = 0; idx < hits->matches_len; ++idx) {
+                const auto& m = hits->matches[idx];
+                if (m.needs_acp_check == 0) {
+                    emit(result, "GJB10157.5.1.4", *found->second,
+                         static_cast<std::size_t>(m.line), 1, "建议每行字符数小于80个");
+                } else {
+                    if (!strippedLinesCache) strippedLinesCache = linesOf(codeWithoutComments(*found->second));
+                    const auto lineIdx = static_cast<std::size_t>(m.line) - 1;
+                    if (lineIdx < strippedLinesCache->size()) {
+                        const auto length = nativeWindowsAcpLineLength((*strippedLinesCache)[lineIdx]);
+                        if (length && *length >= threshold) {
+                            emit(result, "GJB10157.5.1.4", *found->second,
+                                 static_cast<std::size_t>(m.line), 1, "建议每行字符数小于80个");
+                        }
+                    }
+                }
+            }
+        }
+#else
         const auto lines = linesOf(codeWithoutComments(*found->second));
         for (std::size_t index = 0; index < lines.size(); ++index) {
             if (lines[index].find_first_not_of(" \t\r") == std::string::npos) continue;
@@ -2324,10 +2352,17 @@ void checkNativeVerilogLineLength(AnalysisResult& result,
             emit(result, "GJB10157.5.1.4", *found->second, index + 1, 1,
                  "建议每行字符数小于80个");
         }
+#endif
     }
 }
 
 NativeVerilogCommentCounts nativeVerilogCommentCounts(std::string_view content) {
+#if defined(FPGA_HAS_RUST_KERNEL)
+    const auto rc = fpga_rust_native_comment_counts(
+        reinterpret_cast<const std::uint8_t*>(content.data()), content.size());
+    return {static_cast<std::size_t>(rc.total_lines),
+            static_cast<std::size_t>(rc.comment_lines)};
+#else
     NativeVerilogCommentCounts counts;
     bool inBlockComment = false;
     std::istringstream stream{std::string(content)};
@@ -2355,6 +2390,7 @@ NativeVerilogCommentCounts nativeVerilogCommentCounts(std::string_view content) 
         inBlockComment = compact.find("*/") == std::string::npos;
     }
     return counts;
+#endif
 }
 
 void checkNativeVerilogCommentRatio(AnalysisResult& result,

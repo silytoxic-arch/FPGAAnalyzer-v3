@@ -1,6 +1,8 @@
 #include "analysis/analyzer.h"
+#include "analysis/line_statistics.h"
 #include "analysis/report_diff.h"
 #include "analysis/ruleset_io.h"
+#include "analysis/verilog_header_policy.h"
 #include "analysis/yosys_backend.h"
 #if defined(FPGA_HAS_RUST_KERNEL)
 #include "rust_bridge/fpga_rust_ffi.h"
@@ -25,7 +27,7 @@ void check(bool cond, const std::string& msg) {
 void testRustAbiAndUnicodeReportDiff() {
 #if defined(FPGA_HAS_RUST_KERNEL)
     check(fpga_rust_abi_version() == kFpgaRustExpectedAbiVersion,
-          "Rust FFI ABI version must equal expected version 1");
+          "Rust FFI ABI version must equal expected version 2");
 #endif
     // Exact Unicode escape regression case reproduced in V3.0.0:
     // Same report serialized with UTF-8 Chinese vs \uXXXX escapes must yield 0 regression.
@@ -159,12 +161,72 @@ void testYosysVirtualNodeCombinationalLoop() {
     check(foundLoop, "Virtual cell-node bipartite graph detects multi-bit combinational loop");
 }
 
+void testRustFileEngineBatchAndDifferential() {
+#if defined(FPGA_HAS_RUST_KERNEL)
+    const std::string verilogSrc =
+        "\xEF\xBB\xBF// Author: Alice\r\n"
+        "/* block comment\r\n"
+        "   still comment */\r\n"
+        "\r\n"
+        "module top_test; // inline comment\r\n"
+        "  wire \\esc//notcomment = 1'b0;\r\n"
+        "  localparam S = \"http://example.com /* not comment */\";\r\n"
+        "  wire " + std::string(78, 'a') + " = 1'b1;\r\n"
+        "  wire short_ok; // " + std::string(100, 'c') + "\r\n"
+        "endmodule\r\n";
+
+    const std::string vhdlSrc =
+        "-- Header comment\n"
+        "/* VHDL-2008 block\n"
+        "   comment */\n"
+        "entity e is end entity;\n";
+
+    const auto vlStats = fpga::analysis::countSourceLines({"top_test.v", fpga::core::HdlLanguage::Verilog, verilogSrc});
+    check(vlStats.lines.total == 10, "Rust countSourceLines Verilog total==10");
+    check(vlStats.lines.code == 6, "Rust countSourceLines Verilog code==6");
+    check(vlStats.lines.comment == 3, "Rust countSourceLines Verilog comment==3");
+    check(vlStats.lines.blank == 1, "Rust countSourceLines Verilog blank==1");
+
+    const auto vhStats = fpga::analysis::countSourceLines({"e.vhd", fpga::core::HdlLanguage::Vhdl, vhdlSrc});
+    check(vhStats.lines.total == 4 && vhStats.lines.code == 1 && vhStats.lines.comment == 3 && vhStats.lines.blank == 0,
+          "Rust countSourceLines VHDL-2008 exact match");
+
+    // Batch FFI call across both files in ONE crossing
+    FpgaFileBatchInputC batchInputs[2] = {
+        {reinterpret_cast<const std::uint8_t*>(verilogSrc.data()), verilogSrc.size(), 0, 1, 80},
+        {reinterpret_cast<const std::uint8_t*>(vhdlSrc.data()), vhdlSrc.size(), 2, 0, 80},
+    };
+    const fpga::rust::BatchFileResultPtr batchRes(fpga_rust_analyze_files_batch(batchInputs, 2));
+    check(batchRes && batchRes->items && batchRes->items_len == 2, "Batch FFI returns 2 items");
+    if (batchRes && batchRes->items && batchRes->items_len == 2) {
+        const auto& b0 = batchRes->items[0];
+        check(b0.line_counts.total == 10 && b0.line_counts.code == 6, "Batch Verilog line counts match");
+        check(b0.long_lines_len == 1 && b0.long_lines[0].line == 8 && b0.long_lines[0].needs_acp_check == 0,
+              "Batch long-line rule flags exact line 8 while ignoring 100-char comment on line 9");
+        const auto& b1 = batchRes->items[1];
+        check(b1.line_counts.total == 4 && b1.line_counts.comment == 3, "Batch VHDL line counts match");
+    }
+
+    // Header policy via Rust FFI
+    fpga::analysis::VerilogHeaderPolicy pol;
+    pol.configurationKnown = true;
+    pol.requirements = {{"Author", false}, {"Revision", false}};
+    const auto hres = fpga::analysis::evaluateVerilogHeaderPolicy(
+        {"top_test.v", fpga::core::HdlLanguage::Verilog, "// Author: Alice\nmodule top_test; endmodule\n"},
+        2, pol);
+    check(hres.status == fpga::analysis::VerilogHeaderPolicyStatus::Complete, "Rust header policy status Complete");
+    check(!hres.missingHeader && hres.missingKeywords.size() == 1 && hres.missingKeywords[0] == "Revision",
+          "Rust header policy reports exact missing keyword Revision");
+#endif
+}
+
 } // namespace
 
 int main() {
     testRustAbiAndUnicodeReportDiff();
     testRustJsonRulesetArbitraryFormatting();
     testYosysVirtualNodeCombinationalLoop();
+    testRustFileEngineBatchAndDifferential();
     if (gFailures > 0) {
         std::cerr << gFailures << " V3 Rust kernel / optimization check(s) failed.\n";
         return 1;

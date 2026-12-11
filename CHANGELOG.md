@@ -6,14 +6,18 @@
 
 ## [3.1.0] - 2026-12-11
 
-### 🦀 C++20 / Qt6 + Rust 混合分析内核（第一阶段落地）
+### 🦀 C++20 / Qt6 + Rust 混合分析内核（JSON 解析 + 文件级词法规则引擎全面落地）
 - **Rust 静态库基础设施**：新增独立 Cargo 工作空间 [rust/Cargo.toml](rust/Cargo.toml)（含锁定依赖 [rust/Cargo.lock](rust/Cargo.lock)）：
   - `crates/fpga_json`：基于 `serde` + `serde_json` 的严格 RFC 8259 JSON 解析内核；
-  - `crates/fpga_ffi`：`staticlib` + `#[repr(C)]` 纯 C ABI v1 接口（`fpga_rust_abi_version()`、全入口 `catch_unwind` 防 panic 跨界、配套释放函数）与 C++ RAII 封装 [fpga_rust_ffi.h](src/rust_bridge/fpga_rust_ffi.h)。
-- **CMake 无缝集成**：[CMakeLists.txt](CMakeLists.txt) 新增 `FPGA_ENABLE_RUST=ON` 选项，自动拉起 `cargo build --release --locked` 生成静态库并静态链接进 `fpga_core`（macOS `.app` 保持零外部非系统 dylib 依赖，同时预置 Windows MSVC 系统库链接配置），并注册 `rust_workspace_unit` 至 CTest。
-- **渐进式 JSON 迁移与缺陷根治**：
-  - [report_diff.cpp](src/analysis/report_diff.cpp)：由 Rust `serde_json` 接管历史报告解析，彻底修复 `\uXXXX` Unicode 转义被替换为 `?` 导致 `--compare-report --fail-on-regression` 误报回归的真实缺陷；
-  - [ruleset_io.cpp](src/analysis/ruleset_io.cpp)：由 Rust `serde_json` 接管 JSON 规则集解析，彻底摆脱基于字符串查找的格式脆弱性，兼容任意缩进/换行与 Unicode 转义。
+  - `crates/fpga_engine`：零拷贝 Rust HDL 文件级分析引擎（含 `source::LineIndex`、12 字节紧凑 `u32` 偏移 `lexer::Token`、零分配 `line_stats`、单遍 `file_rules` 及批量分析接口，可直接作为未来独立 CDC 软件的共用基础库）；
+  - `crates/fpga_ffi`：`staticlib` + `#[repr(C)]` 纯 C ABI v2 接口（`fpga_rust_abi_version() == 2`、全入口 `catch_unwind` 防 panic 跨界、配套释放函数）与 C++ RAII 封装 [fpga_rust_ffi.h](src/rust_bridge/fpga_rust_ffi.h)。
+- **CMake 无缝集成**：[CMakeLists.txt](CMakeLists.txt) 默认开启 `FPGA_ENABLE_RUST=ON`，自动拉起 `cargo build --release --locked` 静态链接 `fpga_ffi`（macOS `.app` 保持零外部非系统 dylib 依赖，Windows CI 同步支持 MSVC 静态链接），并注册 `rust_workspace_unit` 至 CTest。
+- **JSON 与文件级词法规则引擎全面迁移**：
+  - [report_diff.cpp](src/analysis/report_diff.cpp)：由 Rust `serde_json` 接管历史报告解析，彻底修复 `\uXXXX` Unicode 转义导致 `--compare-report --fail-on-regression` 误报回归的真实缺陷；
+  - [ruleset_io.cpp](src/analysis/ruleset_io.cpp)：由 Rust `serde_json` 接管 JSON 规则集解析，兼容任意缩进/换行与 Unicode 转义；
+  - [line_statistics.cpp](src/analysis/line_statistics.cpp)：代码总行/代码行/注释行/空行统计迁入 Rust `fpga_engine::count_source_lines`；
+  - [standard_verilog_native_rules.cpp](src/analysis/standard_verilog_native_rules.cpp)：`GJB10157.5.1.4` 行宽检查与 `GJB10157.5.1.8` 注释率统计迁入 Rust 零分配单遍扫描；
+  - [verilog_header_policy.h](src/analysis/verilog_header_policy.h) 与 [standard_evaluator.cpp](src/analysis/standard_evaluator.cpp)：文件头策略检查与保行注释剥离（`codeWithoutComments`）迁入 Rust `fpga_engine`。
 
 ### ⚡ 细粒度性能观测与高性价比 C++ 算法优化
 - **全流程分阶段计时**：在 [analyzer.h](src/analysis/analyzer.h)、[yosys_backend.cpp](src/analysis/yosys_backend.cpp)、[standard_evaluator.cpp](src/analysis/standard_evaluator.cpp) 与 [report_writer.cpp](src/report/report_writer.cpp) 中新增 `standardRtlIrBuild`、`standardRtlIrRules` 及 Yosys 6 项细分计时（`yosysPrepare` / `yosysProcess` / `yosysReadJson` / `yosysParseJson` / `yosysNetlist` / `yosysCleanup` / `yosysJsonBytes` / `yosysCacheHit`）。
@@ -23,6 +27,15 @@
   - [rtl_ir.cpp](src/analysis/rtl_ir.cpp)：为参数化模块建立 `targetKey → InstSpecialization` 反向索引，消除 `O(参数化模块 × 总实例数)` 嵌套全表扫描；
   - [semantic_analyzer.cpp](src/parser/semantic_analyzer.cpp)：VHDL 实体泛型分析改用 `std::shared_ptr<const std::vector<HdlToken>>` 零拷贝共享视图；
   - [analysis_cache.cpp](src/analysis/analysis_cache.cpp)：内存缓存改存 `std::shared_ptr<const CachedFileAnalysis>`，将大对象拷贝移出互斥锁临界区。
+
+### 🧩 Windows/macOS 弹窗圆角边框全局精修与问题单导出提示框
+- **全局消除菜单与弹层“R角+方角并存”重影**（[win32_window_theme.h](src/gui/win32_window_theme.h)、[studio_widgets.cpp](src/gui/studio_widgets.cpp)、[main_window.cpp](src/gui/main_window.cpp)、[main.cpp](src/gui/main.cpp)）：
+  - 对顶部菜单栏 `文件`/`分析`/`视图`/`帮助`、子菜单 `外观`/`源码编码`/`代码字体`/`字号大小`、工具栏 `导出报告 ▾` 下拉菜单以及全局任意 `QMenu` / 透明圆角下拉框（含文本框内置右键菜单）安装 `GlobalPopupPolishGuard`，统一启用 `Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint`、`Qt::WA_TranslucentBackground` 与 `setAutoFillBackground(false)`；
+  - 在 Windows 10/11 平台新增 `disableNativePopupSquareFrame`（对透明弹层 HWND 关闭 DWM 非客户区边框/直角投影与冲突圆角），并将 `QToolTip` 统一为无圆角直角样式，彻底杜绝全软件任一弹层出现外方内圆双边框。
+- **新增原生 V3 导出结果提示框**（[main_window.cpp](src/gui/main_window.cpp) `showExportResultDialog`）：
+  - 导出 Word 问题单（`.docx`）及 HTML/CSV/SARIF 报告无论成功或失败均弹出原生边框 V3 提示框（自动适配浅/深色标题栏，零方角+圆角冲突）；
+  - 成功态展示绿色矢量对勾徽章、文件类型、导出条目数、文件大小、可复制保存路径，并提供一键「打开所在目录」与「打开文件」；失败态展示红色警告徽章、目标路径与具体失败原因（含 Word 占用提示）。
+- **分析引擎算法速赢**：优化 Yosys 网表组合环路图构建为虚拟单元节点二分图（消除宽位 `$pmux`/`$mux` 的 `O(O×I)` 笛卡尔边爆炸，`yosysNetlist` 耗时由 116.5 ms 降至 9.7 ms），新增 RTL IR 参数化实例反向索引、VHDL Token 零拷贝、增量缓存无锁复制与 Yosys 内容寻址内存缓存。
 
 ### ✅ 验证记录（macOS ARM64）
 - 新增 [tests/v3_rust_kernel_tests.cpp](tests/v3_rust_kernel_tests.cpp) 与 Cargo 单元测试（总计 **157 / 157** 项 CTest）。
@@ -66,6 +79,15 @@
   - 为 Inno Setup 分配独立 V3 `AppId` 与默认安装目录 `FPGA HDL Static Analyzer V3`，确保在 Windows 上安装 V3 不会覆盖已有 V2 安装。
   - 清理 `scripts/package_windows.ps1` 生成说明中的遗留 CDC 描述，同步为 V3 四区停靠工作台说明。
   - 创建全新独立 GitHub 仓库 `silytoxic-arch/FPGAAnalyzer-v3` 并接入 GitHub Actions (`windows-2022` + Qt 6.8.3 MSVC 2022 x64) 自动构建、执行 155 项 CTest 回归并产出便携 `.zip` 与 `Setup.exe`。
+
+### 🧩 Windows/macOS 弹窗圆角边框全局精修与问题单导出提示框
+- **全局消除菜单与弹层“R角+方角并存”重影**（[win32_window_theme.h](src/gui/win32_window_theme.h)、[studio_widgets.cpp](src/gui/studio_widgets.cpp)、[main_window.cpp](src/gui/main_window.cpp)、[main.cpp](src/gui/main.cpp)）：
+  - 对顶部菜单栏 `文件`/`分析`/`视图`/`帮助`、子菜单 `外观`/`源码编码`/`代码字体`/`字号大小`、工具栏 `导出报告 ▾` 下拉菜单以及全局任意 `QMenu` / 透明圆角下拉框（含文本框内置右键菜单）安装 `GlobalPopupPolishGuard`，统一启用 `Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint`、`Qt::WA_TranslucentBackground` 与 `setAutoFillBackground(false)`；
+  - 在 Windows 10/11 平台新增 `disableNativePopupSquareFrame`（对透明弹层 HWND 关闭 DWM 非客户区边框/直角投影与冲突圆角），并将 `QToolTip` 统一为无圆角直角样式，彻底杜绝全软件任一弹层出现外方内圆双边框。
+- **新增原生 V3 导出结果提示框**（[main_window.cpp](src/gui/main_window.cpp) `showExportResultDialog`）：
+  - 导出 Word 问题单（`.docx`）及 HTML/CSV/SARIF 报告无论成功或失败均弹出原生边框 V3 提示框（自动适配浅/深色标题栏，零方角+圆角冲突）；
+  - 成功态展示绿色矢量对勾徽章、文件类型、导出条目数、文件大小、可复制保存路径，并提供一键「打开所在目录」与「打开文件」；失败态展示红色警告徽章、目标路径与具体失败原因（含 Word 占用提示）。
+- **分析引擎算法速赢**：优化 Yosys 网表组合环路图构建为虚拟单元节点二分图（消除宽位 `$pmux`/`$mux` 的 `O(O×I)` 笛卡尔边爆炸，`yosysNetlist` 耗时由 116.5 ms 降至 9.7 ms），新增 RTL IR 参数化实例反向索引、VHDL Token 零拷贝、增量缓存无锁复制与 Yosys 内容寻址内存缓存。
 
 ### ✅ 验证记录
 - **macOS arm64 Release**：155 / 155 项 CTest 全部通过，33 项 Mach-O 二进制零外部非系统绝对路径依赖。
