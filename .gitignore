@@ -1,0 +1,21 @@
+# Build & release outputs
+build/
+releases/
+out/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+.vs/
+*.user
+*.suo
+*.vcxproj.user
+
+# Python cache
+__pycache__/
+*.py[cod]

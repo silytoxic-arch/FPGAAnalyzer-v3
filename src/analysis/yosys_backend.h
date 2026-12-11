@@ -1,0 +1,43 @@
+#pragma once
+
+#include "analysis/analyzer.h"
+#include "core/source.h"
+
+#include <cstddef>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace fpga::analysis {
+
+struct YosysBackendReport {
+    bool available{false};
+    bool executed{false};
+    std::string executablePath;
+    std::string statusMessage;
+    std::size_t modulesElaborated{0};
+    std::size_t blackboxModules{0};
+    std::size_t netlistFindingsAdded{0};
+};
+
+// Locate a native `yosys` or `yowasp-yosys` executable (optional user hint checked first).
+[[nodiscard]] std::optional<std::filesystem::path>
+findYosysExecutable(const std::optional<std::filesystem::path>& hint = std::nullopt);
+
+// Analyze a Yosys RTLIL JSON netlist directly (used both by live Yosys execution and unit tests).
+[[nodiscard]] YosysBackendReport
+analyzeRtlilJson(std::string_view rtlilJson,
+                 const AnalysisOptions& options,
+                 AnalysisResult& result);
+
+// Optionally invoke Yosys to elaborate Verilog/SystemVerilog sources to RTLIL JSON
+// and augment `result` with netlist-verified findings (latches, elaborated widths,
+// reset mixing/polarity, memory bounds, combinational loops, and multi-drivers).
+[[nodiscard]] YosysBackendReport
+runYosysNetlistEnhancement(std::span<const core::SourceFile> sources,
+                           const AnalysisOptions& options,
+                           AnalysisResult& result);
+
+} // namespace fpga::analysis

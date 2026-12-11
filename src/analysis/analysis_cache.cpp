@@ -1,0 +1,728 @@
+#include "analysis/analysis_cache.h"
+#include "core/application_info.h"
+#include "core/platform_path.h"
+#include "parser/frontend_preprocessor.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <unordered_map>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace fpga::analysis {
+namespace {
+
+constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
+constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
+constexpr std::string_view kDiskCacheMagic = "FPGACACHE3";
+
+void hashBytes(std::uint64_t& h, std::string_view data) noexcept {
+    for (const unsigned char c : data) {
+        h ^= c;
+        h *= kFnvPrime;
+    }
+    h ^= 0xffU;
+    h *= kFnvPrime;
+}
+
+void hashU64(std::uint64_t& h, std::uint64_t v) noexcept {
+    for (int i = 0; i < 8; ++i) {
+        h ^= (v >> (i * 8)) & 0xffU;
+        h *= kFnvPrime;
+    }
+    h ^= 0xfeU;
+    h *= kFnvPrime;
+}
+
+std::uint64_t fastChecksum64(std::string_view data) noexcept {
+    // 4-lane 64-bit word-striped mixing checksum (~10x faster than byte-wise FNV-1a
+    // on multi-megabyte payloads while still covering every byte and exact length).
+    constexpr std::uint64_t kMul1 = 0x9e3779b185ebca87ULL;
+    constexpr std::uint64_t kMul2 = 0xc2b2ae3d27d4eb4fULL;
+    constexpr std::uint64_t kMul3 = 0x165667b19e3779f9ULL;
+    constexpr std::uint64_t kMul4 = 0x85ebca77c2b2ae63ULL;
+    std::uint64_t s0 = kFnvOffset ^ kMul1;
+    std::uint64_t s1 = kFnvOffset ^ kMul2;
+    std::uint64_t s2 = kFnvOffset ^ kMul3;
+    std::uint64_t s3 = kFnvOffset ^ kMul4;
+
+    const char* p = data.data();
+    std::size_t rem = data.size();
+    while (rem >= 32) {
+        std::uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        std::memcpy(&w0, p, 8);
+        std::memcpy(&w1, p + 8, 8);
+        std::memcpy(&w2, p + 16, 8);
+        std::memcpy(&w3, p + 24, 8);
+        s0 = (s0 ^ w0) * kFnvPrime;
+        s1 = (s1 ^ w1) * kFnvPrime;
+        s2 = (s2 ^ w2) * kFnvPrime;
+        s3 = (s3 ^ w3) * kFnvPrime;
+        p += 32;
+        rem -= 32;
+    }
+    std::uint64_t h = (s0 ^ (s1 << 13 | s1 >> 51) ^ (s2 << 29 | s2 >> 35) ^ (s3 << 47 | s3 >> 17));
+    while (rem >= 8) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, p, 8);
+        h = (h ^ w) * kFnvPrime;
+        p += 8;
+        rem -= 8;
+    }
+    while (rem > 0) {
+        h ^= static_cast<unsigned char>(*p++);
+        h *= kFnvPrime;
+        --rem;
+    }
+    h ^= static_cast<std::uint64_t>(data.size());
+    h *= kFnvPrime;
+    h ^= (h >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= (h >> 33);
+    return h;
+}
+
+void hashHeaderAndKeywordPolicies(std::uint64_t& h, const AnalysisOptions& options) {
+    hashBytes(h, options.verilogHeaderPolicy.configurationKnown ? "H1" : "H0");
+    for (const auto& req : options.verilogHeaderPolicy.requirements) {
+        hashBytes(h, req.keyword);
+        hashBytes(h, req.caseSensitive ? "1" : "0");
+    }
+    hashBytes(h, options.verilogKeywordPolicy.configurationKnown ? "K1" : "K0");
+    for (const bool en : options.verilogKeywordPolicy.enabled) {
+        hashBytes(h, en ? "1" : "0");
+    }
+    hashBytes(h, options.enableYosysBackend ? "Y1" : "Y0");
+    if (options.yosysPath) {
+        hashBytes(h, core::pathToGenericUtf8(options.yosysPath->lexically_normal()));
+    } else {
+        hashBytes(h, "<auto-yosys>");
+    }
+}
+
+struct CacheEntry {
+    std::uint64_t key{0};
+    CachedFileAnalysis data;
+};
+
+struct CacheStorage {
+    mutable std::mutex mutex;
+    std::unordered_map<std::string, CacheEntry> entries;
+};
+
+CacheStorage& storage() {
+    static CacheStorage instance;
+    return instance;
+}
+
+bool readFileHashAndSize(const std::filesystem::path& path,
+                         std::uint64_t& outSize,
+                         std::uint64_t& outHash) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    std::uint64_t h = kFnvOffset;
+    std::uint64_t totalBytes = 0;
+    char buf[8192];
+    while (in) {
+        in.read(buf, sizeof(buf));
+        const auto got = in.gcount();
+        if (got > 0) {
+            totalBytes += static_cast<std::uint64_t>(got);
+            hashBytes(h, std::string_view(buf, static_cast<std::size_t>(got)));
+        }
+    }
+    if (in.bad()) return false;
+    outSize = totalBytes;
+    outHash = h;
+    return true;
+}
+
+bool readWholeFile(const std::filesystem::path& path, std::string& out) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const auto sz = in.tellg();
+    if (sz < 0) return false;
+    in.seekg(0, std::ios::beg);
+    out.resize(static_cast<std::size_t>(sz));
+    if (sz > 0) {
+        in.read(out.data(), sz);
+        if (!in || in.gcount() != sz) return false;
+    }
+    return true;
+}
+
+// Extracts statically specified `include "file"` / `include <file>` targets from
+// Verilog/SystemVerilog source while skipping line/block comments and string literals.
+// Sets `hasDynamicInclude = true` when a macro-computed include (`include `MACRO)
+// is encountered so callers can conservatively bypass disk cache.
+std::vector<std::string> scanVerilogIncludeDirectives(
+    std::string_view content, bool& hasDynamicInclude) {
+    std::vector<std::string> targets;
+    bool inBlockComment = false;
+    std::size_t i = 0;
+    const std::size_t n = content.size();
+    while (i < n) {
+        if (inBlockComment) {
+            if (i + 1 < n && content[i] == '*' && content[i + 1] == '/') {
+                inBlockComment = false;
+                i += 2;
+            } else {
+                ++i;
+            }
+            continue;
+        }
+        const char c = content[i];
+        if (c == '/' && i + 1 < n && content[i + 1] == '/') {
+            i += 2;
+            while (i < n && content[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && content[i + 1] == '*') {
+            inBlockComment = true;
+            i += 2;
+            continue;
+        }
+        if (c == '"') {
+            ++i;
+            while (i < n && content[i] != '"') {
+                if (content[i] == '\\' && i + 1 < n) i += 2;
+                else ++i;
+            }
+            if (i < n) ++i;
+            continue;
+        }
+        if (c == '`') {
+            std::size_t j = i + 1;
+            while (j < n && (content[j] == ' ' || content[j] == '\t')) ++j;
+            const std::size_t wordStart = j;
+            while (j < n && (std::isalnum(static_cast<unsigned char>(content[j])) || content[j] == '_')) ++j;
+            const std::string_view directive = content.substr(wordStart, j - wordStart);
+            if (directive == "include") {
+                while (j < n && (content[j] == ' ' || content[j] == '\t')) ++j;
+                if (j < n && (content[j] == '"' || content[j] == '<')) {
+                    const char closeCh = content[j] == '"' ? '"' : '>';
+                    ++j;
+                    const std::size_t pathStart = j;
+                    while (j < n && content[j] != closeCh && content[j] != '\n' && content[j] != '\r') ++j;
+                    if (j < n && content[j] == closeCh && j > pathStart) {
+                        targets.emplace_back(content.substr(pathStart, j - pathStart));
+                        ++j;
+                    } else {
+                        hasDynamicInclude = true;
+                    }
+                } else {
+                    // Macro-expanded or malformed include path: cannot prove static deps
+                    hasDynamicInclude = true;
+                }
+                i = j;
+                continue;
+            }
+        }
+        ++i;
+    }
+    return targets;
+}
+
+std::optional<std::filesystem::path> resolveIncludeCandidate(
+    const std::filesystem::path& includingFile,
+    std::string_view includeTarget,
+    const std::vector<std::filesystem::path>& includeDirs) {
+    const std::filesystem::path rel = core::pathFromUtf8(includeTarget);
+    std::error_code ec;
+    const auto normalizeResolved = [&](const std::filesystem::path& p) {
+        std::error_code absEc;
+        const auto abs = std::filesystem::absolute(p, absEc);
+        if (!absEc && !abs.empty()) return abs.lexically_normal();
+        return p.lexically_normal();
+    };
+    if (rel.is_absolute()) {
+        if (std::filesystem::is_regular_file(rel, ec)) return rel.lexically_normal();
+        return std::nullopt;
+    }
+    // Match vendorpp (yosys_preproc.cpp) & parser/preprocessor.cpp exact include precedence:
+    // 1. Current working directory first (`open_native_file(ff, fn)`)
+    if (std::filesystem::is_regular_file(rel, ec)) {
+        return normalizeResolved(rel);
+    }
+    // 2. Including file's own parent directory (same-dir local.vh & nested relative includes)
+    if (!includingFile.empty() && includingFile.has_parent_path()) {
+        const auto localCandidate = includingFile.parent_path() / rel;
+        if (std::filesystem::is_regular_file(localCandidate, ec)) {
+            return normalizeResolved(localCandidate);
+        }
+    }
+    // 3. Explicit -I include directories in exact CLI order
+    for (const auto& dir : includeDirs) {
+        const auto candidate = dir / rel;
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+            return normalizeResolved(candidate);
+        }
+    }
+    return std::nullopt;
+}
+
+bool collectRecursiveIncludeDepsFromContent(
+    const std::filesystem::path& filePath,
+    std::string_view content,
+    const std::vector<std::filesystem::path>& includeDirs,
+    std::set<std::string>& visitedKeys,
+    std::vector<std::filesystem::path>& resolvedOrder,
+    std::uint64_t& h,
+    int depth) {
+    if (depth > 64) return false;
+    if (content.find('`') == std::string_view::npos) return true;
+    bool hasDynamicInclude = false;
+    const auto directives = scanVerilogIncludeDirectives(content, hasDynamicInclude);
+    if (hasDynamicInclude) return false;
+    for (const auto& target : directives) {
+        hashBytes(h, "INC_DIR");
+        hashBytes(h, target);
+        const auto resolved = resolveIncludeCandidate(filePath, target, includeDirs);
+        if (!resolved) {
+            // Unresolved include: hash negative resolution state so creating the file later invalidates
+            hashBytes(h, "INC_MISSING");
+            continue;
+        }
+        const std::string key = core::pathToGenericUtf8(*resolved);
+        hashBytes(h, "INC_HIT");
+        hashBytes(h, key);
+        if (visitedKeys.insert(key).second) {
+            resolvedOrder.push_back(*resolved);
+            std::string incContent;
+            if (!readWholeFile(*resolved, incContent)) return false;
+            if (!collectRecursiveIncludeDepsFromContent(*resolved, incContent, includeDirs,
+                                                        visitedKeys, resolvedOrder, h, depth + 1)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool isPotentialHeaderFile(const std::filesystem::path& p) {
+    if (Analyzer::languageFromPath(p) != core::HdlLanguage::Unknown) return true;
+    auto ext = core::pathToGenericUtf8(p.extension());
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return ext == ".vh" || ext == ".svh" || ext == ".h" || ext == ".inc" || ext == ".pkg";
+}
+
+} // namespace
+
+std::uint64_t computeFileCacheKey(
+    const core::SourceFile& source,
+    const AnalysisOptions& options,
+    const parser::FrontendPreprocessorResult* frontend,
+    std::size_t inputOrdinal) {
+    std::uint64_t h = kFnvOffset;
+    hashBytes(h, core::pathToGenericUtf8(source.path().lexically_normal()));
+    hashBytes(h, source.content());
+    hashU64(h, static_cast<std::uint64_t>(source.language()));
+    hashU64(h, static_cast<std::uint64_t>(inputOrdinal));
+    hashBytes(h, options.standardId);
+    if (options.topModule) hashBytes(h, *options.topModule);
+    hashBytes(h, options.countOnly ? "1" : "0");
+    hashBytes(h, options.mandatoryOnly ? "1" : "0");
+    hashU64(h, static_cast<std::uint64_t>(options.fsmOptimizationPriority));
+    hashU64(h, static_cast<std::uint64_t>(options.powerOnPolicy.technology));
+    hashBytes(h, !options.powerOnPolicy.acceptInitialBlocks ? "u" :
+                 (*options.powerOnPolicy.acceptInitialBlocks ? "1" : "0"));
+    hashHeaderAndKeywordPolicies(h, options);
+    for (const auto& inc : options.includeDirectories) hashBytes(h, core::pathToGenericUtf8(inc));
+    for (const auto& def : options.defines) hashBytes(h, def);
+    for (const auto& dis : options.disabledRules) hashBytes(h, dis);
+    for (const auto& bb : options.blackBoxes) hashBytes(h, bb);
+    for (const auto& ex : options.excludePatterns) hashBytes(h, ex);
+    for (const auto& ov : options.severityOverrides) {
+        hashBytes(h, ov.ruleId);
+        hashU64(h, static_cast<std::uint64_t>(ov.severity));
+    }
+
+    // Bind actual preprocessed frontend view (cross-file macros, expanded text,
+    // source-line origin mappings, included header snapshots, and preprocessor issues)
+    // so modifying an earlier macro-defining file or header ALWAYS invalidates this key.
+    if (frontend) {
+        hashBytes(h, "FE1");
+        hashBytes(h, frontend->source.content());
+        hashU64(h, static_cast<std::uint64_t>(frontend->initialMacroNames.size()));
+        for (const auto& macro : frontend->initialMacroNames) {
+            hashBytes(h, macro);
+        }
+        hashU64(h, static_cast<std::uint64_t>(frontend->includedFiles.size()));
+        for (const auto& incPath : frontend->includedFiles) {
+            hashBytes(h, core::pathToGenericUtf8(incPath.lexically_normal()));
+        }
+        hashU64(h, static_cast<std::uint64_t>(frontend->includedSources.size()));
+        for (const auto& incSrc : frontend->includedSources) {
+            hashBytes(h, core::pathToGenericUtf8(incSrc.path().lexically_normal()));
+            hashBytes(h, incSrc.content());
+        }
+        hashU64(h, static_cast<std::uint64_t>(frontend->ambiguousInputFiles.size()));
+        for (const auto& amb : frontend->ambiguousInputFiles) {
+            hashBytes(h, core::pathToGenericUtf8(amb.lexically_normal()));
+        }
+        hashU64(h, static_cast<std::uint64_t>(frontend->origins.size()));
+        for (const auto& orig : frontend->origins) {
+            hashBytes(h, core::pathToGenericUtf8(orig.file.lexically_normal()));
+            hashU64(h, static_cast<std::uint64_t>(orig.line));
+        }
+        hashU64(h, static_cast<std::uint64_t>(frontend->issues.size()));
+        for (const auto& iss : frontend->issues) {
+            hashBytes(h, iss.ruleId);
+            hashBytes(h, iss.message);
+            hashBytes(h, core::pathToGenericUtf8(iss.location.file.lexically_normal()));
+            hashU64(h, static_cast<std::uint64_t>(iss.location.line));
+            hashU64(h, static_cast<std::uint64_t>(iss.location.column));
+        }
+    } else {
+        hashBytes(h, "FE0");
+    }
+    return h;
+}
+
+IncrementalAnalysisCache& IncrementalAnalysisCache::global() {
+    static IncrementalAnalysisCache instance;
+    return instance;
+}
+
+std::optional<CachedFileAnalysis> IncrementalAnalysisCache::lookup(
+    const std::filesystem::path& file, std::uint64_t key) const {
+    auto& st = storage();
+    std::lock_guard lock(st.mutex);
+    const auto it = st.entries.find(core::pathToGenericUtf8(file.lexically_normal()));
+    if (it == st.entries.end() || it->second.key != key) return std::nullopt;
+    return it->second.data;
+}
+
+void IncrementalAnalysisCache::store(
+    const std::filesystem::path& file, std::uint64_t key,
+    const CachedFileAnalysis& entry) {
+    auto& st = storage();
+    std::lock_guard lock(st.mutex);
+    if (st.entries.size() > 2048) st.entries.clear();
+    st.entries[core::pathToGenericUtf8(file.lexically_normal())] = CacheEntry{key, entry};
+}
+
+void IncrementalAnalysisCache::clear() {
+    auto& st = storage();
+    std::lock_guard lock(st.mutex);
+    st.entries.clear();
+}
+
+std::size_t IncrementalAnalysisCache::size() const {
+    auto& st = storage();
+    std::lock_guard lock(st.mutex);
+    return st.entries.size();
+}
+
+namespace {
+
+bool hashFileContents(std::uint64_t& h, const std::filesystem::path& path) {
+    std::uint64_t sz = 0, fileHash = 0;
+    if (!readFileHashAndSize(path, sz, fileHash)) return false;
+    hashBytes(h, core::pathToGenericUtf8(path.lexically_normal()));
+    hashU64(h, sz);
+    hashU64(h, fileHash);
+    return true;
+}
+
+std::string hexFingerprint(std::uint64_t fp) {
+    std::ostringstream ss;
+    ss << std::hex << std::setfill('0') << std::setw(16) << fp;
+    return ss.str();
+}
+
+std::filesystem::path diskCacheFilePath(const std::filesystem::path& cacheDir,
+                                        std::uint64_t fingerprint,
+                                        std::string_view format) {
+    return cacheDir / (hexFingerprint(fingerprint) + "_" + std::string(format) + ".cache");
+}
+
+} // namespace
+
+std::vector<DiskCacheDependency> buildDiskCacheDependencies(
+    const std::vector<std::filesystem::path>& dependencyPaths) {
+    std::vector<DiskCacheDependency> deps;
+    std::set<std::string> seen;
+    for (const auto& p : dependencyPaths) {
+        std::error_code ec;
+        const auto abs = std::filesystem::absolute(p, ec);
+        const auto norm = (!ec && !abs.empty()) ? abs.lexically_normal() : p.lexically_normal();
+        const std::string key = core::pathToGenericUtf8(norm);
+        if (key.empty() || !seen.insert(key).second) continue;
+        std::uint64_t sz = 0, fileHash = 0;
+        if (!readFileHashAndSize(norm, sz, fileHash)) continue;
+        deps.push_back({key, sz, fileHash});
+    }
+    return deps;
+}
+
+std::optional<std::uint64_t> computeProjectDiskFingerprint(
+    const std::vector<std::filesystem::path>& inputs,
+    const AnalysisOptions& options,
+    std::string_view format,
+    std::string_view failOn,
+    bool failOnRegression,
+    const std::optional<std::filesystem::path>& baselinePath,
+    const std::optional<std::filesystem::path>& compareReportPath) {
+    std::uint64_t h = kFnvOffset;
+    const auto info = application_info();
+    hashBytes(h, kDiskCacheMagic);
+    hashBytes(h, info.version);
+    hashBytes(h, format);
+    hashBytes(h, failOn);
+    hashBytes(h, failOnRegression ? "1" : "0");
+    hashBytes(h, options.standardId);
+    if (options.topModule) hashBytes(h, *options.topModule);
+    hashBytes(h, options.countOnly ? "1" : "0");
+    hashBytes(h, options.mandatoryOnly ? "1" : "0");
+    hashU64(h, static_cast<std::uint64_t>(options.fsmOptimizationPriority));
+    hashU64(h, static_cast<std::uint64_t>(options.powerOnPolicy.technology));
+    hashBytes(h, !options.powerOnPolicy.acceptInitialBlocks ? "u" :
+                 (*options.powerOnPolicy.acceptInitialBlocks ? "1" : "0"));
+    hashHeaderAndKeywordPolicies(h, options);
+    for (const auto& d : options.defines) hashBytes(h, d);
+    for (const auto& dis : options.disabledRules) hashBytes(h, dis);
+    for (const auto& bb : options.blackBoxes) hashBytes(h, bb);
+    for (const auto& ex : options.excludePatterns) hashBytes(h, ex);
+    for (const auto& ov : options.severityOverrides) {
+        hashBytes(h, ov.ruleId);
+        hashU64(h, static_cast<std::uint64_t>(ov.severity));
+    }
+    for (const auto& w : options.waivers) {
+        hashBytes(h, w.ruleId);
+        hashBytes(h, w.filePattern);
+        hashBytes(h, w.reason);
+        hashBytes(h, w.author);
+        hashBytes(h, w.approver);
+        hashBytes(h, w.createdAt);
+        if (w.line) hashU64(h, static_cast<std::uint64_t>(*w.line));
+        if (w.signal) hashBytes(h, *w.signal);
+    }
+
+    // Collect & hash all HDL inputs in exact deterministic order
+    std::vector<std::filesystem::path> files;
+    std::set<std::filesystem::path> seen;
+    std::error_code ec;
+    for (const auto& input : inputs) {
+        if (std::filesystem::is_regular_file(input, ec)) {
+            if (Analyzer::languageFromPath(input) != core::HdlLanguage::Unknown && seen.insert(input).second) {
+                files.push_back(input);
+            }
+        } else if (std::filesystem::is_directory(input, ec)) {
+            std::vector<std::filesystem::path> dirFiles;
+            for (const auto& ent : std::filesystem::recursive_directory_iterator(
+                     input, std::filesystem::directory_options::skip_permission_denied, ec)) {
+                if (ent.is_regular_file(ec) &&
+                    Analyzer::languageFromPath(ent.path()) != core::HdlLanguage::Unknown) {
+                    dirFiles.push_back(ent.path());
+                }
+            }
+            std::ranges::sort(dirFiles);
+            for (const auto& f : dirFiles) {
+                if (seen.insert(f).second) files.push_back(f);
+            }
+        } else {
+            return std::nullopt;
+        }
+    }
+    if (files.empty()) return std::nullopt;
+    hashU64(h, static_cast<std::uint64_t>(files.size()));
+    std::set<std::string> visitedIncludes;
+    std::vector<std::filesystem::path> resolvedIncludes;
+    for (const auto& f : files) {
+        std::string content;
+        if (!readWholeFile(f, content)) return std::nullopt;
+        hashBytes(h, core::pathToGenericUtf8(f.lexically_normal()));
+        hashU64(h, static_cast<std::uint64_t>(content.size()));
+        hashU64(h, fastChecksum64(content));
+        const auto lang = Analyzer::languageFromPath(f);
+        if (lang == core::HdlLanguage::Verilog || lang == core::HdlLanguage::SystemVerilog) {
+            if (!collectRecursiveIncludeDepsFromContent(f, content, options.includeDirectories,
+                                                        visitedIncludes, resolvedIncludes, h, 0)) {
+                // Dynamic/macro-computed include or unreadable include: safe cache miss
+                return std::nullopt;
+            }
+        }
+    }
+    // Hash content of every recursively resolved include dependency (same-dir + nested)
+    hashU64(h, static_cast<std::uint64_t>(resolvedIncludes.size()));
+    for (const auto& dep : resolvedIncludes) {
+        if (!hashFileContents(h, dep)) return std::nullopt;
+    }
+
+    // Hash headers in include directories so -I header additions/edits always invalidate cache
+    for (const auto& incDir : options.includeDirectories) {
+        hashBytes(h, core::pathToGenericUtf8(incDir));
+        if (!std::filesystem::is_directory(incDir, ec)) continue;
+        std::vector<std::filesystem::path> headers;
+        for (const auto& ent : std::filesystem::recursive_directory_iterator(
+                 incDir, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (ent.is_regular_file(ec) && isPotentialHeaderFile(ent.path())) {
+                headers.push_back(ent.path());
+            }
+        }
+        std::ranges::sort(headers);
+        for (const auto& hf : headers) {
+            if (!hashFileContents(h, hf)) return std::nullopt;
+        }
+    }
+
+    for (const auto& cf : options.constraintFiles) {
+        if (!hashFileContents(h, cf)) return std::nullopt;
+    }
+    if (baselinePath && !hashFileContents(h, *baselinePath)) return std::nullopt;
+    if (compareReportPath && !hashFileContents(h, *compareReportPath)) return std::nullopt;
+
+    return h;
+}
+
+std::optional<DiskReportCacheEntry> tryLoadDiskReportCache(
+    const std::filesystem::path& cacheDir,
+    std::uint64_t fingerprint,
+    std::string_view format) {
+    const auto path = diskCacheFilePath(cacheDir, fingerprint, format);
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+
+    std::string magic, fpLine, rcLine, sizeLine, hashLine, depCountLine;
+    if (!std::getline(in, magic) || magic != kDiskCacheMagic) return std::nullopt;
+    if (!std::getline(in, fpLine) || fpLine != hexFingerprint(fingerprint)) return std::nullopt;
+    if (!std::getline(in, rcLine)) return std::nullopt;
+    if (!std::getline(in, sizeLine)) return std::nullopt;
+    if (!std::getline(in, hashLine)) return std::nullopt;
+    if (!std::getline(in, depCountLine)) return std::nullopt;
+
+    DiskReportCacheEntry entry;
+    std::uint64_t expectedBytes = 0;
+    std::size_t depCount = 0;
+    try {
+        entry.exitCode = std::stoi(rcLine);
+        expectedBytes = std::stoull(sizeLine);
+        depCount = static_cast<std::size_t>(std::stoull(depCountLine));
+    } catch (...) {
+        return std::nullopt;
+    }
+    if (depCount > 65536) return std::nullopt;
+
+    entry.dependencies.reserve(depCount);
+    for (std::size_t i = 0; i < depCount; ++i) {
+        std::string depLine;
+        if (!std::getline(in, depLine)) return std::nullopt;
+        const auto tab1 = depLine.find('\t');
+        const auto tab2 = tab1 == std::string::npos ? std::string::npos : depLine.find('\t', tab1 + 1);
+        if (tab1 == std::string::npos || tab2 == std::string::npos) return std::nullopt;
+        DiskCacheDependency dep;
+        try {
+            dep.byteSize = std::stoull(depLine.substr(0, tab1));
+            dep.contentHash = std::stoull(depLine.substr(tab1 + 1, tab2 - tab1 - 1), nullptr, 16);
+        } catch (...) {
+            return std::nullopt;
+        }
+        dep.normalizedPath = depLine.substr(tab2 + 1);
+        // Re-verify live dependency integrity on disk
+        std::uint64_t liveSize = 0, liveHash = 0;
+        if (!readFileHashAndSize(core::pathFromUtf8(dep.normalizedPath), liveSize, liveHash)) {
+            return std::nullopt;
+        }
+        if (liveSize != dep.byteSize || liveHash != dep.contentHash) {
+            return std::nullopt;
+        }
+        entry.dependencies.push_back(std::move(dep));
+    }
+
+    const auto payloadStart = in.tellg();
+    in.seekg(0, std::ios::end);
+    const auto fileEnd = in.tellg();
+    if (payloadStart < 0 || fileEnd < payloadStart) return std::nullopt;
+    const auto remaining = static_cast<std::uint64_t>(fileEnd - payloadStart);
+    if (remaining != expectedBytes) return std::nullopt;
+
+    in.seekg(payloadStart);
+    entry.payload.resize(static_cast<std::size_t>(expectedBytes));
+    if (expectedBytes > 0) {
+        in.read(entry.payload.data(), static_cast<std::streamsize>(expectedBytes));
+        if (!in || static_cast<std::uint64_t>(in.gcount()) != expectedBytes) return std::nullopt;
+    }
+
+    // Strict payload integrity checksum verification
+    if (hexFingerprint(fastChecksum64(entry.payload)) != hashLine) return std::nullopt;
+
+    return entry;
+}
+
+void saveDiskReportCache(
+    const std::filesystem::path& cacheDir,
+    std::uint64_t fingerprint,
+    std::string_view format,
+    const DiskReportCacheEntry& entry) {
+    std::error_code ec;
+    std::filesystem::create_directories(cacheDir, ec);
+    if (ec) return;
+
+    const auto targetPath = diskCacheFilePath(cacheDir, fingerprint, format);
+    static std::atomic<std::uint64_t> tmpSeq{0};
+#ifdef _WIN32
+    const auto pid = static_cast<unsigned long>(_getpid());
+#else
+    const auto pid = static_cast<unsigned long>(::getpid());
+#endif
+    const auto seq = tmpSeq.fetch_add(1, std::memory_order_relaxed);
+    const auto tmpPath = cacheDir / (hexFingerprint(fingerprint) + "_" + std::string(format) +
+                                     ".tmp." + std::to_string(pid) + "." + std::to_string(seq));
+
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out << kDiskCacheMagic << '\n'
+            << hexFingerprint(fingerprint) << '\n'
+            << entry.exitCode << '\n'
+            << entry.payload.size() << '\n'
+            << hexFingerprint(fastChecksum64(entry.payload)) << '\n'
+            << entry.dependencies.size() << '\n';
+        for (const auto& dep : entry.dependencies) {
+            out << dep.byteSize << '\t' << hexFingerprint(dep.contentHash) << '\t' << dep.normalizedPath << '\n';
+        }
+        out.write(entry.payload.data(), static_cast<std::streamsize>(entry.payload.size()));
+        out.flush();
+        if (!out) {
+            out.close();
+            std::filesystem::remove(tmpPath, ec);
+            return;
+        }
+    }
+
+    // Atomic replace so concurrent readers never observe partial/truncated cache files
+#ifdef _WIN32
+    const auto srcW = tmpPath.wstring();
+    const auto dstW = targetPath.wstring();
+    if (!MoveFileExW(srcW.c_str(), dstW.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmpPath, ec);
+    }
+#else
+    std::filesystem::rename(tmpPath, targetPath, ec);
+    if (ec) {
+        std::filesystem::remove(tmpPath, ec);
+    }
+#endif
+}
+
+} // namespace fpga::analysis

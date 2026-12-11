@@ -1,0 +1,823 @@
+#include "cli/command_line.h"
+#include "analysis/analyzer.h"
+#include "analysis/analysis_cache.h"
+#include "analysis/auto_fixer.h"
+#include "analysis/baseline.h"
+#include "analysis/report_diff.h"
+#include "analysis/rule_catalog.h"
+#include "analysis/rule_localization.h"
+#include "analysis/ruleset_io.h"
+#include "analysis/standard_profiles.h"
+#include "analysis/waiver_store.h"
+#include "report/problem_descriptions.h"
+#include "core/application_info.h"
+#include "core/platform_path.h"
+#include "project/config_file.h"
+#include "project/eda_project_importer.h"
+#include "project/file_list.h"
+#include "report/report_writer.h"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
+#include <ostream>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fpga::cli {
+namespace {
+std::string_view severityChinese(analysis::Severity severity) {
+    switch (severity) {
+    case analysis::Severity::Critical: return "严重";
+    case analysis::Severity::Error: return "错误";
+    case analysis::Severity::Warning: return "警告";
+    case analysis::Severity::Suggestion: return "建议";
+    case analysis::Severity::Info: return "提示";
+    }
+    return "未知";
+}
+
+void help(std::ostream& out) {
+    const auto info = application_info();
+    out << info.name << "\n"
+        << "用法：fpga_analyzer_cli [选项] <文件或目录>...\n\n"
+        << "选项：\n"
+        << "  -h, --help          显示此帮助\n"
+        << "  --version           显示版本\n"
+        << "  --list-rules        列出 Verilog 标准规则\n"
+        << "  --list-standards    列出 GJB 标准规则集及当前实现覆盖\n"
+        << "  --list-standard-rules ID  列出标准条款、级别、强制属性和实现映射\n"
+        << "  --standard ID       选择规则集：gjb10157 或 gjb9765（默认：gjb10157）\n"
+        << "  --top-module NAME   指定唯一顶层 module/entity（顶层相关规则使用）\n"
+        << "  --fsm-priority P    FSM 优化目标：area（面积）、speed（速度）、unspecified（未指定，默认）\n"
+        << "  --fpga-technology T 器件类型：sram、non-sram、unspecified（默认）\n"
+        << "  --initial-blocks P 上电初始化 initial 策略：accept、ignore、unspecified（默认）\n"
+        << "  --line-count        仅统计原始 HDL 源码行数，不运行规则检查\n"
+        << "  --describe-rule ID  显示指定规则的元数据和修改建议\n"
+        << "  --format FORMAT     text、json、sarif、html、csv（行数）或 docx（问题描述）；默认 text\n\n"
+        << "  -o, --output FILE   将报告写入文件，而不是标准输出\n"
+        << "  --fail-on LEVEL     达到指定级别时返回 1：info、warning、error、critical、none\n"
+        << "                      （默认：warning）\n\n"
+        << "  --config FILE       加载工程配置（默认读取当前目录的 .fpga-lint.conf）\n"
+        << "                      文件头策略：header-policy；关键字：header-keyword（见项目配置文档）\n"
+        << "                      命名关键字：keyword-policy、keyword-category（厂商默认类别未知）\n"
+        << "  -f, --file-list F   从清单加载 HDL 输入、include 路径和宏\n"
+        << "                      保留输入/清单顺序；目录内按路径排序，跨文件宏请按定义顺序列出\n"
+        << "  --baseline FILE     忽略基线文件中已记录的问题\n"
+        << "  --write-baseline F  写入当前问题基线并成功退出\n"
+        << "  --constraints FILE  加载时序约束文件（.xdc/.sdc/.ucf），支持重复指定\n"
+        << "  --eda-project FILE  导入 EDA 工程（Vivado .xpr / Quartus .qsf / Libero .prj）\n"
+        << "  --waivers FILE      加载结构化豁免清单 JSON 文件（记录理由与审批人）\n"
+        << "  --mandatory-only    仅执行强制要求（R 类）门禁检查\n"
+        << "  --diff-base REF     增量 Git 差异检查，仅扫描相对 REF 变更的 HDL 文件\n"
+        << "  --incremental-cache 启用文件级增量分析缓存加速\n"
+        << "  --cache-dir DIR     启用持久化磁盘缓存目录（源码/约束未变时毫秒级复用）\n"
+        << "  --compare-report F  与历史 JSON 报告对比，输出新增/已修复/存量回归分析\n"
+        << "  --fail-on-regression 仅在相对 --compare-report 出现新增回归问题时返回 1\n"
+        << "  --fix-dry-run       生成安全自动修复方案并预览 Unified Diff（不改写文件）\n"
+        << "  --fix-apply         应用安全自动修复方案到磁盘源码文件\n"
+        << "  --disable RULE      禁用规则，可重复指定\n"
+        << "  --severity R=L      VHDL 等级覆盖：info、warning、error 或 critical；Verilog 等级固定\n"
+        << "  --blackbox UNIT     将未解析 module/entity 作为外部 IP\n"
+        << "  --exclude GLOB      排除匹配的 HDL 路径，可重复指定\n\n"
+        << "  -I, --include-dir D 添加 Verilog/SystemVerilog include 目录\n"
+        << "  -D, --define MACRO  定义条件编译宏 MACRO 或 MACRO=value\n\n"
+        << "退出码：0 无阻断问题，1 发现达到阈值的问题，2 输入或分析错误。\n"
+        << "支持扩展名：.v .vh .sv .svh .vhd .vhdl\n";
+}
+std::vector<std::filesystem::path> collectGitChangedHdlFiles(
+    const std::filesystem::path& startDir,
+    std::string_view diffBase,
+    std::string& errorOut) {
+    const auto runGit = [&](const std::string& args) -> std::optional<std::string> {
+        const std::string cmd = "git -c core.quotepath=false -C " +
+            core::shellQuoteArg(core::pathToUtf8(startDir)) + " " + args + " 2>&1";
+#ifdef _WIN32
+        const std::wstring wideCmd = core::utf8ToWide(cmd);
+        FILE* pipe = _wpopen(wideCmd.c_str(), L"r");
+#else
+        FILE* pipe = popen(cmd.c_str(), "r");
+#endif
+        if (!pipe) return std::nullopt;
+        std::string out;
+        char buf[512];
+        while (std::fgets(buf, sizeof(buf), pipe)) out += buf;
+#ifdef _WIN32
+        const int rc = _pclose(pipe);
+#else
+        const int rc = pclose(pipe);
+#endif
+        if (rc != 0) {
+            errorOut = "git 命令执行失败：" + out;
+            return std::nullopt;
+        }
+        return out;
+    };
+    const auto rootOut = runGit("rev-parse --show-toplevel");
+    if (!rootOut) return {};
+    std::string rootStr = *rootOut;
+    while (!rootStr.empty() && (rootStr.back() == '\n' || rootStr.back() == '\r')) rootStr.pop_back();
+    const std::filesystem::path repoRoot = core::pathFromUtf8(rootStr);
+
+    const auto diffOut = runGit("diff --name-only --diff-filter=ACMR " + core::shellQuoteArg(diffBase));
+    if (!diffOut) return {};
+    std::set<std::filesystem::path> changed;
+    std::istringstream ss(*diffOut);
+    for (std::string rel; std::getline(ss, rel);) {
+        while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
+        if (rel.empty()) continue;
+        const auto full = (repoRoot / core::pathFromUtf8(rel)).lexically_normal();
+        if (analysis::Analyzer::languageFromPath(full) != core::HdlLanguage::Unknown) {
+            changed.insert(full);
+        }
+    }
+    return {changed.begin(), changed.end()};
+}
+} // namespace
+
+int run(std::span<const std::string_view> arguments, std::ostream& out, std::ostream& err) {
+    const auto info = application_info();
+    if (arguments.empty() || (arguments.size() == 1 &&
+        (arguments[0] == "--help" || arguments[0] == "-h"))) {
+        help(out);
+        return 0;
+    }
+    if (arguments.size() == 1 && arguments[0] == "--version") {
+        out << info.name << ' ' << info.version << '\n';
+        return 0;
+    }
+    if (arguments.size() == 1 && arguments[0] == "--list-rules") {
+        out << "规则 ID\t严重级\t适用语言\t规则摘要\n";
+        for (const auto& entry : analysis::standardRuleInventory()) {
+            if (entry.standardId != "GJB10157-2021") continue;
+            const auto detail = analysis::findStandardRuleDetail(entry.clauseId);
+            out << analysis::standardRuleDisplayId(entry.clauseId) << '\t'
+                << severityChinese(entry.severity) << "\tVerilog\t"
+                << (detail ? detail->summary : "") << '\n';
+        }
+        return 0;
+    }
+    if (arguments.size() == 1 && arguments[0] == "--list-standards") {
+        out << "标准 ID\t语言\t规则数\t强制规则\t自动检查\t工程上下文\t人工复核\t名称\n";
+        for (const auto& profile : analysis::standardProfiles()) {
+            std::size_t automated = 0;
+            std::size_t projectContext = 0;
+            std::size_t manualReview = 0;
+            for (const auto& entry : analysis::standardRuleInventory()) {
+                if (entry.standardId != profile.id) continue;
+                const auto detail = analysis::findStandardRuleDetail(entry.clauseId);
+                if (!detail) continue;
+                if (detail->assessmentMode == analysis::StandardAssessmentMode::Automated) ++automated;
+                else if (detail->assessmentMode == analysis::StandardAssessmentMode::ProjectContext) ++projectContext;
+                else ++manualReview;
+            }
+            out << profile.id << '\t' << profile.language << '\t' << profile.observedRules
+                << '\t' << profile.compulsoryRules << '\t' << automated << '\t'
+                << projectContext << '\t' << manualReview << '\t' << profile.title << '\n';
+        }
+        out << "说明：" << analysis::standardRuleInventory().size()
+            << " 条均登记；工程上下文与人工复核项不会被静默判定为通过。\n";
+        return 0;
+    }
+    if (arguments.size() == 1 && arguments[0] == "--list-standard-rules") {
+        err << "--list-standard-rules 缺少标准 ID。\n";
+        return 2;
+    }
+    if (arguments.size() == 2 && arguments[0] == "--list-standard-rules") {
+        const auto profile = analysis::findStandardProfile(arguments[1]);
+        if (!profile) {
+            err << "未知标准 ID：" << arguments[1]
+                << "。请使用 --list-standards 查看标准规则集。\n";
+            return 2;
+        }
+        out << profile->id << "（" << profile->language << "）\n"
+            << "规则编号\t严重级\t强制\t评估方式\t规则摘要\n";
+        for (const auto& entry : analysis::standardRuleInventory()) {
+            if (entry.standardId != profile->id) continue;
+            const auto detail = analysis::findStandardRuleDetail(entry.clauseId);
+            out << analysis::standardRuleDisplayId(entry.clauseId) << '\t'
+                << severityChinese(entry.severity) << '\t'
+                << (entry.compulsory ? "是" : "否") << '\t'
+                << (detail ? analysis::standardAssessmentModeName(detail->assessmentMode) : "missing")
+                << '\t' << (detail ? detail->summary : "缺少规则元数据");
+            out << '\n';
+        }
+        return 0;
+    }
+    if (arguments.size() == 1 && arguments[0] == "--describe-rule") {
+        err << "--describe-rule 缺少规则 ID。\n";
+        return 2;
+    }
+    if (arguments.size() == 2 && arguments[0] == "--describe-rule") {
+        if(arguments[1].starts_with("GJB10157.")){err<<"Verilog 仅接受 R-X-X、A-X-X 标准规则编号。\n";return 2;}
+        const auto rule = analysis::findRule(arguments[1]);
+        if (!rule) {
+            const auto separator = arguments[1].find(':');
+            const auto detail = separator == std::string_view::npos
+                ? (arguments[1].starts_with("GJB9765.") ? analysis::findStandardRuleDetail(arguments[1]) : analysis::findStandardRuleDetail("gjb10157",arguments[1]))
+                : analysis::findStandardRuleDetail(arguments[1].substr(0, separator),
+                      arguments[1].substr(separator + 1));
+            const auto* example = separator == std::string_view::npos
+                ? (arguments[1].starts_with("GJB9765.") ? analysis::findStandardRuleExample(arguments[1]) : analysis::findStandardRuleExample("gjb10157",arguments[1]))
+                : analysis::findStandardRuleExample(arguments[1].substr(0, separator),
+                      arguments[1].substr(separator + 1));
+            if (!detail || !example) {
+                err << "未知规则 ID 或跨标准歧义：" << arguments[1]
+                    << "。公开编号重复时请使用 标准ID:规则ID，例如 GJB9765:R-2-1。\n";
+                return 2;
+            }
+            out << analysis::standardRuleDisplayId(detail->clauseId) << '\n'
+                << "判定方式：" << analysis::standardAssessmentModeName(detail->assessmentMode) << '\n'
+                << "检测层次：" << analysis::standardRuleFactLayer(detail->clauseId) << '\n'
+                << "规则摘要：" << detail->summary << '\n'
+                << example->compliant << '\n'
+                << example->violating << '\n'
+                << "证据：" << example->evidenceBasis << '\n';
+            const auto [badCode, goodCode] = analysis::findStandardRuleCodeSnippets(detail->clauseId);
+            if (!badCode.empty() && !goodCode.empty()) {
+                out << "--- 违规示例 ---\n" << badCode << "\n--- 合规示例 ---\n" << goodCode << '\n';
+            }
+            return 0;
+        }
+        err << "仅支持标准规则编号 R-X-X、A-X-X；请使用 --list-standard-rules 查看。\n";
+        return 2;
+
+    }
+    std::optional<std::filesystem::path> configPath;
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        if (arguments[i] == "--config") {
+            if (++i == arguments.size()) {
+                err << "--config 缺少文件路径。\n";
+                return 2;
+            }
+            configPath = core::pathFromUtf8(arguments[i]);
+        }
+    }
+    if (!configPath && std::filesystem::is_regular_file(".fpga-lint.conf")) {
+        configPath = ".fpga-lint.conf";
+    }
+    project::ConfigFile config;
+    if (configPath) {
+        auto loaded = project::loadConfigFile(*configPath);
+        if (!loaded.errors.empty()) {
+            for (const auto& error : loaded.errors) err << error << '\n';
+            return 2;
+        }
+        config = std::move(loaded.config);
+    }
+
+    std::string format = "text";
+    std::string failOn = config.failOn.value_or("warning");
+    auto analysisOptions = std::move(config.analysis);
+#ifndef FPGA_INTERNAL_DETECTOR_TESTS
+    if (analysisOptions.standardId.empty()) analysisOptions.standardId = "GJB10157-2021";
+#endif
+    std::optional<std::filesystem::path> baselinePath = std::move(config.baseline);
+    std::optional<std::filesystem::path> writeBaselinePath;
+    std::optional<std::filesystem::path> waiversPath = std::move(config.waivers);
+    std::optional<std::filesystem::path> compareReportPath;
+    std::optional<std::filesystem::path> cacheDirPath;
+    std::optional<std::filesystem::path> rulesetPath;
+    std::optional<std::filesystem::path> exportRulesetPath;
+    std::optional<std::filesystem::path> exportHierarchyXmlPath;
+    std::optional<std::string> diffBaseRef;
+    bool failOnRegression = false;
+    bool fixDryRun = false;
+    bool fixApply = false;
+    bool explicitStandard = !config.analysis.standardId.empty();
+    bool explicitBaseline = false;
+    std::optional<std::filesystem::path> outputPath;
+    std::vector<std::filesystem::path> inputs;
+    const auto appendFileList = [&](const std::filesystem::path& path) {
+        auto loaded = project::loadFileList(path);
+        if (!loaded.errors.empty()) {
+            for (const auto& error : loaded.errors) err << error << '\n';
+            return false;
+        }
+        inputs.insert(inputs.end(),
+                      std::make_move_iterator(loaded.inputs.begin()),
+                      std::make_move_iterator(loaded.inputs.end()));
+        analysisOptions.includeDirectories.insert(
+            analysisOptions.includeDirectories.end(),
+            std::make_move_iterator(loaded.includeDirectories.begin()),
+            std::make_move_iterator(loaded.includeDirectories.end()));
+        analysisOptions.defines.insert(
+            analysisOptions.defines.end(),
+            std::make_move_iterator(loaded.defines.begin()),
+            std::make_move_iterator(loaded.defines.end()));
+        return true;
+    };
+    for (const auto& fileList : config.fileLists) {
+        if (!appendFileList(fileList)) return 2;
+    }
+    // Pre-scan --standard so rule ID validation for --disable/--severity does
+    // not depend on whether --standard appears before or after them on the CLI.
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const auto arg = arguments[i];
+        if (arg == "--standard") {
+            if (++i == arguments.size()) {
+                err << "--standard 缺少标准 ID。\n";
+                return 2;
+            }
+            const auto profile = analysis::findStandardProfile(arguments[i]);
+            if (!profile) {
+                err << "未知标准 ID：" << arguments[i]
+                    << "。仅支持 gjb10157 或 gjb9765。\n";
+                return 2;
+            }
+            analysisOptions.standardId = std::string(profile->id);
+            explicitStandard = true;
+        } else if (arg == "--config" || arg == "--top-module" || arg == "--fpga-technology" ||
+                   arg == "--initial-blocks" || arg == "--fsm-priority" || arg == "--format" ||
+                   arg == "--output" || arg == "-o" || arg == "--file-list" || arg == "-f" ||
+                   arg == "--baseline" || arg == "--write-baseline" || arg == "--fail-on" ||
+                   arg == "--disable" || arg == "--blackbox" || arg == "--exclude" ||
+                   arg == "--include-dir" || arg == "-I" || arg == "--define" || arg == "-D" ||
+                   arg == "--severity" || arg == "--constraints" || arg == "--eda-project" ||
+                   arg == "--waivers" || arg == "--diff-base" || arg == "--compare-report" ||
+                   arg == "--cache-dir" || arg == "--yosys-path" || arg == "--ruleset" ||
+                   arg == "--export-ruleset" || arg == "--export-hierarchy-xml") {
+            ++i;
+        }
+    }
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        if (arguments[i] == "--line-count") {
+            analysisOptions.countOnly = true;
+        } else if (arguments[i] == "--mandatory-only") {
+            analysisOptions.mandatoryOnly = true;
+        } else if (arguments[i] == "--incremental-cache") {
+            analysisOptions.enableIncrementalCache = true;
+        } else if (arguments[i] == "--fail-on-regression") {
+            failOnRegression = true;
+        } else if (arguments[i] == "--compare-report") {
+            if (++i == arguments.size()) { err << "--compare-report 缺少历史 JSON 报告路径。\n"; return 2; }
+            compareReportPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--cache-dir") {
+            if (++i == arguments.size()) { err << "--cache-dir 缺少缓存目录路径。\n"; return 2; }
+            cacheDirPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--yosys") {
+            analysisOptions.enableYosysBackend = true;
+        } else if (arguments[i] == "--yosys-path") {
+            if (++i == arguments.size()) { err << "--yosys-path 缺少可执行文件路径。\n"; return 2; }
+            analysisOptions.enableYosysBackend = true;
+            analysisOptions.yosysPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--ruleset") {
+            if (++i == arguments.size()) { err << "--ruleset 缺少规则集文件路径。\n"; return 2; }
+            rulesetPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--export-ruleset") {
+            if (++i == arguments.size()) { err << "--export-ruleset 缺少输出路径。\n"; return 2; }
+            exportRulesetPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--export-hierarchy-xml") {
+            if (++i == arguments.size()) { err << "--export-hierarchy-xml 缺少输出路径。\n"; return 2; }
+            exportHierarchyXmlPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--fix-dry-run") {
+            fixDryRun = true;
+        } else if (arguments[i] == "--fix-apply") {
+            fixApply = true;
+        } else if (arguments[i] == "--constraints") {
+            if (++i == arguments.size()) { err << "--constraints 缺少约束文件路径。\n"; return 2; }
+            analysisOptions.constraintFiles.push_back(core::pathFromUtf8(arguments[i]));
+        } else if (arguments[i] == "--waivers") {
+            if (++i == arguments.size()) { err << "--waivers 缺少豁免文件路径。\n"; return 2; }
+            waiversPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--diff-base") {
+            if (++i == arguments.size()) { err << "--diff-base 缺少 Git 引用（如 HEAD~1 或 main）。\n"; return 2; }
+            diffBaseRef = std::string(arguments[i]);
+        } else if (arguments[i] == "--eda-project") {
+            if (++i == arguments.size()) { err << "--eda-project 缺少工程文件路径。\n"; return 2; }
+            auto imported = project::importEdaProject(core::pathFromUtf8(arguments[i]));
+            if (!imported.errors.empty()) {
+                for (const auto& e : imported.errors) err << e << '\n';
+                return 2;
+            }
+            bool allVhdl = !imported.hdlFiles.empty();
+            for (const auto& f : imported.hdlFiles) {
+                if (analysis::Analyzer::languageFromPath(f) != core::HdlLanguage::Vhdl) allVhdl = false;
+                inputs.push_back(f);
+            }
+            for (const auto& c : imported.constraintFiles) analysisOptions.constraintFiles.push_back(c);
+            for (const auto& inc : imported.includeDirectories) analysisOptions.includeDirectories.push_back(inc);
+            for (const auto& def : imported.defines) analysisOptions.defines.push_back(def);
+            if (!analysisOptions.topModule && imported.topModule) analysisOptions.topModule = imported.topModule;
+            if (analysisOptions.powerOnPolicy.technology == analysis::FpgaTechnology::Unspecified &&
+                imported.inferredTechnology != analysis::FpgaTechnology::Unspecified) {
+                analysisOptions.powerOnPolicy.technology = imported.inferredTechnology;
+            }
+            if (!explicitStandard && allVhdl) {
+                analysisOptions.standardId = "GJB9765-2020";
+            }
+        } else if (arguments[i] == "--standard") {
+            if (++i == arguments.size()) {
+                err << "--standard 缺少标准 ID。\n";
+                return 2;
+            }
+            const auto profile = analysis::findStandardProfile(arguments[i]);
+            if (!profile) {
+                err << "未知标准 ID：" << arguments[i]
+                    << "。仅支持 gjb10157 或 gjb9765。\n";
+                return 2;
+            }
+            analysisOptions.standardId = std::string(profile->id);
+        } else if (arguments[i] == "--top-module") {
+            if (++i == arguments.size() || arguments[i].empty() || arguments[i].front() == '-') {
+                err << "--top-module 缺少顶层设计名称。\n";
+                return 2;
+            }
+            analysisOptions.topModule = std::string(arguments[i]);
+        } else if (arguments[i] == "--fpga-technology") {
+            if (++i == arguments.size()) { err << "--fpga-technology 缺少参数值。\n"; return 2; }
+            const auto technology = analysis::parseFpgaTechnology(arguments[i]);
+            if (!technology) { err << "器件类型须为 sram、non-sram 或 unspecified。\n"; return 2; }
+            analysisOptions.powerOnPolicy.technology = *technology;
+        } else if (arguments[i] == "--initial-blocks") {
+            if (++i == arguments.size()) { err << "--initial-blocks 缺少参数值。\n"; return 2; }
+            if (arguments[i] == "accept") analysisOptions.powerOnPolicy.acceptInitialBlocks = true;
+            else if (arguments[i] == "ignore") analysisOptions.powerOnPolicy.acceptInitialBlocks = false;
+            else if (arguments[i] == "unspecified") analysisOptions.powerOnPolicy.acceptInitialBlocks.reset();
+            else { err << "initial 策略须为 accept、ignore 或 unspecified。\n"; return 2; }
+        } else if (arguments[i] == "--fsm-priority") {
+            if (++i == arguments.size()) {
+                err << "--fsm-priority 缺少参数值，应为 area、speed 或 unspecified。\n";
+                return 2;
+            }
+            const auto priority = analysis::parseFsmOptimizationPriority(arguments[i]);
+            if (!priority) {
+                err << "--fsm-priority 值无效，应为 area、speed 或 unspecified。\n";
+                return 2;
+            }
+            analysisOptions.fsmOptimizationPriority = *priority;
+        } else if (arguments[i] == "--format") {
+            if (++i == arguments.size() ||
+                (arguments[i] != "text" && arguments[i] != "json" &&
+                 arguments[i] != "sarif" && arguments[i] != "html" && arguments[i] != "csv" && arguments[i] != "docx")) {
+                err << "--format 值无效，应为 text、json、sarif、html、csv 或 docx。\n";
+                return 2;
+            }
+            format = arguments[i];
+        } else if (arguments[i] == "--output" || arguments[i] == "-o") {
+            const auto option = arguments[i];
+            if (++i == arguments.size()) {
+                err << option << " 缺少参数值。\n";
+                return 2;
+            }
+            outputPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--config") {
+            ++i;
+        } else if (arguments[i] == "--file-list" || arguments[i] == "-f") {
+            const auto option = arguments[i];
+            if (++i == arguments.size()) {
+                err << option << " 缺少参数值。\n";
+                return 2;
+            }
+            if (!appendFileList(core::pathFromUtf8(arguments[i]))) return 2;
+        } else if (arguments[i] == "--baseline" || arguments[i] == "--write-baseline") {
+            const auto option = arguments[i];
+            if (++i == arguments.size()) {
+                err << option << " 缺少参数值。\n";
+                return 2;
+            }
+            if (option == "--baseline") {
+                baselinePath = core::pathFromUtf8(arguments[i]);
+                explicitBaseline = true;
+            } else {
+                writeBaselinePath = core::pathFromUtf8(arguments[i]);
+            }
+        } else if (arguments[i] == "--fail-on") {
+            if (++i == arguments.size() ||
+                (arguments[i] != "info" && arguments[i] != "warning" &&
+                 arguments[i] != "error" && arguments[i] != "critical" &&
+                 arguments[i] != "none")) {
+                err << "--fail-on 值无效，应为 info、warning、error、critical 或 none。\n";
+                return 2;
+            }
+            failOn = arguments[i];
+        } else if (arguments[i] == "--disable" || arguments[i] == "--blackbox" ||
+                   arguments[i] == "--exclude" || arguments[i] == "--include-dir" ||
+                   arguments[i] == "-I" || arguments[i] == "--define" || arguments[i] == "-D" ||
+                   arguments[i] == "--severity") {
+            const auto option = arguments[i];
+            if (++i == arguments.size()) {
+                err << option << " 缺少参数值。\n";
+                return 2;
+            }
+            if (option == "--disable") {
+                if (arguments[i] != "all" && !analysis::findRule(arguments[i]) &&
+                    !(analysisOptions.standardId.empty() ? analysis::findStandardRuleDetail(arguments[i]) : analysis::findStandardRuleDetail(analysisOptions.standardId,arguments[i]))) {
+                    err << "未知规则 ID：" << arguments[i] << "。请使用 --list-rules 查看规则。\n";
+                    return 2;
+                }
+                analysisOptions.disabledRules.emplace_back(arguments[i]);
+            } else if (option == "--severity") {
+                const auto value = arguments[i];
+                const auto separator = value.find('=');
+                if (separator == std::string_view::npos || separator == 0 ||
+                    separator + 1 == value.size() || value.find('=', separator + 1) != std::string_view::npos) {
+                    err << "--severity 值无效，应为 RULE=info|warning|error|critical。\n";
+                    return 2;
+                }
+                const auto rule = value.substr(0, separator);
+                const auto severity = analysis::parseSeverity(value.substr(separator + 1));
+                if (!analysis::findRule(rule) && !(analysisOptions.standardId.empty() ? analysis::findStandardRuleDetail(rule) : analysis::findStandardRuleDetail(analysisOptions.standardId,rule))) {
+                    err << "未知规则 ID：" << rule << "。请使用 --list-rules 查看规则。\n";
+                    return 2;
+                }
+                if (!severity) {
+                    err << "--severity 严重级无效，应为 info、warning、error 或 critical。\n";
+                    return 2;
+                }
+                analysisOptions.severityOverrides.push_back({std::string(rule), *severity});
+            }
+            else if (option == "--blackbox") analysisOptions.blackBoxes.emplace_back(arguments[i]);
+            else if (option == "--exclude") analysisOptions.excludePatterns.emplace_back(arguments[i]);
+            else if (option == "--include-dir" || option == "-I") {
+                analysisOptions.includeDirectories.push_back(core::pathFromUtf8(arguments[i]));
+            } else {
+                analysisOptions.defines.emplace_back(arguments[i]);
+            }
+        } else if (arguments[i].starts_with("-I") && arguments[i].size() > 2) {
+            analysisOptions.includeDirectories.push_back(core::pathFromUtf8(arguments[i].substr(2)));
+        } else if (arguments[i].starts_with("-D") && arguments[i].size() > 2) {
+            analysisOptions.defines.emplace_back(arguments[i].substr(2));
+        } else if (arguments[i].starts_with("-f") && arguments[i].size() > 2) {
+            if (!appendFileList(core::pathFromUtf8(arguments[i].substr(2)))) return 2;
+        } else if (!arguments[i].empty() && arguments[i].front() == '-') {
+            err << "未知选项：" << arguments[i] << "。请使用 --help 查看帮助。\n";
+            return 2;
+        } else {
+            inputs.push_back(core::pathFromUtf8(arguments[i]));
+        }
+    }
+    if (exportRulesetPath && inputs.empty()) {
+        auto prof = analysis::buildRulesetFromOptions(analysisOptions, analysisOptions.standardId);
+        if (rulesetPath) {
+            std::string rsErr;
+            if (const auto loaded = analysis::loadRulesetFile(*rulesetPath, &rsErr)) {
+                prof = *loaded;
+            } else {
+                err << rsErr << '\n';
+                return 2;
+            }
+        }
+        std::string saveErr;
+        if (!analysis::saveRulesetFile(*exportRulesetPath, prof, &saveErr)) {
+            err << saveErr << '\n';
+            return 2;
+        }
+        out << "已导出规则集至：" << core::pathToUtf8(*exportRulesetPath)
+            << "（共 " << prof.rules.size() << " 条规则）\n";
+        return 0;
+    }
+    if (inputs.empty()) {
+        err << "未提供 HDL 输入。请使用 --help 查看帮助。\n";
+        return 2;
+    }
+#ifndef FPGA_INTERNAL_DETECTOR_TESTS
+    if (analysisOptions.standardId == "GJB10157-2021" && !analysisOptions.countOnly) {
+        for(const auto& id:analysisOptions.disabledRules) if(id!="all" &&
+            (!(id.starts_with("R-")||id.starts_with("A-")) || !analysis::findStandardRuleDetail("gjb10157",id))) {
+            err << "Verilog 仅接受 R-X-X、A-X-X 标准规则编号。\n";return 2;
+        }
+        if(!analysisOptions.severityOverrides.empty()) {err << "Verilog 规则等级固定：R 类为错误，A 类为建议，不能覆盖。\n";return 2;}
+    }
+#endif
+    if (rulesetPath) {
+        std::string rsErr;
+        const auto loaded = analysis::loadRulesetFile(*rulesetPath, &rsErr);
+        if (!loaded) {
+            err << rsErr << '\n';
+            return 2;
+        }
+        analysis::applyRulesetToOptions(*loaded, analysisOptions);
+    }
+    if (exportRulesetPath) {
+        const auto prof = analysis::buildRulesetFromOptions(analysisOptions, analysisOptions.standardId);
+        std::string saveErr;
+        if (!analysis::saveRulesetFile(*exportRulesetPath, prof, &saveErr)) {
+            err << saveErr << '\n';
+            return 2;
+        }
+    }
+    if (analysisOptions.countOnly) {
+        if (explicitBaseline || writeBaselinePath) {
+            err << "--line-count 不能与 --baseline 或 --write-baseline 同时使用。\n";
+            return 2;
+        }
+        baselinePath.reset();
+    }
+    if (explicitBaseline && writeBaselinePath) {
+        err << "--baseline 与 --write-baseline 不能同时使用。\n";
+        return 2;
+    }
+    if (writeBaselinePath) baselinePath.reset();
+    if (outputPath && writeBaselinePath &&
+        std::filesystem::absolute(*outputPath).lexically_normal() ==
+            std::filesystem::absolute(*writeBaselinePath).lexically_normal()) {
+        err << "--output 与 --write-baseline 必须使用不同文件。\n";
+        return 2;
+    }
+
+    if (waiversPath) {
+        auto loadedWaivers = analysis::loadWaiverFile(*waiversPath);
+        if (!loadedWaivers.errors.empty()) {
+            for (const auto& error : loadedWaivers.errors) err << error << '\n';
+            return 2;
+        }
+        analysisOptions.waivers.insert(analysisOptions.waivers.end(),
+            std::make_move_iterator(loadedWaivers.waivers.begin()),
+            std::make_move_iterator(loadedWaivers.waivers.end()));
+    }
+    if (diffBaseRef) {
+        std::filesystem::path gitProbeDir = std::filesystem::current_path();
+        if (!inputs.empty()) {
+            std::error_code ec;
+            gitProbeDir = std::filesystem::is_directory(inputs.front(), ec)
+                ? inputs.front() : inputs.front().parent_path();
+            if (gitProbeDir.empty()) gitProbeDir = std::filesystem::current_path();
+        }
+        std::string gitError;
+        const auto changedFiles = collectGitChangedHdlFiles(gitProbeDir, *diffBaseRef, gitError);
+        if (!gitError.empty()) {
+            err << gitError << '\n';
+            return 2;
+        }
+        std::set<std::filesystem::path> changedNorm;
+        for (const auto& f : changedFiles) changedNorm.insert(std::filesystem::weakly_canonical(f));
+        std::vector<std::filesystem::path> filtered;
+        for (const auto& in : inputs) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(in, ec)) {
+                if (changedNorm.contains(std::filesystem::weakly_canonical(in, ec))) {
+                    filtered.push_back(in);
+                }
+            } else if (std::filesystem::is_directory(in, ec)) {
+                const auto dirCanon = std::filesystem::weakly_canonical(in, ec);
+                for (const auto& cf : changedFiles) {
+                    const auto cfCanon = std::filesystem::weakly_canonical(cf, ec);
+                    const auto rel = cfCanon.lexically_relative(dirCanon);
+                    const auto relUtf8 = core::pathToGenericUtf8(rel);
+                    if (!relUtf8.empty() && !relUtf8.starts_with("..")) {
+                        filtered.push_back(cf);
+                    }
+                }
+            }
+        }
+        inputs = std::move(filtered);
+        if (inputs.empty()) {
+            out << "相对 " << *diffBaseRef << " 未检测到变更的 HDL 文件，无需分析。\n";
+            return 0;
+        }
+    }
+
+    std::optional<std::uint64_t> diskCacheFingerprint;
+    const bool useDiskCache = cacheDirPath.has_value() && !writeBaselinePath &&
+                              !fixDryRun && !fixApply && !exportHierarchyXmlPath;
+    if (useDiskCache) {
+        diskCacheFingerprint = analysis::computeProjectDiskFingerprint(
+            inputs, analysisOptions, format, failOn, failOnRegression, baselinePath, compareReportPath);
+        if (diskCacheFingerprint) {
+            if (const auto hit = analysis::tryLoadDiskReportCache(*cacheDirPath, *diskCacheFingerprint, format)) {
+                std::ofstream cachedFile;
+                std::ostream* cachedOut = &out;
+                if (outputPath) {
+                    cachedFile.open(*outputPath, std::ios::binary | std::ios::trunc);
+                    if (!cachedFile) {
+                        err << "无法写入报告文件：" << core::pathToUtf8(*outputPath) << '\n';
+                        return 2;
+                    }
+                    cachedOut = &cachedFile;
+                }
+                cachedOut->write(hit->payload.data(), static_cast<std::streamsize>(hit->payload.size()));
+                cachedOut->flush();
+                return *cachedOut ? hit->exitCode : 2;
+            }
+        }
+    }
+
+    const analysis::Analyzer analyzer(std::move(analysisOptions));
+    auto result = analyzer.analyzePaths(inputs);
+    if (exportHierarchyXmlPath) {
+        std::ofstream hxml(*exportHierarchyXmlPath, std::ios::binary | std::ios::trunc);
+        if (!hxml) {
+            err << "无法写入层次结构 XML：" << core::pathToUtf8(*exportHierarchyXmlPath) << '\n';
+            return 2;
+        }
+        hxml << report::renderHierarchyXml(result);
+    }
+    if (fixDryRun || fixApply) {
+        const auto plan = analysis::buildAutoFixPlan(result);
+        std::ofstream fixOutFile;
+        std::ostream* fixOut = &out;
+        if (outputPath) {
+            fixOutFile.open(*outputPath, std::ios::binary | std::ios::trunc);
+            if (!fixOutFile) { err << "无法写入输出文件：" << core::pathToUtf8(*outputPath) << '\n'; return 2; }
+            fixOut = &fixOutFile;
+        }
+        if (plan.patches.empty()) {
+            *fixOut << "未发现可安全自动修复的问题。\n";
+            return 0;
+        }
+        std::string combinedDiff;
+        for (const auto& patch : plan.patches) combinedDiff += patch.unifiedDiff;
+        if (fixApply) {
+            std::vector<std::string> applyErrs;
+            if (!analysis::applyAutoFixPlan(plan, applyErrs)) {
+                for (const auto& e : applyErrs) err << "应用自动修复失败：" << e << '\n';
+                return 2;
+            }
+            *fixOut << "已安全自动修复 " << plan.patches.size() << " 个文件（共 "
+                    << plan.totalEdits << " 处修改）：\n" << combinedDiff;
+        } else {
+            *fixOut << "安全自动修复预览（共 " << plan.patches.size() << " 个文件，"
+                    << plan.totalEdits << " 处修改，未写入磁盘）：\n" << combinedDiff;
+        }
+        return 0;
+    }
+    if (baselinePath) {
+        auto baseline = analysis::loadBaseline(*baselinePath);
+        if (!baseline.errors.empty()) {
+            for (const auto& error : baseline.errors) err << error << '\n';
+            return 2;
+        }
+        analysis::applyBaseline(result, baseline.entries);
+    }
+    if (compareReportPath) {
+        auto prev = analysis::loadPreviousJsonReport(*compareReportPath);
+        if (!prev.errors.empty()) {
+            for (const auto& error : prev.errors) err << error << '\n';
+            return 2;
+        }
+        result.comparison = analysis::compareWithPreviousReport(
+            result, prev.violations, *compareReportPath);
+    }
+    if (writeBaselinePath && result.errors.empty() && result.filesAnalyzed != 0) {
+        std::string baselineError;
+        if (!analysis::writeBaseline(result, *writeBaselinePath, baselineError)) {
+            err << baselineError << '\n';
+            return 2;
+        }
+    }
+    if(format=="docx" && result.violations.empty()){err<<"没有可导出的问题描述。\n";return 2;}
+    std::ostringstream bufferedReport;
+    std::ofstream reportFile;
+    std::ostream* reportOutput = &out;
+    if (outputPath) {
+        reportFile.open(*outputPath, std::ios::binary | std::ios::trunc);
+        if (!reportFile) {
+            err << "无法写入报告文件：" << core::pathToUtf8(*outputPath) << '\n';
+            return 2;
+        }
+        reportOutput = &reportFile;
+    }
+    std::ostream* renderTarget = (useDiskCache && diskCacheFingerprint && result.errors.empty())
+        ? static_cast<std::ostream*>(&bufferedReport) : reportOutput;
+    if(format=="docx") {
+        std::vector<std::size_t> selected;for(std::size_t i=0;i<result.violations.size();++i)selected.push_back(i);
+        try{report::writeProblemDescriptions(result,selected,*renderTarget);}catch(const std::exception& error){err<<error.what()<<'\n';return 2;}
+    }
+    else if (format == "json") report::writeJson(result, *renderTarget);
+    else if (format == "sarif") report::writeSarif(result, *renderTarget);
+    else if (format == "html") report::writeHtml(result, *renderTarget);
+    else if (format == "csv") report::writeLineStatisticsCsv(result, *renderTarget);
+    else report::writeText(result, *renderTarget);
+    if (renderTarget == &bufferedReport) {
+        const auto payload = bufferedReport.str();
+        reportOutput->write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+    reportOutput->flush();
+    if (!*reportOutput) {
+        err << "写入分析报告失败。\n";
+        return 2;
+    }
+    int exitCode = 0;
+    if (!result.errors.empty() || result.filesAnalyzed == 0) exitCode = 2;
+    else if (writeBaselinePath) exitCode = 0;
+    else if (failOnRegression) {
+        exitCode = (result.comparison && !result.comparison->added.empty()) ? 1 : 0;
+    } else if (failOn != "none") {
+        const auto rank = [](analysis::Severity severity) {
+            switch (severity) {
+            case analysis::Severity::Suggestion:
+            case analysis::Severity::Info: return 0;
+            case analysis::Severity::Warning: return 1;
+            case analysis::Severity::Error: return 2;
+            case analysis::Severity::Critical: return 3;
+            }
+            return 4;
+        };
+        const int threshold = failOn == "info" ? 0 : failOn == "warning" ? 1 :
+                              failOn == "error" ? 2 : 3;
+        for (const auto& violation : result.violations) {
+            if (rank(violation.severity) >= threshold) { exitCode = 1; break; }
+        }
+    }
+    if (renderTarget == &bufferedReport && exitCode != 2) {
+        analysis::saveDiskReportCache(*cacheDirPath, *diskCacheFingerprint, format,
+            {exitCode, bufferedReport.str(), analysis::buildDiskCacheDependencies(result.resolvedIncludes)});
+    }
+    return exitCode;
+}
+}

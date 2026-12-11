@@ -1,0 +1,1922 @@
+#include "report/report_writer.h"
+#include "analysis/report_diff.h"
+#include "analysis/rule_catalog.h"
+#include "analysis/rule_localization.h"
+#include "analysis/software_metrics.h"
+#include "analysis/standard_evaluator.h"
+#include "analysis/standard_profiles.h"
+#include "core/application_info.h"
+#include "core/platform_path.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <iomanip>
+#include <map>
+#include <ostream>
+#include <set>
+#include <sstream>
+#include <string_view>
+#include <unordered_map>
+
+namespace fpga::report {
+using analysis::lineStatisticsLanguageName;
+namespace {
+std::string_view diagnosticSummary(std::string_view ruleId) {
+    if (const auto detail = analysis::findStandardRuleDetail(ruleId)) return detail->summary;
+    return analysis::chineseRuleSummary(ruleId);
+}
+
+std::string reportedRuleId(std::string_view ruleId) {
+    return analysis::standardRuleDisplayId(ruleId);
+}
+
+std::string statisticsPath(const std::filesystem::path& path) {
+    return core::pathToGenericUtf8(path);
+}
+void jsonString(std::ostream& output, std::string_view text) {
+    output.put('"');
+    std::size_t spanStart = 0;
+    const std::size_t n = text.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char character = static_cast<unsigned char>(text[i]);
+        const char* escaped = nullptr;
+        switch (character) {
+        case '"': escaped = "\\\""; break;
+        case '\\': escaped = "\\\\"; break;
+        case '\b': escaped = "\\b"; break;
+        case '\f': escaped = "\\f"; break;
+        case '\n': escaped = "\\n"; break;
+        case '\r': escaped = "\\r"; break;
+        case '\t': escaped = "\\t"; break;
+        default: break;
+        }
+        if (escaped || character < 0x20) {
+            if (i > spanStart) {
+                output.write(text.data() + spanStart, static_cast<std::streamsize>(i - spanStart));
+            }
+            if (escaped) {
+                output.write(escaped, 2);
+            } else {
+                constexpr char digits[] = "0123456789abcdef";
+                char ubuf[6]{'\\', 'u', '0', '0', digits[character >> 4], digits[character & 0x0f]};
+                output.write(ubuf, 6);
+            }
+            spanStart = i + 1;
+        }
+    }
+    if (n > spanStart) {
+        output.write(text.data() + spanStart, static_cast<std::streamsize>(n - spanStart));
+    }
+    output.put('"');
+}
+
+void htmlText(std::ostream& output, std::string_view text) {
+    std::size_t spanStart = 0;
+    const std::size_t n = text.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const char* escaped = nullptr;
+        std::streamsize escLen = 0;
+        switch (text[i]) {
+        case '&': escaped = "&amp;"; escLen = 5; break;
+        case '<': escaped = "&lt;"; escLen = 4; break;
+        case '>': escaped = "&gt;"; escLen = 4; break;
+        case '"': escaped = "&quot;"; escLen = 6; break;
+        case '\'': escaped = "&#39;"; escLen = 5; break;
+        default: break;
+        }
+        if (escaped) {
+            if (i > spanStart) {
+                output.write(text.data() + spanStart, static_cast<std::streamsize>(i - spanStart));
+            }
+            output.write(escaped, escLen);
+            spanStart = i + 1;
+        }
+    }
+    if (n > spanStart) {
+        output.write(text.data() + spanStart, static_cast<std::streamsize>(n - spanStart));
+    }
+}
+
+std::string sarifLevel(analysis::Severity severity) {
+    switch (severity) {
+    case analysis::Severity::Critical:
+    case analysis::Severity::Error: return "error";
+    case analysis::Severity::Warning: return "warning";
+    case analysis::Severity::Suggestion:
+    case analysis::Severity::Info: return "note";
+    }
+    return "none";
+}
+
+std::string_view severityChinese(analysis::Severity severity) {
+    switch (severity) {
+    case analysis::Severity::Critical: return "严重";
+    case analysis::Severity::Error: return "错误";
+    case analysis::Severity::Warning: return "警告";
+    case analysis::Severity::Suggestion: return "建议";
+    case analysis::Severity::Info: return "提示";
+    }
+    return "未知";
+}
+
+std::string_view designUnitKindChinese(parser::DesignUnitKind kind) {
+    switch (kind) {
+    case parser::DesignUnitKind::VerilogModule: return "Verilog 模块";
+    case parser::DesignUnitKind::VhdlEntity: return "VHDL 实体";
+    }
+    return "未知";
+}
+
+std::string_view portDirectionChinese(parser::PortDirection direction) {
+    switch (direction) {
+    case parser::PortDirection::Input: return "输入";
+    case parser::PortDirection::Output: return "输出";
+    case parser::PortDirection::Inout: return "双向";
+    case parser::PortDirection::Unknown: return "未知";
+    }
+    return "未知";
+}
+
+std::string uriReference(const std::filesystem::path& path) {
+    const auto value = core::pathToGenericUtf8(path);
+    std::ostringstream encoded;
+    constexpr char digits[] = "0123456789ABCDEF";
+    for (const unsigned char character : value) {
+        if (std::isalnum(character) || character == '/' || character == ':' ||
+            character == '.' || character == '_' || character == '-' || character == '~') {
+            encoded << static_cast<char>(character);
+        } else {
+            encoded << '%' << digits[character >> 4] << digits[character & 0x0f];
+        }
+    }
+    return encoded.str();
+}
+
+struct RuleMetadata {
+    analysis::Severity severity;
+    std::string message;
+    std::string description;
+    std::string recommendation;
+};
+
+struct ViolationSummary {
+    std::size_t critical{0};
+    std::size_t error{0};
+    std::size_t warning{0};
+    std::size_t info{0};
+    std::size_t suggestion{0};
+    std::map<std::string, std::size_t> rules;
+};
+
+ViolationSummary summarizeViolations(const analysis::AnalysisResult& result) {
+    ViolationSummary summary;
+    for (const auto& violation : result.violations) {
+        switch (violation.severity) {
+        case analysis::Severity::Critical: ++summary.critical; break;
+        case analysis::Severity::Error: ++summary.error; break;
+        case analysis::Severity::Warning: ++summary.warning; break;
+        case analysis::Severity::Suggestion: ++summary.suggestion; break;
+        case analysis::Severity::Info: ++summary.info; break;
+        }
+        ++summary.rules[reportedRuleId(violation.ruleId)];
+    }
+    return summary;
+}
+
+std::map<std::string, RuleMetadata> ruleMetadata(const analysis::AnalysisResult& result) {
+    std::map<std::string, RuleMetadata> rules;
+    if (result.standardId.empty()) for (const auto& rule : analysis::ruleCatalog()) {
+        rules.emplace(rule.id, RuleMetadata{rule.severity, std::string(rule.title),
+                      std::string(rule.description), std::string(rule.recommendation)});
+    }
+    for (const auto& violation : result.violations) {
+        rules.try_emplace(reportedRuleId(violation.ruleId), RuleMetadata{violation.severity, violation.message,
+                          violation.description, violation.recommendation});
+    }
+    return rules;
+}
+} // namespace
+
+void writeLineStatisticsCsv(const analysis::AnalysisResult& result, std::ostream& output) {
+    // UTF-8 BOM lets Windows Excel recognize Chinese column names.
+    output << "\xEF\xBB\xBF分类,文件或语言,文件数,总行数,代码行,注释行,空白行\r\n";
+    const auto row = [&](std::string_view category, std::string_view name,
+                         std::size_t files, const analysis::LineCounts& lines) {
+        output << category << ",\"";
+        for (char c : name) { if (c == '"') output << '"'; output << c; }
+        output << "\"," << files << ',' << lines.total << ',' << lines.code << ','
+               << lines.comment << ',' << lines.blank << "\r\n";
+    };
+    row("汇总", "全部 HDL", result.lineStatistics.files.size(), result.lineStatistics.total);
+    for (const auto& language : result.lineStatistics.languages)
+        row("语言", lineStatisticsLanguageName(language.language), language.files, language.lines);
+    for (const auto& file : result.lineStatistics.files)
+        row("文件", statisticsPath(file.file), 1, file.lines);
+
+    const auto sw = analysis::computeSoftwareMetrics(result);
+    const auto csvEscape = [&](std::string_view value) {
+        output << '"';
+        for (char c : value) { if (c == '"') output << '"'; output << c; }
+        output << '"';
+    };
+    const auto metricRow = [&](int idx, std::string_view name, std::string_view val, std::string_view desc) {
+        output << idx << ',';
+        csvEscape(name); output << ',';
+        csvEscape(val); output << ',';
+        csvEscape(desc); output << "\r\n";
+    };
+    std::ostringstream rateBuf;
+    rateBuf << std::fixed << std::setprecision(1) << sw.commentRate << '%';
+    output << "\r\n序号,度量数据,度量值,采集说明\r\n";
+    metricRow(1, "代码总行数", std::to_string(sw.totalLines),
+              "代码总行数=有效行数+单独注释行+空行");
+    metricRow(2, "代码有效行数", std::to_string(sw.effectiveLines), "—");
+    metricRow(3, "注释率", rateBuf.str(), "单独注释行 / 代码总行数");
+    metricRow(4, "总模块数", std::to_string(sw.totalModules),
+              "统计硬件描述语言代码模块/实体数");
+    {
+        std::string largeDesc = "统计规模超过 1000 行的硬件描述语言模块数";
+        if (!sw.largeModules.empty()) {
+            largeDesc += "：";
+            for (std::size_t i = 0; i < sw.largeModules.size(); ++i) {
+                if (i) largeDesc += "、";
+                largeDesc += sw.largeModules[i].name + "(" + std::to_string(sw.largeModules[i].lineCount) + "行)";
+            }
+        }
+        metricRow(5, "规模大于 1000 行的模块数", std::to_string(sw.modulesOver1000Lines), largeDesc);
+    }
+    {
+        const std::string maxVal = sw.maxNonTopModuleLines > 0
+            ? (std::to_string(sw.maxNonTopModuleLines) + " (" + sw.maxNonTopModuleName + ")")
+            : std::string("0");
+        metricRow(6, "最大模块的代码行数", maxVal,
+                  "统计除顶层文件外的硬件描述语言最大模块行数");
+    }
+    {
+        std::string clkDesc;
+        for (std::size_t i = 0; i < sw.clockDomains.size(); ++i) {
+            if (i) clkDesc += ", ";
+            clkDesc += sw.clockDomains[i];
+        }
+        if (clkDesc.empty()) clkDesc = "未识别到显式时钟域";
+        metricRow(7, "时钟域", std::to_string(sw.clockDomains.size()), clkDesc);
+    }
+    {
+        std::string ipDesc;
+        for (std::size_t i = 0; i < sw.ipCores.size(); ++i) {
+            if (i) ipDesc += "；";
+            ipDesc += sw.ipCores[i].name + " [" + sw.ipCores[i].type + ", " + sw.ipCores[i].version + "]";
+        }
+        if (ipDesc.empty()) ipDesc = "未检出外部/封装 IP 核";
+        metricRow(8, "IP 核", std::to_string(sw.ipCores.size()), ipDesc);
+    }
+    if (!sw.ipCores.empty()) {
+        output << "\r\nIP 核名称,类型,版本,来源,例化次数\r\n";
+        for (const auto& ip : sw.ipCores) {
+            csvEscape(ip.name); output << ',';
+            csvEscape(ip.type); output << ',';
+            csvEscape(ip.version); output << ',';
+            csvEscape(ip.source); output << ',';
+            output << ip.instanceCount << "\r\n";
+        }
+    }
+}
+
+void writeText(const analysis::AnalysisResult& result, std::ostream& output) {
+    const auto violationSummary = summarizeViolations(result);
+    const auto& statistics = result.lineStatistics;
+    output << "代码行数统计：总行数 " << statistics.total.total << "，代码行 "
+           << statistics.total.code << "，注释行 " << statistics.total.comment
+           << "，空白行 " << statistics.total.blank << "。\n";
+    output << "统计口径：混合代码/注释行计为代码行；统计原始源码，包含条件编译分支。\n";
+    for (const auto& language : statistics.languages) {
+        output << lineStatisticsLanguageName(language.language) << "：" << language.files
+               << " 个文件，总行数 " << language.lines.total << "，代码行 " << language.lines.code
+               << "，注释行 " << language.lines.comment << "，空白行 " << language.lines.blank << "。\n";
+    }
+    for (const auto& file : statistics.files) {
+        output << statisticsPath(file.file) << "：总行数 " << file.lines.total << "，代码行 "
+               << file.lines.code << "，注释行 " << file.lines.comment << "，空白行 " << file.lines.blank << "。\n";
+    }
+    for (const auto& violation : result.violations) {
+        const auto summary = diagnosticSummary(violation.ruleId);
+        output << core::pathToUtf8(violation.file) << ':' << violation.line << ':' << violation.column
+               << ": " << severityChinese(violation.severity) << ' '
+               << reportedRuleId(violation.ruleId) << ": " << summary;
+        if (!violation.message.empty() && violation.message != summary) {
+            output << " — " << violation.message;
+        }
+        output << '\n';
+    }
+    for (const auto& error : result.errors) output << "错误：" << error << '\n';
+    std::size_t instanceCount = 0;
+    std::size_t topLevelCount = 0;
+    std::size_t clockCount = 0;
+    std::size_t resetCount = 0;
+    std::size_t sequentialProcessCount = 0;
+    std::size_t cdcSynchronizerCount = 0;
+    for (const auto& unit : result.structure) {
+        instanceCount += unit.instances.size();
+        clockCount += unit.clocks.size();
+        resetCount += unit.resets.size();
+        sequentialProcessCount += unit.sequentialProcesses.size();
+        cdcSynchronizerCount += unit.cdcSynchronizers.size();
+        if (unit.topLevel) ++topLevelCount;
+    }
+    output << "已分析 " << result.filesAnalyzed << " 个文件，发现 "
+           << result.designUnits << " 个设计单元和 " << result.violations.size()
+           << " 个问题。\n";
+    output << "级别统计：严重 " << violationSummary.critical
+           << "，错误 " << violationSummary.error
+           << "，警告 " << violationSummary.warning
+           << "，建议 " << violationSummary.suggestion << "，提示 " << violationSummary.info << "。\n";
+    if (!result.standardId.empty()) {
+        std::size_t passed = 0, violated = 0, project = 0, manual = 0;
+        for (const auto& assessment : result.standardAssessments) {
+            switch (assessment.state) {
+            case analysis::StandardRuleState::Passed: ++passed; break;
+            case analysis::StandardRuleState::Violated: ++violated; break;
+            case analysis::StandardRuleState::ProjectContextRequired: ++project; break;
+            case analysis::StandardRuleState::ManualReviewRequired: ++manual; break;
+            }
+        }
+        output << "规则集：" << result.standardId << "；自动检查未检出 " << passed
+               << "，违反 " << violated << "，需工程上下文 " << project
+               << "，需人工复核 " << manual << "（未检出不代表标准合规）。\n";
+    }
+    if (!violationSummary.rules.empty()) {
+        output << "规则统计：";
+        for (const auto& [rule, count] : violationSummary.rules) {
+            output << ' ' << rule << '=' << count;
+        }
+        output << "。\n";
+    }
+    if (result.suppressedViolations) {
+        output << "已豁免 " << result.suppressedViolations << " 个问题。\n";
+    }
+    if (!result.waivedViolations.empty()) {
+        output << "结构化豁免 " << result.waivedViolations.size() << " 个问题：\n";
+        for (const auto& w : result.waivedViolations) {
+            output << "  [豁免] " << reportedRuleId(w.violation.ruleId) << ' '
+                   << core::pathToUtf8(w.violation.file) << ':' << w.violation.line
+                   << " | 理由：" << w.waiver.reason;
+            if (!w.waiver.author.empty()) output << " | 申请人：" << w.waiver.author;
+            if (!w.waiver.approver.empty()) output << " | 审批人：" << w.waiver.approver;
+            if (!w.waiver.createdAt.empty()) output << " | 日期：" << w.waiver.createdAt;
+            output << '\n';
+        }
+    }
+    if (result.cacheHits || result.cacheMisses) {
+        output << "增量分析缓存：命中 " << result.cacheHits << " 个文件，重新分析 "
+               << result.cacheMisses << " 个文件。\n";
+    }
+    const auto qg = analysis::computeQualityGateSummary(result);
+    {
+        std::ostringstream qline;
+        qline << std::fixed << std::setprecision(1)
+              << "质量评级：" << qg.grade
+              << "（强制条款通过率 " << qg.mandatoryPassRate << "%，缺陷密度 "
+              << qg.densityPerKloc << " / 千行代码）。\n";
+        output << qline.str();
+    }
+    if (result.comparison) {
+        const auto& cmp = *result.comparison;
+        output << "历史对比（基线：" << core::pathToUtf8(cmp.baselineReportPath.filename())
+               << "）：新增回归 +" << cmp.added.size() << "，已修复 -" << cmp.fixed.size()
+               << "，存量未变 " << cmp.unchangedCount << "。\n";
+        for (const auto& v : cmp.added) {
+            output << "  [新增] " << reportedRuleId(v.ruleId) << ' '
+                   << core::pathToUtf8(v.file.filename()) << ':' << v.line
+                   << " — " << v.message << '\n';
+        }
+    }
+    if (result.baselinedViolations) {
+        output << "基线命中 " << result.baselinedViolations << " 个既有问题。\n";
+    }
+    for (const auto& override : result.severityOverrides) {
+        output << "级别覆盖：" << reportedRuleId(override.ruleId) << '='
+               << severityChinese(override.severity) << "。\n";
+    }
+    output << "设计层次：" << topLevelCount << " 个顶层单元，"
+           << instanceCount << " 个实例。\n";
+    output << "时序结构：" << clockCount << " 个时钟事件，"
+           << resetCount << " 个复位域，" << sequentialProcessCount
+           << " 个时序过程，" << cdcSynchronizerCount
+           << " 个已认证 CDC 同步器。\n";
+}
+
+void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
+    const auto violationSummary = summarizeViolations(result);
+    std::size_t instanceCount = 0;
+    std::size_t topLevelCount = 0;
+    std::size_t clockCount = 0;
+    std::size_t resetCount = 0;
+    std::size_t sequentialProcessCount = 0;
+    std::size_t cdcSynchronizerCount = 0;
+    for (const auto& unit : result.structure) {
+        instanceCount += unit.instances.size();
+        clockCount += unit.clocks.size();
+        resetCount += unit.resets.size();
+        sequentialProcessCount += unit.sequentialProcesses.size();
+        cdcSynchronizerCount += unit.cdcSynchronizers.size();
+        if (unit.topLevel) ++topLevelCount;
+    }
+    const auto countsJson = [&](const analysis::LineCounts& lines) {
+        output << "{\"total\":" << lines.total << ",\"code\":" << lines.code
+               << ",\"comment\":" << lines.comment << ",\"blank\":" << lines.blank << '}';
+    };
+    output << "{\"schemaVersion\":5,\"lineStatistics\":{\"total\":";
+    countsJson(result.lineStatistics.total);
+    output << ",\"languages\":[";
+    for (std::size_t i = 0; i < result.lineStatistics.languages.size(); ++i) {
+        if (i) output << ',';
+        const auto& language = result.lineStatistics.languages[i];
+        output << "{\"language\":"; jsonString(output, lineStatisticsLanguageName(language.language));
+        output << ",\"files\":" << language.files << ",\"lines\":"; countsJson(language.lines);
+        output << '}';
+    }
+    output << "],\"files\":[";
+    for (std::size_t i = 0; i < result.lineStatistics.files.size(); ++i) {
+        if (i) output << ',';
+        const auto& file = result.lineStatistics.files[i];
+        output << "{\"file\":"; jsonString(output, statisticsPath(file.file));
+        output << ",\"language\":"; jsonString(output, lineStatisticsLanguageName(file.language));
+        output << ",\"lines\":"; countsJson(file.lines); output << '}';
+    }
+    output << "]},\"softwareMetrics\":{";
+    {
+        const auto sw = analysis::computeSoftwareMetrics(result);
+        std::ostringstream rateBuf;
+        rateBuf << std::fixed << std::setprecision(2) << sw.commentRate;
+        output << "\"totalLines\":" << sw.totalLines
+               << ",\"effectiveLines\":" << sw.effectiveLines
+               << ",\"commentLines\":" << sw.commentLines
+               << ",\"blankLines\":" << sw.blankLines
+               << ",\"commentRate\":" << rateBuf.str()
+               << ",\"totalModules\":" << sw.totalModules
+               << ",\"modulesOver1000Lines\":" << sw.modulesOver1000Lines
+               << ",\"maxNonTopModuleLines\":" << sw.maxNonTopModuleLines
+               << ",\"maxNonTopModuleName\":"; jsonString(output, sw.maxNonTopModuleName);
+        output << ",\"clockDomains\":[";
+        for (std::size_t i = 0; i < sw.clockDomains.size(); ++i) {
+            if (i) output << ',';
+            jsonString(output, sw.clockDomains[i]);
+        }
+        output << "],\"ipCores\":[";
+        for (std::size_t i = 0; i < sw.ipCores.size(); ++i) {
+            if (i) output << ',';
+            output << "{\"name\":"; jsonString(output, sw.ipCores[i].name);
+            output << ",\"type\":"; jsonString(output, sw.ipCores[i].type);
+            output << ",\"version\":"; jsonString(output, sw.ipCores[i].version);
+            output << ",\"source\":"; jsonString(output, sw.ipCores[i].source);
+            output << ",\"instanceCount\":" << sw.ipCores[i].instanceCount << '}';
+        }
+        output << "]}";
+    }
+    output << ",\"summary\":{\"filesAnalyzed\":" << result.filesAnalyzed
+           << ",\"designUnits\":" << result.designUnits << ",\"violations\":"
+           << result.violations.size() << ",\"topLevelUnits\":" << topLevelCount
+           << ",\"instances\":" << instanceCount << ",\"clocks\":" << clockCount
+           << ",\"resets\":" << resetCount << ",\"sequentialProcesses\":"
+           << sequentialProcessCount << ",\"cdcSynchronizers\":"
+           << cdcSynchronizerCount << ",\"suppressedViolations\":"
+           << result.suppressedViolations << ",\"waivedViolations\":"
+           << result.waivedViolations.size() << ",\"baselinedViolations\":"
+           << result.baselinedViolations;
+    {
+        std::ostringstream tBuf;
+        tBuf << std::fixed << std::setprecision(2)
+             << ",\"timingsMs\":{\"preprocess\":" << result.timings.preprocessMs
+             << ",\"parseAndFileRules\":" << result.timings.parseAndFileRulesMs
+             << ",\"standardRules\":" << result.timings.standardRulesMs
+             << ",\"yosys\":" << result.timings.yosysMs
+             << ",\"total\":" << result.timings.totalMs << '}';
+        output << tBuf.str();
+    }
+    output << ",\"severityCounts\":{\"critical\":"
+           << violationSummary.critical << ",\"error\":" << violationSummary.error
+           << ",\"warning\":" << violationSummary.warning << ",\"info\":"
+           << violationSummary.info;
+    if(violationSummary.suggestion)output<<",\"suggestion\":"<<violationSummary.suggestion;
+    output << "},\"ruleCounts\":[";
+    std::size_t summaryRuleIndex = 0;
+    for (const auto& [rule, count] : violationSummary.rules) {
+        if (summaryRuleIndex++) output << ',';
+        output << "{\"ruleId\":"; jsonString(output, rule);
+        output << ",\"count\":" << count << '}';
+    }
+    output << "]},\"configuration\":{\"powerOnPolicy\":{\"technology\":";
+    jsonString(output, analysis::fpgaTechnologyName(result.powerOnPolicy.technology));
+    output << ",\"acceptInitialBlocks\":" <<
+        (!result.powerOnPolicy.acceptInitialBlocks ? "null" :
+         *result.powerOnPolicy.acceptInitialBlocks ? "true" : "false");
+    output << "},\"severityOverrides\":[";
+    for (std::size_t i = 0; i < result.severityOverrides.size(); ++i) {
+        if (i) output << ',';
+        output << "{\"ruleId\":";
+        jsonString(output, reportedRuleId(result.severityOverrides[i].ruleId));
+        output << ",\"severity\":";
+        jsonString(output, analysis::severityName(result.severityOverrides[i].severity));
+        output << '}';
+    }
+    output << "],\"verilogHeaderPolicy\":{\"origin\":";
+    const bool documentedVhdlCommentPolicy =
+        !result.verilogHeaderPolicy.configurationKnown && result.standardId == "GJB9765-2020";
+    const auto& reportedHeaderPolicy = documentedVhdlCommentPolicy
+        ? analysis::Gjb9765DocumentedCommentPolicy : result.verilogHeaderPolicy;
+    jsonString(output, documentedVhdlCommentPolicy ? "documented-comment-default" :
+        !result.verilogHeaderPolicy.configurationKnown ? "product-template" :
+        result.verilogHeaderPolicy.requirements.empty() ? "disabled" : "explicit-project");
+    output << ",\"requirements\":[";
+    for (std::size_t i = 0; i < reportedHeaderPolicy.requirements.size(); ++i) {
+        if (i) output << ',';
+        const auto& keyword = reportedHeaderPolicy.requirements[i];
+        output << "{\"keyword\":";
+        jsonString(output, keyword.keyword);
+        output << ",\"caseSensitive\":" << (keyword.caseSensitive ? "true" : "false") << '}';
+    }
+    output << "]},\"verilogKeywordPolicy\":{\"origin\":";
+    const auto& reportedKeywordPolicy = result.verilogKeywordPolicy.configurationKnown
+        ? result.verilogKeywordPolicy : analysis::Gjb10157DocumentedKeywordPolicy;
+    jsonString(output, result.verilogKeywordPolicy.configurationKnown
+        ? "explicit-project" : "documented-standard-default");
+    output << ",\"categories\":[";
+    for (std::size_t i = 0; i < reportedKeywordPolicy.enabled.size(); ++i) {
+        if (i) output << ',';
+        output << "{\"category\":";
+        jsonString(output, analysis::VerilogKeywordCategoryNames[i]);
+        output << ",\"enabled\":" << (reportedKeywordPolicy.enabled[i] ? "true" : "false") << '}';
+    }
+    output << "]}},\"standard\":{\"id\":";
+    jsonString(output, result.standardId);
+    output << ",\"assessments\":[";
+    for (std::size_t i = 0; i < result.standardAssessments.size(); ++i) {
+        if (i) output << ',';
+        output << "{\"ruleId\":";
+        jsonString(output, reportedRuleId(result.standardAssessments[i].clauseId));
+        output << ",\"state\":";
+        jsonString(output, analysis::standardRuleStateName(result.standardAssessments[i].state));
+        output << '}';
+    }
+    output << "]},\"design\":{\"units\":[";
+    for (std::size_t i = 0; i < result.structure.size(); ++i) {
+        if (i) output << ',';
+        const auto& unit = result.structure[i];
+        output << "{\"name\":"; jsonString(output, unit.name);
+        output << ",\"kind\":"; jsonString(output, parser::designUnitKindName(unit.kind));
+        output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(unit.location.file));
+        output << ",\"line\":" << unit.location.line << ",\"column\":" << unit.location.column
+               << ",\"topLevel\":" << (unit.topLevel ? "true" : "false") << ",\"ports\":[";
+        for (std::size_t j = 0; j < unit.ports.size(); ++j) {
+            if (j) output << ',';
+            const auto& port = unit.ports[j];
+            output << "{\"name\":"; jsonString(output, port.name);
+            output << ",\"direction\":"; jsonString(output, parser::portDirectionName(port.direction));
+            output << ",\"hasDefault\":" << (port.hasDefault ? "true" : "false")
+                   << ",\"file\":";
+            jsonString(output, core::pathToGenericUtf8(port.location.file));
+            output << ",\"line\":" << port.location.line << ",\"column\":"
+                   << port.location.column << '}';
+        }
+        output << "],\"parameters\":[";
+        for (std::size_t j = 0; j < unit.parameters.size(); ++j) {
+            if (j) output << ',';
+            const auto& parameter = unit.parameters[j];
+            output << "{\"name\":"; jsonString(output, parameter.name);
+            output << ",\"hasDefault\":" << (parameter.hasDefault ? "true" : "false")
+                   << ",\"file\":";
+            jsonString(output, core::pathToGenericUtf8(parameter.location.file));
+            output << ",\"line\":" << parameter.location.line << ",\"column\":"
+                   << parameter.location.column << '}';
+        }
+        output << "],\"clocks\":[";
+        for (std::size_t j = 0; j < unit.clocks.size(); ++j) {
+            if (j) output << ',';
+            const auto& clock = unit.clocks[j];
+            output << "{\"signal\":"; jsonString(output, clock.signal);
+            output << ",\"edge\":"; jsonString(output, clock.risingEdge ? "rising" : "falling");
+            output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(clock.location.file));
+            output << ",\"line\":" << clock.location.line << ",\"column\":"
+                   << clock.location.column << '}';
+        }
+        output << "],\"resets\":[";
+        for (std::size_t j = 0; j < unit.resets.size(); ++j) {
+            if (j) output << ',';
+            const auto& reset = unit.resets[j];
+            output << "{\"signal\":"; jsonString(output, reset.signal);
+            output << ",\"activeLevel\":"; jsonString(output, reset.activeHigh ? "high" : "low");
+            output << ",\"asynchronous\":" << (reset.asynchronous ? "true" : "false");
+            output << ",\"synchronousObserved\":"
+                   << (reset.synchronousObserved ? "true" : "false")
+                   << ",\"asynchronousObserved\":"
+                   << (reset.asynchronousObserved ? "true" : "false")
+                   << ",\"activeHighObserved\":"
+                   << (reset.activeHighObserved ? "true" : "false")
+                   << ",\"activeLowObserved\":"
+                   << (reset.activeLowObserved ? "true" : "false");
+            output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(reset.location.file));
+            output << ",\"line\":" << reset.location.line << ",\"column\":"
+                   << reset.location.column << '}';
+        }
+        output << "],\"sequentialProcesses\":[";
+        for (std::size_t j = 0; j < unit.sequentialProcesses.size(); ++j) {
+            if (j) output << ',';
+            const auto& process = unit.sequentialProcesses[j];
+            output << "{\"clock\":"; jsonString(output, process.clock);
+            output << ",\"edge\":"; jsonString(output, process.risingEdge ? "rising" : "falling");
+            output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(process.location.file));
+            output << ",\"line\":" << process.location.line << ",\"column\":"
+                   << process.location.column << ",\"reads\":[";
+            for (std::size_t k = 0; k < process.reads.size(); ++k) {
+                if (k) output << ',';
+                jsonString(output, process.reads[k]);
+            }
+            output << "],\"writes\":[";
+            for (std::size_t k = 0; k < process.writes.size(); ++k) {
+                if (k) output << ',';
+                jsonString(output, process.writes[k]);
+            }
+            output << "],\"indexedSignals\":[";
+            for (std::size_t k = 0; k < process.indexedSignals.size(); ++k) {
+                if (k) output << ',';
+                jsonString(output, process.indexedSignals[k]);
+            }
+            output << "],\"resets\":[";
+            for (std::size_t k = 0; k < process.resets.size(); ++k) {
+                if (k) output << ',';
+                const auto& reset = process.resets[k];
+                output << "{\"signal\":"; jsonString(output, reset.signal);
+                output << ",\"activeLevel\":";
+                jsonString(output, reset.activeHigh ? "high" : "low");
+                output << ",\"asynchronous\":"
+                       << (reset.asynchronous ? "true" : "false") << ",\"file\":";
+                jsonString(output, core::pathToGenericUtf8(reset.location.file));
+                output << ",\"line\":" << reset.location.line << ",\"column\":"
+                       << reset.location.column << '}';
+            }
+            output << "],\"clockEvents\":[";
+            for (std::size_t k = 0; k < process.clockEvents.size(); ++k) {
+                if (k) output << ',';
+                const auto& clock = process.clockEvents[k];
+                output << "{\"signal\":"; jsonString(output, clock.signal);
+                output << ",\"edge\":"; jsonString(output, clock.risingEdge ? "rising" : "falling");
+                output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(clock.location.file));
+                output << ",\"line\":" << clock.location.line << ",\"column\":"
+                       << clock.location.column << '}';
+            }
+            output << "]}";
+        }
+        output << "],\"cdcSynchronizers\":[";
+        for (std::size_t j = 0; j < unit.cdcSynchronizers.size(); ++j) {
+            if (j) output << ',';
+            const auto& synchronizer = unit.cdcSynchronizers[j];
+            output << "{\"sourceSignal\":"; jsonString(output, synchronizer.sourceSignal);
+            output << ",\"firstStage\":"; jsonString(output, synchronizer.firstStage);
+            output << ",\"secondStage\":"; jsonString(output, synchronizer.secondStage);
+            output << ",\"destinationClock\":";
+            jsonString(output, synchronizer.destinationClock);
+            output << ",\"edge\":";
+            jsonString(output, synchronizer.risingEdge ? "rising" : "falling");
+            output << ",\"file\":";
+            jsonString(output, core::pathToGenericUtf8(synchronizer.location.file));
+            output << ",\"line\":" << synchronizer.location.line << ",\"column\":"
+                   << synchronizer.location.column << '}';
+        }
+        output << "],\"instances\":[";
+        for (std::size_t j = 0; j < unit.instances.size(); ++j) {
+            if (j) output << ',';
+            const auto& instance = unit.instances[j];
+            output << "{\"name\":"; jsonString(output, instance.name);
+            output << ",\"target\":"; jsonString(output, instance.target);
+            output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(instance.location.file));
+            output << ",\"line\":" << instance.location.line
+                   << ",\"column\":" << instance.location.column
+                   << ",\"resolved\":" << (instance.resolved ? "true" : "false")
+                   << ",\"external\":" << (instance.external ? "true" : "false")
+                   << ",\"namedParameterOverrides\":[";
+            for (std::size_t k = 0; k < instance.namedParameterOverrides.size(); ++k) {
+                if (k) output << ',';
+                const auto& override = instance.namedParameterOverrides[k];
+                output << "{\"formal\":"; jsonString(output, override.formal);
+                output << ",\"file\":";
+                jsonString(output, core::pathToGenericUtf8(override.location.file));
+                output << ",\"line\":" << override.location.line << ",\"column\":"
+                       << override.location.column << '}';
+            }
+            output << "],\"parameterOverrideCount\":" << instance.parameterOverrideCount
+                   << ",\"parameterOverrideStyle\":";
+            jsonString(output,
+                instance.hasNamedParameterOverrides && instance.hasPositionalParameterOverrides ?
+                    "mixed" : instance.hasNamedParameterOverrides ? "named" :
+                    instance.hasPositionalParameterOverrides ? "positional" : "none");
+            output << ",\"namedConnections\":[";
+            for (std::size_t k = 0; k < instance.namedConnections.size(); ++k) {
+                if (k) output << ',';
+                const auto& connection = instance.namedConnections[k];
+                output << "{\"formal\":"; jsonString(output, connection.formal);
+                output << ",\"actualConnected\":"
+                       << (connection.actualConnected ? "true" : "false")
+                       << ",\"file\":";
+                jsonString(output, core::pathToGenericUtf8(connection.location.file));
+                output << ",\"line\":" << connection.location.line << ",\"column\":"
+                       << connection.location.column << '}';
+            }
+            output << "],\"positionalConnections\":[";
+            for (std::size_t k = 0; k < instance.positionalConnections.size(); ++k) {
+                if (k) output << ',';
+                const auto& connection = instance.positionalConnections[k];
+                output << "{\"actualConnected\":"
+                       << (connection.actualConnected ? "true" : "false")
+                       << ",\"file\":";
+                jsonString(output, core::pathToGenericUtf8(connection.location.file));
+                output << ",\"line\":" << connection.location.line << ",\"column\":"
+                       << connection.location.column << '}';
+            }
+            output << "],\"portConnectionCount\":" << instance.portConnectionCount
+                   << ",\"hasPortConnectionList\":"
+                   << (instance.hasPortConnectionList ? "true" : "false")
+                   << ",\"connectionStyle\":";
+            jsonString(output,
+                instance.hasNamedConnections && instance.hasPositionalConnections ? "mixed" :
+                instance.hasNamedConnections ? "named" :
+                instance.hasPositionalConnections ? "positional" : "none");
+            output << ",\"hasWildcardConnection\":"
+                   << (instance.hasWildcardConnection ? "true" : "false")
+                   << ",\"invalidPortAssociationOrder\":"
+                   << (instance.invalidPortAssociationOrder ? "true" : "false")
+                   << ",\"invalidParameterAssociationOrder\":"
+                   << (instance.invalidParameterAssociationOrder ? "true" : "false");
+            output << '}';
+        }
+        output << "]}";
+    }
+    output << "]},\"violations\":[";
+    {
+        std::unordered_map<std::string, std::string> ruleIdCache;
+        ruleIdCache.reserve(64);
+        std::map<std::filesystem::path, std::string> filePathCache;
+        for (std::size_t i = 0; i < result.violations.size(); ++i) {
+            if (i) output.put(',');
+            const auto& violation = result.violations[i];
+            auto rIt = ruleIdCache.find(violation.ruleId);
+            if (rIt == ruleIdCache.end()) {
+                rIt = ruleIdCache.emplace(violation.ruleId, reportedRuleId(violation.ruleId)).first;
+            }
+            auto fIt = filePathCache.find(violation.file);
+            if (fIt == filePathCache.end()) {
+                fIt = filePathCache.emplace(violation.file, core::pathToGenericUtf8(violation.file)).first;
+            }
+            output << "{\"ruleId\":"; jsonString(output, rIt->second);
+            output << ",\"severity\":"; jsonString(output, analysis::severityName(violation.severity));
+            output << ",\"message\":"; jsonString(output, violation.message);
+            output << ",\"description\":"; jsonString(output, violation.description);
+            output << ",\"recommendation\":"; jsonString(output, violation.recommendation);
+            output << ",\"file\":"; jsonString(output, fIt->second);
+            output << ",\"line\":" << violation.line << ",\"column\":" << violation.column;
+            if (violation.module) { output << ",\"designUnit\":"; jsonString(output, *violation.module); }
+            if (violation.signal) { output << ",\"signal\":"; jsonString(output, *violation.signal); }
+            output.put('}');
+        }
+    }
+    output << "],\"waivedViolations\":[";
+    for (std::size_t i = 0; i < result.waivedViolations.size(); ++i) {
+        if (i) output << ',';
+        const auto& w = result.waivedViolations[i];
+        output << "{\"ruleId\":"; jsonString(output, reportedRuleId(w.violation.ruleId));
+        output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(w.violation.file));
+        output << ",\"line\":" << w.violation.line << ",\"column\":" << w.violation.column;
+        output << ",\"message\":"; jsonString(output, w.violation.message);
+        output << ",\"reason\":"; jsonString(output, w.waiver.reason);
+        output << ",\"author\":"; jsonString(output, w.waiver.author);
+        output << ",\"approver\":"; jsonString(output, w.waiver.approver);
+        output << ",\"date\":"; jsonString(output, w.waiver.createdAt);
+        output << '}';
+    }
+    output << "],\"cdcCrossings\":[";
+    for (std::size_t i = 0; i < result.cdcCrossings.size(); ++i) {
+        if (i) output << ',';
+        const auto& c = result.cdcCrossings[i];
+        output << "{\"module\":"; jsonString(output, c.moduleName);
+        output << ",\"sourceClock\":"; jsonString(output, c.sourceClock);
+        output << ",\"destinationClock\":"; jsonString(output, c.destinationClock);
+        output << ",\"signal\":"; jsonString(output, c.signalName);
+        output << ",\"status\":"; jsonString(output, c.status);
+        output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(c.location.file));
+        output << ",\"line\":" << c.location.line << '}';
+    }
+    output << "],\"fsmDiagrams\":[";
+    for (std::size_t i = 0; i < result.fsmDiagrams.size(); ++i) {
+        if (i) output << ',';
+        const auto& f = result.fsmDiagrams[i];
+        output << "{\"module\":"; jsonString(output, f.moduleName);
+        output << ",\"stateSignal\":"; jsonString(output, f.stateSignal);
+        output << ",\"hasSafeAttribute\":" << (f.hasSafeAttribute ? "true" : "false");
+        output << ",\"states\":[";
+        for (std::size_t j = 0; j < f.states.size(); ++j) {
+            if (j) output << ',';
+            jsonString(output, f.states[j]);
+        }
+        output << "],\"unreachableStates\":[";
+        for (std::size_t j = 0; j < f.unreachableStates.size(); ++j) {
+            if (j) output << ',';
+            jsonString(output, f.unreachableStates[j]);
+        }
+        output << "],\"deadlockStates\":[";
+        for (std::size_t j = 0; j < f.deadlockStates.size(); ++j) {
+            if (j) output << ',';
+            jsonString(output, f.deadlockStates[j]);
+        }
+        output << "],\"transitions\":[";
+        for (std::size_t j = 0; j < f.transitions.size(); ++j) {
+            if (j) output << ',';
+            output << "{\"from\":"; jsonString(output, f.transitions[j].fromState);
+            output << ",\"to\":"; jsonString(output, f.transitions[j].toState);
+            output << ",\"hammingDistance\":" << f.transitions[j].hammingDistance;
+            if (!f.transitions[j].condition.empty()) {
+                output << ",\"condition\":"; jsonString(output, f.transitions[j].condition);
+            }
+            output << '}';
+        }
+        output << "]}";
+    }
+    const auto qg = analysis::computeQualityGateSummary(result);
+    output << "],\"moduleMetrics\":[";
+    for (std::size_t i = 0; i < result.moduleMetrics.size(); ++i) {
+        if (i) output << ',';
+        const auto& m = result.moduleMetrics[i];
+        output << "{\"module\":"; jsonString(output, m.moduleName);
+        output << ",\"registers\":" << m.registerCount
+               << ",\"combAssignments\":" << m.combAssignCount
+               << ",\"clocks\":" << m.clockCount
+               << ",\"resets\":" << m.resetCount
+               << ",\"instances\":" << m.instanceCount
+               << ",\"fsms\":" << m.fsmCount
+               << ",\"cdcRisks\":" << m.cdcRiskCount
+               << ",\"maxBranchDepth\":" << m.maxBranchDepth << '}';
+    }
+    output << "],\"cacheStats\":{\"hits\":" << result.cacheHits
+           << ",\"misses\":" << result.cacheMisses
+           << "},\"qualityGate\":{\"grade\":\"";
+    output.put(qg.grade);
+    {
+        std::ostringstream qnum;
+        qnum << std::fixed << std::setprecision(2)
+             << "\",\"mandatoryPassRate\":" << qg.mandatoryPassRate
+             << ",\"densityPerKloc\":" << qg.densityPerKloc
+             << ",\"mandatoryViolations\":" << qg.mandatoryViolations
+             << ",\"advisoryViolations\":" << qg.advisoryViolations << '}';
+        output << qnum.str();
+    }
+    if (result.comparison) {
+        const auto& cmp = *result.comparison;
+        output << ",\"comparison\":{\"baselineReport\":";
+        jsonString(output, core::pathToGenericUtf8(cmp.baselineReportPath));
+        output << ",\"addedCount\":" << cmp.added.size()
+               << ",\"fixedCount\":" << cmp.fixed.size()
+               << ",\"unchangedCount\":" << cmp.unchangedCount << ",\"added\":[";
+        for (std::size_t i = 0; i < cmp.added.size(); ++i) {
+            if (i) output << ',';
+            const auto& v = cmp.added[i];
+            output << "{\"ruleId\":"; jsonString(output, reportedRuleId(v.ruleId));
+            output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(v.file));
+            output << ",\"line\":" << v.line << ",\"message\":"; jsonString(output, v.message);
+            output << '}';
+        }
+        output << "]}";
+    }
+    output << ",\"errors\":[";
+    for (std::size_t i = 0; i < result.errors.size(); ++i) {
+        if (i) output << ',';
+        jsonString(output, result.errors[i]);
+    }
+    output << "]}\n";
+}
+
+void writeSarif(const analysis::AnalysisResult& result, std::ostream& output) {
+    const auto info = application_info();
+    const auto rules = ruleMetadata(result);
+    const auto violationSummary = summarizeViolations(result);
+    std::size_t cdcSynchronizerCount = 0;
+    for (const auto& unit : result.structure) {
+        cdcSynchronizerCount += unit.cdcSynchronizers.size();
+    }
+    output << "{\"$schema\":\"https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/"
+              "schemas/sarif-schema-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{"
+              "\"tool\":{\"driver\":{\"name\":";
+    jsonString(output, info.name);
+    output << ",\"version\":"; jsonString(output, info.version);
+    output << ",\"rules\":[";
+    std::size_t ruleIndex = 0;
+    for (const auto& [id, metadata] : rules) {
+        if (ruleIndex++) output << ',';
+        output << "{\"id\":"; jsonString(output, id);
+        output << ",\"shortDescription\":{\"text\":"; jsonString(output, metadata.message);
+        output << "},\"fullDescription\":{\"text\":"; jsonString(output, metadata.description);
+        output << "},\"help\":{\"text\":"; jsonString(output, metadata.recommendation);
+        output << "},\"defaultConfiguration\":{\"level\":";
+        jsonString(output, sarifLevel(metadata.severity));
+        output << "}}";
+    }
+    output << "]}},\"results\":[";
+    for (std::size_t i = 0; i < result.violations.size(); ++i) {
+        if (i) output << ',';
+        const auto& violation = result.violations[i];
+        output << "{\"ruleId\":"; jsonString(output, reportedRuleId(violation.ruleId));
+        output << ",\"level\":"; jsonString(output, sarifLevel(violation.severity));
+        output << ",\"message\":{\"text\":"; jsonString(output, violation.message);
+        output << "},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":";
+        jsonString(output, uriReference(violation.file));
+        output << '}';
+        // A native line of zero means unknown, not SARIF's first source line.
+        // Retain the file location without inventing a region.
+        if (violation.line > 0) {
+            output << ",\"region\":{\"startLine\":" << violation.line;
+            if (violation.column > 0) output << ",\"startColumn\":" << violation.column;
+            output << '}';
+        }
+        output << "}}]";
+        if (violation.module || violation.signal) {
+            output << ",\"properties\":{";
+            bool property = false;
+            if (violation.module) {
+                if (property) output << ',';
+                output << "\"designUnit\":";
+                jsonString(output, *violation.module);
+                property = true;
+            }
+            if (violation.signal) {
+                if (property) output << ',';
+                output << "\"signal\":";
+                jsonString(output, *violation.signal);
+            }
+            output << '}';
+        }
+        output << '}';
+    }
+    output << "],\"invocations\":[{\"executionSuccessful\":"
+           << (result.errors.empty() ? "true" : "false") << "}],\"properties\":{"
+           << "\"filesAnalyzed\":" << result.filesAnalyzed
+           << ",\"lineStatistics\":{\"total\":" << result.lineStatistics.total.total
+           << ",\"code\":" << result.lineStatistics.total.code
+           << ",\"comment\":" << result.lineStatistics.total.comment
+           << ",\"blank\":" << result.lineStatistics.total.blank << '}'
+           << ",\"designUnits\":" << result.designUnits
+           << ",\"cdcSynchronizers\":" << cdcSynchronizerCount
+           << ",\"suppressedViolations\":" << result.suppressedViolations
+           << ",\"baselinedViolations\":" << result.baselinedViolations
+           << ",\"severityCounts\":{\"critical\":" << violationSummary.critical
+           << ",\"error\":" << violationSummary.error
+           << ",\"warning\":" << violationSummary.warning
+           << ",\"info\":" << violationSummary.info;
+    if(violationSummary.suggestion)output<<",\"suggestion\":"<<violationSummary.suggestion;
+    output << "},\"ruleCounts\":[";
+    std::size_t sarifRuleCountIndex = 0;
+    for (const auto& [rule, count] : violationSummary.rules) {
+        if (sarifRuleCountIndex++) output << ',';
+        output << "{\"ruleId\":"; jsonString(output, rule);
+        output << ",\"count\":" << count << '}';
+    }
+    output << "],\"severityOverrides\":[";
+    for (std::size_t i = 0; i < result.severityOverrides.size(); ++i) {
+        if (i) output << ',';
+        output << "{\"ruleId\":";
+        jsonString(output, reportedRuleId(result.severityOverrides[i].ruleId));
+        output << ",\"severity\":";
+        jsonString(output, analysis::severityName(result.severityOverrides[i].severity));
+        output << '}';
+    }
+    output << "]}}]}\n";
+}
+
+void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
+    const auto violationSummary = summarizeViolations(result);
+    std::size_t instanceCount = 0;
+    std::size_t topLevelCount = 0;
+    std::size_t clockCount = 0;
+    std::size_t resetCount = 0;
+    std::size_t sequentialProcessCount = 0;
+    std::size_t cdcSynchronizerCount = 0;
+    for (const auto& unit : result.structure) {
+        instanceCount += unit.instances.size();
+        clockCount += unit.clocks.size();
+        resetCount += unit.resets.size();
+        sequentialProcessCount += unit.sequentialProcesses.size();
+        cdcSynchronizerCount += unit.cdcSynchronizers.size();
+        if (unit.topLevel) ++topLevelCount;
+    }
+    output << R"(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FPGA HDL 静态分析报告</title><style>
+:root{color-scheme:light dark;--bg:#f5f7fb;--panel:#fff;--text:#172033;--muted:#667085;--line:#d9dfeb;--error:#b42318;--warning:#b54708;--info:#175cd3}
+@media(prefers-color-scheme:dark){:root{--bg:#101521;--panel:#171e2d;--text:#ecf0f8;--muted:#a5afc2;--line:#303a4d;--error:#ff8a80;--warning:#ffc46b;--info:#84adff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}.page{max-width:1440px;margin:auto;padding:32px}h1{margin:0 0 4px;font-size:28px}h2{margin:32px 0 12px;font-size:19px}.sub{color:var(--muted)}.cards{display:grid;grid-template-columns:repeat(6,minmax(120px,1fr));gap:12px;margin:24px 0}.card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px}.card{padding:15px}.card b{display:block;font-size:24px}.card span{color:var(--muted)}.panel{overflow:auto}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px;border-bottom:1px solid var(--line)}.toolbar input{flex:1;min-width:220px;padding:7px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--text);font:inherit}.toolbar button{padding:6px 12px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text);cursor:pointer;font:inherit}.toolbar button.active{border-color:var(--info);color:var(--info);font-weight:600}.detail{color:var(--muted);font-size:12px;margin-top:3px}table{width:100%;border-collapse:collapse}th,td{padding:10px 12px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}th{white-space:nowrap;color:var(--muted);font-size:12px;text-transform:uppercase}.sev{font-weight:700}.critical,.error{color:var(--error)}.warning{color:var(--warning)}.info,.suggestion{color:var(--info)}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.empty{padding:22px;color:var(--muted)}@media(max-width:800px){.page{padding:18px}.cards{grid-template-columns:repeat(2,1fr)}}
+</style></head><body><main class="page"><h1>FPGA HDL 静态分析报告</h1><div class="sub">静态分析、编码规则检查与设计层次报告</div><div class="cards">)";
+    const auto card = [&](std::string_view label, std::size_t value) {
+        output << "<div class=\"card\"><b>" << value << "</b><span>";
+        htmlText(output, label);
+        output << "</span></div>";
+    };
+    card("文件", result.filesAnalyzed);
+    card("总行数", result.lineStatistics.total.total);
+    card("代码行", result.lineStatistics.total.code);
+    card("注释行", result.lineStatistics.total.comment);
+    card("空白行", result.lineStatistics.total.blank);
+    card("设计单元", result.designUnits);
+    card("顶层单元", topLevelCount);
+    card("实例", instanceCount);
+    card("时钟", clockCount);
+    card("复位", resetCount);
+    card("时序过程", sequentialProcessCount);
+    card("CDC 同步器", cdcSynchronizerCount);
+    card("问题", result.violations.size());
+    card("严重", violationSummary.critical);
+    card("错误", violationSummary.error);
+    card("警告", violationSummary.warning);
+    card("建议", violationSummary.suggestion);
+    card("提示", violationSummary.info);
+    card("已抑制", result.suppressedViolations);
+    if (!result.waivedViolations.empty()) card("结构化豁免", result.waivedViolations.size());
+    card("基线内", result.baselinedViolations);
+    output << "</div>";
+    // Quality Gate SVG Dashboard + Top Rule Distribution Bar Chart (100% offline pure SVG)
+    {
+        const auto qg = analysis::computeQualityGateSummary(result);
+        const char* gradeColor = (qg.grade == 'A') ? "#15803d" : (qg.grade == 'B') ? "#175cd3"
+                               : (qg.grade == 'C') ? "#b54708" : "#b42318";
+        constexpr double kCircumference = 2.0 * 3.14159265358979323846 * 40.0;
+        const double dash = kCircumference * std::clamp(qg.mandatoryPassRate, 0.0, 100.0) / 100.0;
+        std::ostringstream dashBuf;
+        dashBuf << std::fixed << std::setprecision(1) << dash << ' ' << kCircumference;
+        std::ostringstream rateBuf, densBuf;
+        rateBuf << std::fixed << std::setprecision(1) << qg.mandatoryPassRate << "%";
+        densBuf << std::fixed << std::setprecision(1) << qg.densityPerKloc << " / KLOC";
+
+        output << "<h2>质量门禁与分布概览</h2><div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px\">";
+        output << "<div class=\"panel\" style=\"padding:16px;display:flex;align-items:center;gap:18px\">"
+               << "<svg width=\"104\" height=\"104\" viewBox=\"0 0 104 104\" aria-label=\"强制条款通过率\">"
+               << "<circle cx=\"52\" cy=\"52\" r=\"40\" fill=\"none\" stroke=\"var(--line)\" stroke-width=\"10\"/>"
+               << "<circle cx=\"52\" cy=\"52\" r=\"40\" fill=\"none\" stroke=\"" << gradeColor
+               << "\" stroke-width=\"10\" stroke-linecap=\"round\" stroke-dasharray=\"" << dashBuf.str()
+               << "\" transform=\"rotate(-90 52 52)\"/>"
+               << "<text x=\"52\" y=\"50\" text-anchor=\"middle\" font-size=\"22\" font-weight=\"700\" fill=\""
+               << gradeColor << "\">" << qg.grade << "</text>"
+               << "<text x=\"52\" y=\"67\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--muted)\">"
+               << rateBuf.str() << "</text></svg>"
+               << "<div><div style=\"font-size:16px;font-weight:700\">综合质量评级：" << qg.grade << " 级</div>"
+               << "<div class=\"sub\" style=\"margin-top:4px\">强制条款通过率：" << rateBuf.str() << "</div>"
+               << "<div class=\"sub\">强制项违规：" << qg.mandatoryViolations
+               << " · 建议项违规：" << qg.advisoryViolations << "</div>"
+               << "<div class=\"sub\">代码缺陷密度：" << densBuf.str() << "</div></div></div>";
+
+        if (!violationSummary.rules.empty()) {
+            std::vector<std::pair<std::string, std::size_t>> topRules(
+                violationSummary.rules.begin(), violationSummary.rules.end());
+            std::ranges::sort(topRules, [](const auto& a, const auto& b) {
+                return a.second != b.second ? a.second > b.second : a.first < b.first;
+            });
+            if (topRules.size() > 6) topRules.resize(6);
+            const std::size_t maxCnt = std::max<std::size_t>(1, topRules.front().second);
+            const std::size_t svgH = 20 + topRules.size() * 24;
+            output << "<div class=\"panel\" style=\"padding:14px\"><div style=\"font-weight:600;margin-bottom:6px\">高频规则分布 (Top "
+                   << topRules.size() << ")</div>"
+                   << "<svg width=\"100%\" height=\"" << svgH << "\" viewBox=\"0 0 420 " << svgH << "\">";
+            for (std::size_t i = 0; i < topRules.size(); ++i) {
+                const std::size_t y = 8 + i * 24;
+                const double w = 240.0 * static_cast<double>(topRules[i].second) / static_cast<double>(maxCnt);
+                const bool isR = topRules[i].first.starts_with("R-");
+                output << "<text x=\"4\" y=\"" << (y + 13) << "\" font-size=\"12\" fill=\"var(--text)\" font-family=\"ui-monospace,monospace\">";
+                htmlText(output, topRules[i].first);
+                output << "</text><rect x=\"110\" y=\"" << (y + 2) << "\" width=\""
+                       << std::max(4, static_cast<int>(w)) << "\" height=\"14\" rx=\"4\" fill=\""
+                       << (isR ? "#b42318" : "#175cd3") << "\" opacity=\"0.85\"/>"
+                       << "<text x=\"" << (118 + static_cast<int>(w)) << "\" y=\"" << (y + 13)
+                       << "\" font-size=\"12\" fill=\"var(--muted)\">" << topRules[i].second << "</text>";
+            }
+            output << "</svg></div>";
+        }
+        output << "</div>";
+    }
+    if (result.comparison) {
+        const auto& cmp = *result.comparison;
+        output << "<h2>历史报告回归对比</h2><div class=\"panel\" style=\"padding:14px\">"
+               << "<div class=\"sub\" style=\"margin-bottom:8px\">对比基线：<code>";
+        htmlText(output, core::pathToGenericUtf8(cmp.baselineReportPath.filename()));
+        output << "</code> &nbsp;|&nbsp; <b style=\"color:var(--error)\">新增回归 +" << cmp.added.size()
+               << "</b> &nbsp;|&nbsp; <b style=\"color:#15803d\">已修复 -" << cmp.fixed.size()
+               << "</b> &nbsp;|&nbsp; 存量未变 " << cmp.unchangedCount << "</div>";
+        if (!cmp.added.empty()) {
+            output << "<table><thead><tr><th>新增规则</th><th>位置</th><th>问题描述</th></tr></thead><tbody>";
+            for (const auto& v : cmp.added) {
+                output << "<tr><td><code class=\"error\">"; htmlText(output, reportedRuleId(v.ruleId));
+                output << "</code></td><td><code>"; htmlText(output, core::pathToGenericUtf8(v.file.filename()));
+                output << ':' << v.line << "</code></td><td>"; htmlText(output, v.message);
+                output << "</td></tr>";
+            }
+            output << "</tbody></table>";
+        } else {
+            output << "<div class=\"empty\">相对历史基线无新增回归问题。</div>";
+        }
+        output << "</div>";
+    }
+    {
+        const auto sw = analysis::computeSoftwareMetrics(result);
+        std::ostringstream rateBuf;
+        rateBuf << std::fixed << std::setprecision(1) << sw.commentRate << '%';
+        output << "<h2>软件度量信息</h2><div class=\"panel\"><table><thead><tr>"
+                  "<th>序号</th><th>度量数据</th><th>度量值</th><th>采集说明 / 明细</th>"
+                  "</tr></thead><tbody>";
+        const auto smRow = [&](int idx, std::string_view name, std::string_view val, std::string_view desc) {
+            output << "<tr><td>" << idx << "</td><td>"; htmlText(output, name);
+            output << "</td><td><b>"; htmlText(output, val);
+            output << "</b></td><td>"; htmlText(output, desc);
+            output << "</td></tr>";
+        };
+        smRow(1, "代码总行数", std::to_string(sw.totalLines),
+              "代码总行数 = 有效行数 + 单独注释行 + 空行");
+        smRow(2, "代码有效行数", std::to_string(sw.effectiveLines), "—");
+        smRow(3, "注释率", rateBuf.str(), "单独注释行 / 代码总行数");
+        smRow(4, "总模块数", std::to_string(sw.totalModules),
+              "统计硬件描述语言代码模块/实体数");
+        {
+            std::string largeDesc = "统计规模超过 1000 行的硬件描述语言模块数";
+            if (!sw.largeModules.empty()) {
+                largeDesc += "：";
+                for (std::size_t i = 0; i < sw.largeModules.size(); ++i) {
+                    if (i) largeDesc += "、";
+                    largeDesc += sw.largeModules[i].name + " (" + std::to_string(sw.largeModules[i].lineCount) + " 行)";
+                }
+            }
+            smRow(5, "规模大于 1000 行的模块数", std::to_string(sw.modulesOver1000Lines), largeDesc);
+        }
+        {
+            const std::string maxVal = sw.maxNonTopModuleLines > 0
+                ? (std::to_string(sw.maxNonTopModuleLines) + " 行 (" + sw.maxNonTopModuleName + ")")
+                : std::string("0");
+            smRow(6, "最大模块的代码行数", maxVal,
+                  "统计除顶层文件外的硬件描述语言最大模块行数");
+        }
+        {
+            std::string clkDesc;
+            for (std::size_t i = 0; i < sw.clockDomains.size(); ++i) {
+                if (i) clkDesc += ", ";
+                clkDesc += sw.clockDomains[i];
+            }
+            if (clkDesc.empty()) clkDesc = "未识别到显式时钟域";
+            smRow(7, "时钟域", std::to_string(sw.clockDomains.size()) + " 个", clkDesc);
+        }
+        {
+            output << "<tr><td>8</td><td>IP 核</td><td><b>" << sw.ipCores.size() << " 个</b></td><td>";
+            if (sw.ipCores.empty()) {
+                output << "未检出外部/封装 IP 核";
+            } else {
+                for (std::size_t i = 0; i < sw.ipCores.size(); ++i) {
+                    if (i) output << "<br>";
+                    output << (i + 1) << ". ";
+                    htmlText(output, sw.ipCores[i].name);
+                    output << " [";
+                    htmlText(output, sw.ipCores[i].type);
+                    output << " · ";
+                    htmlText(output, sw.ipCores[i].version);
+                    output << "]";
+                }
+            }
+            output << "</td></tr>";
+        }
+        output << "</tbody></table></div>";
+        if (!sw.ipCores.empty()) {
+            output << "<h2>IP 核明细</h2><div class=\"panel\"><table><thead><tr>"
+                      "<th>IP 核名称</th><th>类型（商用/自研）</th><th>版本</th><th>来源</th><th>例化次数</th>"
+                      "</tr></thead><tbody>";
+            for (const auto& ip : sw.ipCores) {
+                output << "<tr><td><code>"; htmlText(output, ip.name);
+                output << "</code></td><td>"; htmlText(output, ip.type);
+                output << "</td><td>"; htmlText(output, ip.version);
+                output << "</td><td>"; htmlText(output, ip.source);
+                output << "</td><td>" << ip.instanceCount << "</td></tr>";
+            }
+            output << "</tbody></table></div>";
+        }
+    }
+    output << "<h2>代码行数统计</h2><p class=\"sub\">统计原始源码，包含条件编译分支。"
+              "混合代码/注释行计为代码行；总行数 = 代码行 + 注释行 + 空白行。</p>"
+              "<div class=\"panel\"><table><thead><tr><th>语言</th><th>文件数</th>"
+              "<th>总行数</th><th>代码行</th><th>注释行</th><th>空白行</th></tr></thead><tbody>";
+    for (const auto& language : result.lineStatistics.languages) {
+        output << "<tr><td>"; htmlText(output, lineStatisticsLanguageName(language.language));
+        output << "</td><td>" << language.files << "</td><td>" << language.lines.total
+               << "</td><td>" << language.lines.code << "</td><td>" << language.lines.comment
+               << "</td><td>" << language.lines.blank << "</td></tr>";
+    }
+    output << "</tbody></table></div><h2>逐文件行数</h2><div class=\"panel\"><table><thead><tr>"
+              "<th>文件</th><th>语言</th><th>总行数</th><th>代码行</th><th>注释行</th><th>空白行</th>"
+              "</tr></thead><tbody>";
+    for (const auto& file : result.lineStatistics.files) {
+        output << "<tr><td><code>"; htmlText(output, statisticsPath(file.file));
+        output << "</code></td><td>"; htmlText(output, lineStatisticsLanguageName(file.language));
+        output << "</td><td>" << file.lines.total << "</td><td>" << file.lines.code
+               << "</td><td>" << file.lines.comment << "</td><td>" << file.lines.blank << "</td></tr>";
+    }
+    output << "</tbody></table></div>";
+    if (!result.severityOverrides.empty()) {
+        output << "<h2>严重级覆盖</h2><div class=\"panel\"><table><thead><tr>"
+                  "<th>规则</th><th>生效严重级</th></tr></thead><tbody>";
+        for (const auto& override : result.severityOverrides) {
+            output << "<tr><td><code>"; htmlText(output, reportedRuleId(override.ruleId));
+            output << "</code></td><td>"; htmlText(output, severityChinese(override.severity));
+            output << "</td></tr>";
+        }
+        output << "</tbody></table></div>";
+    }
+    if (!violationSummary.rules.empty()) {
+        output << "<h2>规则汇总</h2><div class=\"panel\"><table><thead><tr>"
+                  "<th>规则</th><th>数量</th></tr></thead><tbody>";
+        for (const auto& [rule, count] : violationSummary.rules) {
+            output << "<tr><td><code>"; htmlText(output, rule);
+            output << "</code></td><td>" << count << "</td></tr>";
+        }
+        output << "</tbody></table></div>";
+    }
+    output << "<h2>问题列表</h2><div class=\"panel\">";
+    if (result.violations.empty()) {
+        output << "<div class=\"empty\">未发现活动问题。</div>";
+    } else {
+        output << "<div class=\"toolbar\">"
+                  "<input id=\"issueSearch\" type=\"search\" placeholder=\"按规则、文件、信号或说明筛选…\">"
+                  "<button type=\"button\" class=\"active\" data-sev=\"all\">全部</button>"
+                  "<button type=\"button\" data-sev=\"error\">错误</button>"
+                  "<button type=\"button\" data-sev=\"warning\">警告</button>"
+                  "<button type=\"button\" data-sev=\"other\">建议 / 提示</button>"
+                  "<span id=\"issueCount\" class=\"sub\"></span></div>"
+                  "<table id=\"issueTable\"><thead><tr><th>严重级</th><th>规则</th><th>位置</th>"
+                  "<th>问题说明</th><th>修改建议</th></tr></thead><tbody>";
+        for (const auto& violation : result.violations) {
+            const auto sevGroup =
+                (violation.severity == analysis::Severity::Critical ||
+                 violation.severity == analysis::Severity::Error) ? "error" :
+                (violation.severity == analysis::Severity::Warning) ? "warning" : "other";
+            output << "<tr data-sev=\"" << sevGroup << "\"><td><span class=\"sev ";
+            htmlText(output, analysis::severityName(violation.severity));
+            output << "\">"; htmlText(output, severityChinese(violation.severity));
+            output << "</span></td><td><code>"; htmlText(output, reportedRuleId(violation.ruleId));
+            output << "</code></td><td><code>"; htmlText(output, core::pathToGenericUtf8(violation.file));
+            output << ':' << violation.line << ':' << violation.column << "</code></td><td>";
+            const auto summary = diagnosticSummary(violation.ruleId);
+            htmlText(output, summary);
+            if (!violation.message.empty() && violation.message != summary) {
+                output << "<div class=\"detail\">";
+                htmlText(output, violation.message);
+                output << "</div>";
+            }
+            output << "</td><td>";
+            if (!violation.recommendation.empty()) {
+                htmlText(output, violation.recommendation);
+            } else {
+                output << "请根据规则要求检查并修正相关 HDL 代码；如果该结构属于明确的设计意图，"
+                          "可在评审后添加局部规则豁免。";
+            }
+            output << "</td></tr>";
+        }
+        output << "</tbody></table>"
+                  "<script>(function(){const q=document.getElementById('issueSearch'),"
+                  "rows=Array.from(document.querySelectorAll('#issueTable tbody tr')),"
+                  "btns=Array.from(document.querySelectorAll('.toolbar button')),"
+                  "cnt=document.getElementById('issueCount');let sev='all';"
+                  "function apply(){const needle=(q.value||'').trim().toLowerCase();let n=0;"
+                  "rows.forEach(r=>{const ok=(sev==='all'||r.dataset.sev===sev)&&"
+                  "(!needle||r.textContent.toLowerCase().indexOf(needle)>=0);"
+                  "r.style.display=ok?'':'none';if(ok)++n;});"
+                  "cnt.textContent='显示 '+n+' / '+rows.length+' 条';}"
+                  "btns.forEach(b=>b.addEventListener('click',()=>{sev=b.dataset.sev;"
+                  "btns.forEach(x=>x.classList.toggle('active',x===b));apply();}));"
+                  "q.addEventListener('input',apply);apply();})();</script>";
+    }
+    output << "</div><h2>设计层次</h2><div class=\"panel\">";
+    if (result.structure.empty()) {
+        output << "<div class=\"empty\">未找到设计单元。</div>";
+    } else {
+        output << "<table><thead><tr><th>设计单元</th><th>类型</th><th>顶层</th><th>位置</th>"
+                  "<th>参数 / 端口</th><th>时钟 / 复位</th><th>直接实例</th></tr></thead><tbody>";
+        for (const auto& unit : result.structure) {
+            output << "<tr><td><code>"; htmlText(output, unit.name);
+            output << "</code></td><td>"; htmlText(output, designUnitKindChinese(unit.kind));
+            output << "</td><td>" << (unit.topLevel ? "是" : "否") << "</td><td><code>";
+            htmlText(output, core::pathToGenericUtf8(unit.location.file));
+            output << ':' << unit.location.line << "</code></td><td>";
+            if (unit.parameters.empty() && unit.ports.empty()) {
+                output << "<span class=\"sub\">无</span>";
+            }
+            bool interfaceLine = false;
+            for (const auto& parameter : unit.parameters) {
+                if (interfaceLine) output << "<br>";
+                output << "参数 <code>"; htmlText(output, parameter.name);
+                output << "</code>" << (parameter.hasDefault ? "（有默认值）" : "");
+                interfaceLine = true;
+            }
+            for (std::size_t i = 0; i < unit.ports.size(); ++i) {
+                if (interfaceLine || i) output << "<br>";
+                output << "<code>"; htmlText(output, unit.ports[i].name); output << "</code>（";
+                htmlText(output, portDirectionChinese(unit.ports[i].direction));
+                if (unit.ports[i].hasDefault) output << "，有默认值";
+                output << "）";
+            }
+            output << "</td><td>";
+            if (unit.clocks.empty() && unit.resets.empty()) output << "<span class=\"sub\">无</span>";
+            bool timingLine = false;
+            for (const auto& clock : unit.clocks) {
+                if (timingLine) output << "<br>";
+                output << "时钟 <code>"; htmlText(output, clock.signal); output << "</code>（"
+                       << (clock.risingEdge ? "上升沿" : "下降沿") << "）";
+                timingLine = true;
+            }
+            for (const auto& reset : unit.resets) {
+                if (timingLine) output << "<br>";
+                output << "复位 <code>"; htmlText(output, reset.signal); output << "</code>（"
+                       << (reset.activeHighObserved && reset.activeLowObserved ? "混合极性，" :
+                           reset.activeHigh ? "高电平有效，" : "低电平有效，")
+                       << (reset.synchronousObserved && reset.asynchronousObserved ? "同步/异步混合" :
+                           reset.asynchronous ? "异步" : "同步") << "）";
+                timingLine = true;
+            }
+            for (const auto& process : unit.sequentialProcesses) {
+                if (timingLine) output << "<br>";
+                output << "时序过程 <code>"; htmlText(output, process.clock); output << "</code>（"
+                       << (process.risingEdge ? "上升沿" : "下降沿") << "，读取 "
+                       << process.reads.size() << "，写入 " << process.writes.size()
+                       << "，复位 " << process.resets.size() << "，时钟事件 "
+                       << process.clockEvents.size() << "）";
+                timingLine = true;
+            }
+            for (const auto& synchronizer : unit.cdcSynchronizers) {
+                if (timingLine) output << "<br>";
+                output << "CDC 同步器 <code>"; htmlText(output, synchronizer.sourceSignal);
+                output << "</code> → <code>"; htmlText(output, synchronizer.firstStage);
+                output << "</code> → <code>"; htmlText(output, synchronizer.secondStage);
+                output << "</code>（<code>"; htmlText(output, synchronizer.destinationClock);
+                output << "</code> " << (synchronizer.risingEdge ? "上升沿" : "下降沿")
+                       << "）";
+                timingLine = true;
+            }
+            output << "</td><td>";
+            if (unit.instances.empty()) output << "<span class=\"sub\">无</span>";
+            for (std::size_t i = 0; i < unit.instances.size(); ++i) {
+                if (i) output << "<br>";
+                const auto& instance = unit.instances[i];
+                output << "<code>"; htmlText(output, instance.name); output << "</code> → <code>";
+                htmlText(output, instance.target); output << "</code> <span class=\"sub\">（";
+                output << (instance.external ? "外部" : instance.resolved ? "已解析" : "未解析")
+                       << "，参数覆盖 " << instance.parameterOverrideCount << "，"
+                       << (instance.hasNamedParameterOverrides && instance.hasPositionalParameterOverrides ?
+                           "混合关联" : instance.hasNamedParameterOverrides ? "命名关联" :
+                           instance.hasPositionalParameterOverrides ? "位置关联" : "无关联")
+                       << (instance.invalidParameterAssociationOrder ? "，参数顺序无效" : "")
+                       << "，端口连接 " << instance.portConnectionCount << "，"
+                       << (instance.hasNamedConnections && instance.hasPositionalConnections ? "混合关联" :
+                           instance.hasNamedConnections ? "命名关联" :
+                           instance.hasPositionalConnections ? "位置关联" : "无关联")
+                       << (instance.hasWildcardConnection ? "，通配连接" : "")
+                       << (instance.invalidPortAssociationOrder ? "，端口顺序无效" : "")
+                       << "）</span>";
+            }
+            output << "</td></tr>";
+        }
+        output << "</tbody></table>";
+    }
+    output << "</div>";
+    if (!result.waivedViolations.empty()) {
+        output << "<h2>豁免项及审批理由清单</h2><div class=\"panel\"><table><thead><tr>"
+                  "<th>规则</th><th>位置</th><th>问题描述</th><th>豁免理由</th>"
+                  "<th>申请人</th><th>审批人</th><th>日期</th></tr></thead><tbody>";
+        for (const auto& w : result.waivedViolations) {
+            output << "<tr><td><code>"; htmlText(output, reportedRuleId(w.violation.ruleId));
+            output << "</code></td><td><code>"; htmlText(output, core::pathToGenericUtf8(w.violation.file));
+            output << ':' << w.violation.line << "</code></td><td>";
+            htmlText(output, w.violation.message);
+            output << "</td><td>"; htmlText(output, w.waiver.reason);
+            output << "</td><td>"; htmlText(output, w.waiver.author);
+            output << "</td><td>"; htmlText(output, w.waiver.approver);
+            output << "</td><td>"; htmlText(output, w.waiver.createdAt);
+            output << "</td></tr>";
+        }
+        output << "</tbody></table></div>";
+    }
+    if (!result.moduleMetrics.empty()) {
+        output << "<h2>模块复杂度与风险热力表</h2><div class=\"panel\"><table><thead><tr>"
+                  "<th>模块</th><th>寄存器数</th><th>组合赋值</th><th>时钟域</th><th>复位域</th>"
+                  "<th>子实例</th><th>状态机</th><th>最大分支深度</th>"
+                  "</tr></thead><tbody>";
+        for (const auto& m : result.moduleMetrics) {
+            const char* depthCls = m.maxBranchDepth >= 5 ? "error" : (m.maxBranchDepth >= 4 ? "warning" : "");
+            output << "<tr><td><code>"; htmlText(output, m.moduleName);
+            output << "</code></td><td>" << m.registerCount
+                   << "</td><td>" << m.combAssignCount
+                   << "</td><td>" << m.clockCount
+                   << "</td><td>" << m.resetCount
+                   << "</td><td>" << m.instanceCount
+                   << "</td><td>" << m.fsmCount
+                   << "</td><td class=\"" << depthCls << "\">" << m.maxBranchDepth
+                   << "</td></tr>";
+        }
+        output << "</tbody></table></div>";
+    }
+    if (instanceCount > 0 && !result.structure.empty()) {
+        output << "<h2>设计层次拓扑图</h2><div class=\"panel\" style=\"padding:14px\">"
+               << renderHierarchySvg(result, false) << "</div>";
+    }
+    if (!result.fsmDiagrams.empty()) {
+        output << "<h2>状态机 (FSM) 状态转移图</h2><div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(460px,1fr));gap:14px\">";
+        for (const auto& fsm : result.fsmDiagrams) {
+            output << "<div class=\"panel\" style=\"padding:14px\"><div style=\"font-weight:600;margin-bottom:6px\"><code>";
+            htmlText(output, fsm.moduleName);
+            output << " :: ";
+            htmlText(output, fsm.stateSignal);
+            output << "</code> <span class=\"sub\">（状态 " << fsm.states.size()
+                   << "，转移边 " << fsm.transitions.size()
+                   << "，不可达 " << fsm.unreachableStates.size()
+                   << "，死锁 " << fsm.deadlockStates.size() << "）</span></div>"
+                   << renderFsmSvg(fsm, false) << "</div>";
+        }
+        output << "</div>";
+    }
+    if (!result.errors.empty()) {
+        output << "<h2>分析错误</h2><div class=\"panel\"><ul>";
+        for (const auto& error : result.errors) { output << "<li>"; htmlText(output, error); output << "</li>"; }
+        output << "</ul></div>";
+    }
+    output << "</main></body></html>\n";
+}
+
+std::string renderFsmSvg(const analysis::FsmDiagramSummary& fsm, bool dark, bool showConditions) {
+    constexpr double kPi = 3.14159265358979323846;
+    const std::size_t n = fsm.states.size();
+    const std::size_t edgeCount = fsm.transitions.size();
+    // Dynamically size vector canvas so dense 7+ state / 15+ edge FSMs stay clean & legible
+    const double kW = (n >= 7 || edgeCount >= 14) ? 1040.0 : (n >= 5 || edgeCount >= 8) ? 900.0 : 760.0;
+    const double kH = (n >= 7 || edgeCount >= 14) ? 660.0  : (n >= 5 || edgeCount >= 8) ? 560.0 : 460.0;
+    const std::string bg = dark ? "#151820" : "#fafbfe";
+    const std::string border = dark ? "#2f3646" : "#d8dfec";
+    const std::string ink = dark ? "#f1f5f9" : "#1e293b";
+    const std::string muted = dark ? "#94a3b8" : "#64748b";
+    const std::string edgeNorm = dark ? "#64748b" : "#475569";
+    const std::string edgeWarn = dark ? "#fbbf24" : "#d97706";
+    const std::string pillBg = dark ? "#1e2534" : "#ffffff";
+    const std::string pillBorder = dark ? "#3b475e" : "#cbd5e1";
+    const std::string pillWarnBg = dark ? "#3a2a10" : "#fffbeb";
+    const std::string pillWarnBorder = dark ? "#b45309" : "#f59e0b";
+
+    std::ostringstream svg;
+    svg << std::fixed << std::setprecision(1);
+    svg << "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " << kW << ' ' << kH
+        << "\" width=\"" << kW << "\" height=\"" << kH
+        << "\" style=\"width:100%;height:auto;display:block;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif\">";
+    svg << "<defs>"
+        << "<marker id=\"fsmArrN\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">"
+        << "<path d=\"M 0 1.2 L 10 5 L 0 8.8 z\" fill=\"" << edgeNorm << "\"/></marker>"
+        << "<marker id=\"fsmArrW\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">"
+        << "<path d=\"M 0 1.2 L 10 5 L 0 8.8 z\" fill=\"" << edgeWarn << "\"/></marker></defs>";
+    svg << "<rect x=\"1\" y=\"1\" width=\"" << (kW - 2.0) << "\" height=\"" << (kH - 2.0)
+        << "\" rx=\"10\" fill=\"" << bg << "\" stroke=\"" << border << "\" stroke-width=\"1.2\"/>";
+
+    if (fsm.states.empty()) {
+        svg << "<text x=\"" << (kW * 0.5) << "\" y=\"" << (kH * 0.5)
+            << "\" text-anchor=\"middle\" font-size=\"14\" fill=\"" << muted << "\">无可绘制状态</text></svg>";
+        return svg.str();
+    }
+
+    const double cx = kW * 0.5;
+    const double cy = kH * 0.53;
+    const double rx = kW * 0.35;
+    const double ry = kH * 0.34;
+    const double nodeR = std::clamp(38.0 - static_cast<double>(n) * 0.6, 26.0, 38.0);
+
+    std::map<std::string, std::pair<double, double>> pos;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double ang = -kPi / 2.0 + (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(n);
+        pos[fsm.states[i]] = {cx + rx * std::cos(ang), cy + ry * std::sin(ang)};
+    }
+
+    const std::set<std::string> initials(fsm.initialStates.begin(), fsm.initialStates.end());
+    const std::set<std::string> unreach(fsm.unreachableStates.begin(), fsm.unreachableStates.end());
+    const std::set<std::string> deadlocks(fsm.deadlockStates.begin(), fsm.deadlockStates.end());
+
+    // Pre-index directed pairs to detect bidirectional edges (A->B and B->A)
+    std::set<std::pair<std::string, std::string>> directedSet;
+    for (const auto& tr : fsm.transitions) {
+        directedSet.emplace(tr.fromState, tr.toState);
+    }
+
+    struct LabelPill {
+        double x{0.0};
+        double y{0.0};
+        double w{0.0};
+        double h{18.0};
+        std::string text;
+        std::string fullTooltip;
+        bool warn{false};
+    };
+    std::vector<LabelPill> pills;
+    std::vector<std::array<double, 4>> placedBoxes; // {x1, y1, x2, y2}
+    // Reserve state node bounding boxes so condition pills avoid covering state circles!
+    for (const auto& [stName, pt] : pos) {
+        static_cast<void>(stName);
+        placedBoxes.push_back({pt.first - nodeR - 6.0, pt.second - nodeR - 6.0,
+                               pt.first + nodeR + 6.0, pt.second + nodeR + 6.0});
+    }
+
+    auto formatPillLabel = [&](const analysis::FsmEdgeSummary& tr) -> std::string {
+        std::string text;
+        if (showConditions) {
+            if (!tr.condition.empty()) {
+                text = tr.condition;
+                if (text.size() > 24) text = text.substr(0, 23) + "…";
+            } else if (tr.fromState != tr.toState) {
+                text = "always";
+            }
+        }
+        if (tr.hammingDistance > 1) {
+            const std::string hTag = "ΔH=" + std::to_string(tr.hammingDistance);
+            text = text.empty() ? hTag : (text + " [" + hTag + "]");
+        }
+        return text;
+    };
+
+    // Draw edges first (pills & state nodes draw cleanly on top)
+    for (std::size_t idx = 0; idx < fsm.transitions.size(); ++idx) {
+        const auto& tr = fsm.transitions[idx];
+        const auto fIt = pos.find(tr.fromState);
+        const auto tIt = pos.find(tr.toState);
+        if (fIt == pos.end() || tIt == pos.end()) continue;
+        const auto [ax, ay] = fIt->second;
+        const auto [bx, by] = tIt->second;
+        const bool multiBit = tr.hammingDistance > 1;
+        const std::string& col = multiBit ? edgeWarn : edgeNorm;
+        const std::string fullTip = tr.fromState + " -> " + tr.toState +
+            (tr.condition.empty() ? " (always)" : (" : " + tr.condition)) +
+            (multiBit ? (" [ΔH=" + std::to_string(tr.hammingDistance) + "]") : "");
+
+        if (tr.fromState == tr.toState) {
+            double dx = ax - cx, dy = ay - cy;
+            const double len = std::hypot(dx, dy);
+            if (len > 1e-3) { dx /= len; dy /= len; } else { dx = 0.0; dy = -1.0; }
+            const double px = -dy, py = dx;
+            const double s1x = ax + (dx * 0.82 - px * 0.57) * nodeR;
+            const double s1y = ay + (dy * 0.82 - py * 0.57) * nodeR;
+            const double s2x = ax + (dx * 0.82 + px * 0.57) * (nodeR + 2.0);
+            const double s2y = ay + (dy * 0.82 + py * 0.57) * (nodeR + 2.0);
+            const double c1x = ax + (dx * 2.15 - px * 1.15) * nodeR;
+            const double c1y = ay + (dy * 2.15 - py * 1.15) * nodeR;
+            const double c2x = ax + (dx * 2.15 + px * 1.15) * nodeR;
+            const double c2y = ay + (dy * 2.15 + py * 1.15) * nodeR;
+            svg << "<path d=\"M " << s1x << ' ' << s1y << " C " << c1x << ' ' << c1y
+                << ", " << c2x << ' ' << c2y << ", " << s2x << ' ' << s2y
+                << "\" fill=\"none\" stroke=\"" << col << "\" stroke-width=\"1.5\" marker-end=\"url(#"
+                << (multiBit ? "fsmArrW" : "fsmArrN") << ")\"><title>";
+            htmlText(svg, fullTip);
+            svg << "</title></path>";
+            const std::string lbl = formatPillLabel(tr);
+            if (!lbl.empty()) {
+                const double lx = ax + dx * (nodeR + 34.0);
+                const double ly = ay + dy * (nodeR + 34.0);
+                const double pw = std::max(34.0, static_cast<double>(lbl.size()) * 6.2 + 12.0);
+                pills.push_back({lx, ly, pw, 18.0, lbl, fullTip, multiBit});
+            }
+            continue;
+        }
+
+        const double dx = bx - ax, dy = by - ay;
+        const double dist = std::hypot(dx, dy);
+        if (dist < 1e-3) continue;
+        const double ux = dx / dist, uy = dy / dist;
+        const double px = -uy, py = ux;
+        const bool hasReverse = directedSet.contains({tr.toState, tr.fromState});
+        const double curve = hasReverse ? std::clamp(dist * 0.19, 26.0, 56.0)
+                                        : std::clamp(dist * 0.13, 18.0, 42.0);
+
+        // Anchor start/end along tangent of quadratic curve so arrowheads enter cleanly!
+        const double midX = (ax + bx) * 0.5 + px * curve;
+        const double midY = (ay + by) * 0.5 + py * curve;
+        double sdx = midX - ax, sdy = midY - ay;
+        const double slen = std::max(1e-3, std::hypot(sdx, sdy));
+        sdx /= slen; sdy /= slen;
+        double edx = bx - midX, edy = by - midY;
+        const double elen = std::max(1e-3, std::hypot(edx, edy));
+        edx /= elen; edy /= elen;
+
+        const double sx = ax + sdx * nodeR, sy = ay + sdy * nodeR;
+        const double ex = bx - edx * (nodeR + 4.0), ey = by - edy * (nodeR + 4.0);
+
+        svg << "<path d=\"M " << sx << ' ' << sy << " Q " << midX << ' ' << midY << ' ' << ex << ' ' << ey
+            << "\" fill=\"none\" stroke=\"" << col << "\" stroke-width=\"" << (multiBit ? "1.9" : "1.45")
+            << "\" opacity=\"0.92\" marker-end=\"url(#" << (multiBit ? "fsmArrW" : "fsmArrN") << ")\"><title>";
+        htmlText(svg, fullTip);
+        svg << "</title></path>";
+
+        const std::string lbl = formatPillLabel(tr);
+        if (!lbl.empty()) {
+            // Try candidate positions along the quadratic curve to avoid overlaps
+            constexpr std::array<double, 5> tCandidates{0.44, 0.56, 0.34, 0.66, 0.50};
+            const double pw = std::max(36.0, static_cast<double>(lbl.size()) * 6.0 + 12.0);
+            const double ph = 18.0;
+            double bestX = 0.25 * sx + 0.5 * midX + 0.25 * ex;
+            double bestY = 0.25 * sy + 0.5 * midY + 0.25 * ey;
+            auto overlapsAny = [&](double x, double y) {
+                const double x1 = x - pw * 0.5 - 2.0, y1 = y - ph * 0.5 - 2.0;
+                const double x2 = x + pw * 0.5 + 2.0, y2 = y + ph * 0.5 + 2.0;
+                if (x1 < 14.0 || x2 > kW - 14.0 || y1 < 34.0 || y2 > kH - 12.0) return true;
+                for (const auto& b : placedBoxes) {
+                    if (x1 < b[2] && x2 > b[0] && y1 < b[3] && y2 > b[1]) return true;
+                }
+                return false;
+            };
+            bool placed = false;
+            for (const double t : tCandidates) {
+                const double omt = 1.0 - t;
+                const double bxPt = omt * omt * sx + 2.0 * omt * t * midX + t * t * ex;
+                const double byPt = omt * omt * sy + 2.0 * omt * t * midY + t * t * ey;
+                for (const double shift : {0.0, 14.0, -14.0, 26.0, -26.0}) {
+                    const double candX = bxPt + px * shift;
+                    const double candY = byPt + py * shift;
+                    if (!overlapsAny(candX, candY)) {
+                        bestX = candX; bestY = candY;
+                        placed = true;
+                        break;
+                    }
+                }
+                if (placed) break;
+            }
+            if (!placed) {
+                // Gentle vertical fallback stagger based on edge index
+                bestY += ((idx % 2 == 0) ? -1.0 : 1.0) * 14.0;
+            }
+            bestX = std::clamp(bestX, pw * 0.5 + 14.0, kW - pw * 0.5 - 14.0);
+            bestY = std::clamp(bestY, 42.0, kH - 18.0);
+            placedBoxes.push_back({bestX - pw * 0.5, bestY - ph * 0.5, bestX + pw * 0.5, bestY + ph * 0.5});
+            pills.push_back({bestX, bestY, pw, ph, lbl, fullTip, multiBit});
+        }
+    }
+
+    // Draw condition pill labels above edges
+    for (const auto& pill : pills) {
+        svg << "<g><title>";
+        htmlText(svg, pill.fullTooltip);
+        svg << "</title><rect x=\"" << (pill.x - pill.w * 0.5) << "\" y=\"" << (pill.y - pill.h * 0.5)
+            << "\" width=\"" << pill.w << "\" height=\"" << pill.h << "\" rx=\"5\" fill=\""
+            << (pill.warn ? pillWarnBg : pillBg) << "\" stroke=\""
+            << (pill.warn ? pillWarnBorder : pillBorder) << "\" stroke-width=\"0.9\" opacity=\"0.94\"/>"
+            << "<text x=\"" << pill.x << "\" y=\"" << (pill.y + 3.5)
+            << "\" text-anchor=\"middle\" font-size=\"10\" font-weight=\"500\" fill=\""
+            << (pill.warn ? edgeWarn : ink) << "\">";
+        htmlText(svg, pill.text);
+        svg << "</text></g>";
+    }
+
+    // Draw state nodes on top
+    for (const auto& st : fsm.states) {
+        const auto [x, y] = pos[st];
+        const bool isInit = initials.contains(st);
+        const bool isBad = unreach.contains(st) || deadlocks.contains(st);
+        const char* fill = isBad ? (dark ? "#451a1a" : "#fef2f2")
+                         : isInit ? (dark ? "#143326" : "#ecfdf5")
+                                  : (dark ? "#1e293b" : "#ffffff");
+        const char* stroke = isBad ? (dark ? "#f87171" : "#dc2626")
+                           : isInit ? (dark ? "#34d399" : "#059669")
+                                    : (dark ? "#60a5fa" : "#2563eb");
+        svg << "<g><title>";
+        htmlText(svg, st);
+        svg << "</title><circle cx=\"" << x << "\" cy=\"" << y << "\" r=\"" << nodeR
+            << "\" fill=\"" << fill << "\" stroke=\"" << stroke << "\" stroke-width=\"2.2\"/>";
+        if (isInit) {
+            svg << "<circle cx=\"" << x << "\" cy=\"" << y << "\" r=\"" << (nodeR + 4.8)
+                << "\" fill=\"none\" stroke=\"" << stroke << "\" stroke-width=\"1.3\"/>";
+        }
+        std::string label = st.size() > 12 ? (st.substr(0, 11) + "…") : st;
+        svg << "<text x=\"" << x << "\" y=\"" << (y + 4.0)
+            << "\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"700\" fill=\"" << ink << "\">";
+        htmlText(svg, label);
+        svg << "</text></g>";
+    }
+
+    svg << "<text x=\"16\" y=\"22\" font-size=\"11\" fill=\"" << muted
+        << "\">矢量状态转移图 · 图例：双环绿色=初始态  红色=不可达/死锁态  橙色边=多位翻转(ΔH&gt;1)  白底标签=转移条件（悬停/下表可看完整条件）</text></svg>";
+    return svg.str();
+}
+
+std::string renderHierarchySvg(const analysis::AnalysisResult& result, bool dark) {
+    const std::string bg = dark ? "#151820" : "#fafbfe";
+    const std::string border = dark ? "#2f3646" : "#d8dfec";
+    const std::string ink = dark ? "#f1f5f9" : "#1e293b";
+    const std::string muted = dark ? "#94a3b8" : "#64748b";
+    const std::string edgeCol = dark ? "#64748b" : "#475569";
+
+    // Build unit nodes + directed edges (parent -> target) with multiplicity
+    std::set<std::string> knownUnits;
+    std::set<std::string> topUnits;
+    std::map<std::string, std::map<std::string, std::size_t>> edges;
+    std::set<std::string> allNodes;
+    std::set<std::string> hasIncoming;
+    for (const auto& u : result.structure) {
+        knownUnits.insert(u.name);
+        allNodes.insert(u.name);
+        if (u.topLevel) topUnits.insert(u.name);
+        for (const auto& inst : u.instances) {
+            ++edges[u.name][inst.target];
+            allNodes.insert(inst.target);
+            hasIncoming.insert(inst.target);
+        }
+    }
+    if (allNodes.empty()) {
+        return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 120\"><text x=\"300\" y=\"64\" text-anchor=\"middle\" font-size=\"13\" fill=\"#64748b\">无可绘制层次拓扑</text></svg>";
+    }
+
+    // BFS layering from top-level / root units
+    std::map<std::string, std::size_t> depth;
+    std::vector<std::string> queue;
+    for (const auto& n : allNodes) {
+        if (topUnits.contains(n) || !hasIncoming.contains(n)) {
+            depth[n] = 0;
+            queue.push_back(n);
+        }
+    }
+    if (queue.empty()) {
+        depth[*allNodes.begin()] = 0;
+        queue.push_back(*allNodes.begin());
+    }
+    for (std::size_t q = 0; q < queue.size(); ++q) {
+        const auto cur = queue[q];
+        const std::size_t d = depth[cur];
+        if (d >= 6) continue; // Guard against cycles
+        if (const auto it = edges.find(cur); it != edges.end()) {
+            for (const auto& [child, cnt] : it->second) {
+                static_cast<void>(cnt);
+                if (!depth.contains(child) || depth[child] < d + 1) {
+                    depth[child] = d + 1;
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    for (const auto& n : allNodes) {
+        if (!depth.contains(n)) depth[n] = 0;
+    }
+
+    std::map<std::size_t, std::vector<std::string>> layers;
+    std::size_t maxPerLayer = 1;
+    for (const auto& [n, d] : depth) {
+        layers[d].push_back(n);
+        maxPerLayer = std::max(maxPerLayer, layers[d].size());
+    }
+
+    const double nodeW = 148.0;
+    const double nodeH = 40.0;
+    const double gapX = 28.0;
+    const double gapY = 66.0;
+    const double canvasW = std::max(640.0, static_cast<double>(maxPerLayer) * (nodeW + gapX) + 60.0);
+    const double canvasH = std::max(180.0, static_cast<double>(layers.size()) * (nodeH + gapY) + 50.0);
+
+    std::map<std::string, std::pair<double, double>> center;
+    for (const auto& [layerIdx, nodes] : layers) {
+        const double rowW = static_cast<double>(nodes.size()) * nodeW +
+                            static_cast<double>(nodes.size() > 0 ? nodes.size() - 1 : 0) * gapX;
+        const double startX = (canvasW - rowW) * 0.5 + nodeW * 0.5;
+        const double y = 44.0 + static_cast<double>(layerIdx) * (nodeH + gapY);
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            center[nodes[i]] = {startX + static_cast<double>(i) * (nodeW + gapX), y};
+        }
+    }
+
+    std::ostringstream svg;
+    svg << std::fixed << std::setprecision(1);
+    svg << "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " << canvasW << ' ' << canvasH
+        << "\" style=\"width:100%;max-height:460px;height:auto;display:block\">"
+        << "<defs><marker id=\"hierArr\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto\">"
+        << "<path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"" << edgeCol << "\"/></marker></defs>"
+        << "<rect x=\"1\" y=\"1\" width=\"" << (canvasW - 2.0) << "\" height=\"" << (canvasH - 2.0)
+        << "\" rx=\"8\" fill=\"" << bg << "\" stroke=\"" << border << "\" stroke-width=\"1\"/>";
+
+    for (const auto& [parent, targets] : edges) {
+        const auto [px, py] = center[parent];
+        for (const auto& [child, cnt] : targets) {
+            const auto [cx, cy] = center[child];
+            const double sy = py + nodeH * 0.5;
+            const double ey = cy - nodeH * 0.5 - 3.0;
+            const double my = (sy + ey) * 0.5;
+            svg << "<path d=\"M " << px << ' ' << sy << " C " << px << ' ' << my << ", "
+                << cx << ' ' << my << ", " << cx << ' ' << ey
+                << "\" fill=\"none\" stroke=\"" << edgeCol << "\" stroke-width=\"1.4\" marker-end=\"url(#hierArr)\"/>";
+            if (cnt > 1) {
+                svg << "<text x=\"" << ((px + cx) * 0.5 + 6.0) << "\" y=\"" << my
+                    << "\" font-size=\"10\" fill=\"" << muted << "\">×" << cnt << "</text>";
+            }
+        }
+    }
+
+    for (const auto& [name, pt] : center) {
+        const auto [x, y] = pt;
+        const bool isTop = topUnits.contains(name);
+        const bool isExternal = !knownUnits.contains(name);
+        const char* fill = isTop ? (dark ? "#143326" : "#ecfdf5")
+                         : isExternal ? (dark ? "#1e1f26" : "#f8fafc")
+                                      : (dark ? "#1e293b" : "#ffffff");
+        const char* stroke = isTop ? (dark ? "#34d399" : "#059669")
+                           : isExternal ? (dark ? "#64748b" : "#94a3b8")
+                                        : (dark ? "#60a5fa" : "#2563eb");
+        svg << "<rect x=\"" << (x - nodeW * 0.5) << "\" y=\"" << (y - nodeH * 0.5)
+            << "\" width=\"" << nodeW << "\" height=\"" << nodeH << "\" rx=\"8\" fill=\""
+            << fill << "\" stroke=\"" << stroke << "\" stroke-width=\"" << (isTop ? "2.0" : "1.5") << "\"";
+        if (isExternal) svg << " stroke-dasharray=\"5 3\"";
+        svg << "/>";
+        std::string label = name.size() > 18 ? (name.substr(0, 17) + "…") : name;
+        svg << "<text x=\"" << x << "\" y=\"" << (y + 4.0)
+            << "\" text-anchor=\"middle\" font-size=\"11\" font-weight=\"" << (isTop ? "700" : "500")
+            << "\" fill=\"" << ink << "\">";
+        htmlText(svg, label);
+        svg << "</text>";
+    }
+
+    svg << "<text x=\"14\" y=\"" << (canvasH - 10.0) << "\" font-size=\"10\" fill=\"" << muted
+        << "\">图例：绿框=顶层模块  蓝框=工程子模块  虚线灰框=外部 IP / 原语</text></svg>";
+    return svg.str();
+}
+
+std::string renderHierarchyXml(const analysis::AnalysisResult& result) {
+    auto xmlEsc = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            default: out.push_back(c); break;
+            }
+        }
+        return out;
+    };
+
+    std::unordered_map<std::string, const parser::DesignUnitInfo*> unitByName;
+    for (const auto& u : result.structure) unitByName[u.name] = &u;
+
+    std::ostringstream xml;
+    xml << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        << "<DesignHierarchy units=\"" << result.structure.size() << "\">\n";
+
+    std::function<void(const parser::DesignUnitInfo&, const std::string&, int, std::set<std::string>&)>
+    writeUnit = [&](const parser::DesignUnitInfo& u, const std::string& instName, int depth,
+                    std::set<std::string>& stack) {
+        const std::string indent(static_cast<std::size_t>(depth) * 2, ' ');
+        xml << indent << "<Module celltype=\"" << xmlEsc(u.name) << "\" instancename=\""
+            << xmlEsc(instName) << "\" whitebox=\"true\" blackbox=\"false\" srcfile=\""
+            << xmlEsc(core::pathToGenericUtf8(u.location.file)) << ":" << u.location.line
+            << "\" ports=\"" << u.ports.size() << "\" clocks=\"" << u.clocks.size()
+            << "\" resets=\"" << u.resets.size() << "\">\n";
+        for (const auto& clk : u.clocks) {
+            xml << indent << "  <Clock signal=\"" << xmlEsc(clk.signal)
+                << "\" line=\"" << clk.location.line << "\"/>\n";
+        }
+        for (const auto& rst : u.resets) {
+            xml << indent << "  <Reset signal=\"" << xmlEsc(rst.signal)
+                << "\" async=\"" << (rst.asynchronous ? "true" : "false")
+                << "\" activeHigh=\"" << (rst.activeHigh ? "true" : "false")
+                << "\" line=\"" << rst.location.line << "\"/>\n";
+        }
+        if (stack.insert(u.name).second) {
+            for (const auto& inst : u.instances) {
+                if (inst.resolved && !inst.external) {
+                    if (const auto it = unitByName.find(inst.target); it != unitByName.end()) {
+                        writeUnit(*it->second, inst.name, depth + 1, stack);
+                        continue;
+                    }
+                }
+                const bool isBb = inst.external;
+                xml << indent << "  <Instance celltype=\"" << xmlEsc(inst.target)
+                    << "\" instancename=\"" << xmlEsc(inst.name)
+                    << "\" whitebox=\"false\" blackbox=\"" << (isBb ? "true" : "false")
+                    << "\" unresolved=\"" << (!inst.resolved ? "true" : "false")
+                    << "\" position=\"" << xmlEsc(core::pathToGenericUtf8(inst.location.file))
+                    << ":" << inst.location.line << "\"/>\n";
+            }
+            stack.erase(u.name);
+        }
+        xml << indent << "</Module>\n";
+    };
+
+    std::size_t emittedTops = 0;
+    for (const auto& u : result.structure) {
+        if (!u.topLevel) continue;
+        std::set<std::string> stack;
+        writeUnit(u, u.name, 1, stack);
+        ++emittedTops;
+    }
+    if (emittedTops == 0) {
+        for (const auto& u : result.structure) {
+            std::set<std::string> stack;
+            writeUnit(u, u.name, 1, stack);
+        }
+    }
+    xml << "</DesignHierarchy>\n";
+    return xml.str();
+}
+
+} // namespace fpga::report

@@ -1,0 +1,15 @@
+<RCC>
+  <qresource prefix="/branding">
+    <file alias="app-icon.png">../../assets/branding/hdl-analyzer-icon-1024.png</file>
+    <file alias="tree-closed-light.png">../../assets/branding/tree-closed-light.png</file>
+    <file alias="tree-open-light.png">../../assets/branding/tree-open-light.png</file>
+    <file alias="tree-closed-dark.png">../../assets/branding/tree-closed-dark.png</file>
+    <file alias="tree-open-dark.png">../../assets/branding/tree-open-dark.png</file>
+    <file alias="check-checked-light.png">../../assets/branding/check-checked-light.png</file>
+    <file alias="check-checked-dark.png">../../assets/branding/check-checked-dark.png</file>
+    <file alias="check-unchecked-light.png">../../assets/branding/check-unchecked-light.png</file>
+    <file alias="check-unchecked-dark.png">../../assets/branding/check-unchecked-dark.png</file>
+    <file alias="check-partial-light.png">../../assets/branding/check-partial-light.png</file>
+    <file alias="check-partial-dark.png">../../assets/branding/check-partial-dark.png</file>
+  </qresource>
+</RCC>

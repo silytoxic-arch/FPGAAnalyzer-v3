@@ -1,0 +1,41 @@
+name: Windows Release Build & Package
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6.8.3 (MSVC 2022 x64)
+        id: install-qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          cache: true
+
+      - name: Build, Test, Verify and Package Windows x64
+        shell: pwsh
+        run: |
+          .\scripts\package_windows.ps1 -QtRoot "$env:QT_ROOT_DIR"
+
+      - name: Upload Windows Portable ZIP & Installer Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FPGA-HDL-Static-Analyzer-Windows-x64
+          path: |
+            releases/FPGA-HDL-Static-Analyzer-*-Windows-x64.zip
+            releases/FPGA-HDL-Static-Analyzer-*-Windows-x64.zip.sha256
+            releases/FPGA-HDL-Static-Analyzer-*-Windows-x64-Setup.exe
+            releases/FPGA-HDL-Static-Analyzer-*-Windows-x64-Setup.exe.sha256
+          if-no-files-found: error
