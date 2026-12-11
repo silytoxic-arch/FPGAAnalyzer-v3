@@ -1565,13 +1565,13 @@ RtlSearchDialog::RtlSearchDialog(RtlSearchCallbacks callbacks, QWidget* parent)
         polishRoundedMenuPopup(menu);
         menu->setStyleSheet(isDark
             ? QStringLiteral(
-                "QMenu { background-color: #1E212A; border: 1px solid #3D4456; border-radius: 9px; padding: 5px; color: #F2F4F8; }"
-                "QMenu::item { padding: 6px 16px; border-radius: 5px; }"
+                "QMenu { background-color: #1E212A; border: 1px solid #3D4456; border-radius: 6px; padding: 4px; color: #F2F4F8; }"
+                "QMenu::item { background-color: transparent; padding: 5px 16px; border-radius: 4px; }"
                 "QMenu::item:selected { background-color: #0A84FF; color: #FFFFFF; }")
             : QStringLiteral(
-                "QMenu { background-color: #FFFFFF; border: 1px solid #BCC3D2; border-radius: 9px; padding: 5px; color: #1A1D24; }"
-                "QMenu::item { padding: 6px 16px; border-radius: 5px; }"
-                "QMenu::item:selected { background-color: #0071E3; color: #FFFFFF; }"));
+                "QMenu { background-color: #FFFFFF; border: 1px solid #C5C5CB; border-radius: 6px; padding: 4px; color: #1D1D1F; }"
+                "QMenu::item { background-color: transparent; padding: 5px 16px; border-radius: 4px; }"
+                "QMenu::item:selected { background-color: #0A84FF; color: #FFFFFF; }"));
         if (history_.isEmpty()) {
             auto* emptyAct = menu->addAction(QStringLiteral("暂无最近查找记录"));
             emptyAct->setEnabled(false);

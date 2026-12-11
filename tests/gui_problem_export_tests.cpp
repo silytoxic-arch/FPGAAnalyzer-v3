@@ -4,6 +4,9 @@
 #include <QPushButton>
 #include <QTableWidget>
 #include <QFileDialog>
+#include <QDialog>
+#include <QLabel>
+#include <QMenu>
 #include <QTemporaryDir>
 #include <QFile>
 #include <QFileInfo>
@@ -22,6 +25,15 @@ int main(int argc,char** argv) {
     QApplication app(argc,argv);fpga::gui::MainWindow window;window.resize(1500,980);window.show();int failures=0;
     auto check=[&](bool ok,const char* text){if(!ok){std::cerr<<text<<'\n';++failures;}};
     QTimer::singleShot(0,&window,[&]{
+        // Verify every QMenu in the workbench is polished for frameless translucent rounded rendering (zero mixed square+rounded corners)
+        const auto allMenus = window.findChildren<QMenu*>();
+        check(allMenus.size() >= 9, "all workbench menus created");
+        for (auto* menu : allMenus) {
+            check(menu->testAttribute(Qt::WA_TranslucentBackground), "menu translucent background");
+            check((menu->windowFlags() & Qt::FramelessWindowHint) != 0, "menu frameless hint");
+            check((menu->windowFlags() & Qt::NoDropShadowWindowHint) != 0, "menu no native drop shadow");
+            check(!menu->autoFillBackground(), "menu no opaque autoFillBackground");
+        }
         QTemporaryDir folder;QFile source(folder.filePath("demo.v"));check(source.open(QIODevice::WriteOnly),"fixture opened");
         source.write("module demo(input clk,input a,output reg q);\nalways @(posedge clk) begin\ncase(a)\n1'b0:q<=0;\n1'b0:q<=1;\nendcase\nend\ninitial q=0;\nendmodule\n");source.close();
         QFile second(folder.filePath("write_ctrl.v"));check(second.open(QIODevice::WriteOnly),"second RTL opened");second.write("module write_ctrl;\nwire active;\nendmodule\n");second.close();
@@ -69,7 +81,18 @@ int main(int argc,char** argv) {
                 check(checked==1,"one stable checked issue");output->click();app.processEvents();
                 auto* dialog=window.findChild<QFileDialog*>("reportExportDialog");check(dialog&&dialog->isVisible(),"real Word save dialog");
                 const auto artifact=qEnvironmentVariable("FPGA_UI_ARTIFACT_DIR");if(!artifact.isEmpty())QDir().mkpath(artifact);const auto target=artifact.isEmpty()?folder.filePath("selected.docx"):QDir(artifact).filePath("勾选问题描述.docx");
-                if(dialog){dialog->setDirectory(QFileInfo(target).absolutePath());if(auto* edit=dialog->findChild<QLineEdit*>("fileNameEdit"))edit->setText(QFileInfo(target).fileName());check(QMetaObject::invokeMethod(dialog,"accept",Qt::DirectConnection),"save accepted");app.processEvents();QFile file(target);check(file.open(QIODevice::ReadOnly),"Word file saved");const auto bytes=file.readAll();check(bytes.startsWith("PK"),"real docx");QSet<QString> ids;auto matches=QRegularExpression("[RA]-[0-9]+-[0-9]+").globalMatch(QString::fromUtf8(bytes));while(matches.hasNext())ids.insert(matches.next().captured());check(ids==QSet<QString>{QStringLiteral("A-11-1")},"only checked advice exported despite sort/filter");}
+                if(dialog){dialog->setDirectory(QFileInfo(target).absolutePath());if(auto* edit=dialog->findChild<QLineEdit*>("fileNameEdit"))edit->setText(QFileInfo(target).fileName());check(QMetaObject::invokeMethod(dialog,"accept",Qt::DirectConnection),"save accepted");app.processEvents();
+                    auto* resultDlg = window.findChild<QDialog*>("exportResultDialog");
+                    check(resultDlg && resultDlg->isVisible(), "export success dialog shown");
+                    if (resultDlg) {
+                        auto* tLbl = resultDlg->findChild<QLabel*>("exportResultTitle");
+                        check(tLbl && tLbl->text().contains(QStringLiteral("导出成功")), "export success title shown");
+                        if (!artifact.isEmpty()) resultDlg->grab().save(QDir(artifact).filePath("export-success-dialog.png"));
+                        resultDlg->accept();
+                        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+                        app.processEvents();
+                    }
+                    QFile file(target);check(file.open(QIODevice::ReadOnly),"Word file saved");const auto bytes=file.readAll();check(bytes.startsWith("PK"),"real docx");QSet<QString> ids;auto matches=QRegularExpression("[RA]-[0-9]+-[0-9]+").globalMatch(QString::fromUtf8(bytes));while(matches.hasNext())ids.insert(matches.next().captured());check(ids==QSet<QString>{QStringLiteral("A-11-1")},"only checked advice exported despite sort/filter");}
                 window.findChild<QPushButton*>("clearCheckedProblems")->click();check(!output->isEnabled(),"clear selection disables export");
                 window.findChild<QPushButton*>("severityFilter0")->click();window.findChild<QPushButton*>("checkVisibleProblems")->click();check(output->isEnabled(),"visible selection supported");
                 QSet<QString> expectedIds;
@@ -85,12 +108,44 @@ int main(int argc,char** argv) {
                     allDialog->setDirectory(folder.path());
                     if(auto* edit=allDialog->findChild<QLineEdit*>("fileNameEdit"))edit->setText("all-selected.docx");
                     check(QMetaObject::invokeMethod(allDialog,"accept",Qt::DirectConnection),"all checked export accepted");
-                    app.processEvents();QFile allFile(allTarget);check(allFile.open(QIODevice::ReadOnly),"all checked Word file saved");
+                    app.processEvents();
+                    if (auto* res2 = window.findChild<QDialog*>("exportResultDialog")) {
+                        res2->accept();
+                        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+                        app.processEvents();
+                    }
+                    QFile allFile(allTarget);check(allFile.open(QIODevice::ReadOnly),"all checked Word file saved");
                     const auto allBytes=allFile.readAll();QSet<QString> actualIds;
                     auto headings=QRegularExpression("([RA]-[0-9]+-[0-9]+)：").globalMatch(QString::fromUtf8(allBytes));
                     while(headings.hasNext())actualIds.insert(headings.next().captured(1));
                     check(actualIds==expectedIds,"all checked rule groups appear in exported Word body");
                 }
+                // Verify failure feedback dialog when target path cannot be written
+#ifndef _WIN32
+                {
+                    const QString roDir = folder.filePath("readonly_export_dir");
+                    QDir().mkpath(roDir);
+                    QFile::setPermissions(roDir, QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+                    output->click(); app.processEvents();
+                    if (auto* failDialog = window.findChild<QFileDialog*>("reportExportDialog")) {
+                        failDialog->setDirectory(roDir);
+                        if (auto* edit = failDialog->findChild<QLineEdit*>("fileNameEdit")) edit->setText("cannot-write.docx");
+                        QMetaObject::invokeMethod(failDialog, "accept", Qt::DirectConnection);
+                        app.processEvents();
+                        auto* failResultDlg = window.findChild<QDialog*>("exportResultDialog");
+                        check(failResultDlg && failResultDlg->isVisible(), "export failure dialog shown");
+                        if (failResultDlg) {
+                            auto* fLbl = failResultDlg->findChild<QLabel*>("exportResultTitle");
+                            check(fLbl && fLbl->text().contains(QStringLiteral("导出失败")), "export failure title shown");
+                            if (!artifact.isEmpty()) failResultDlg->grab().save(QDir(artifact).filePath("export-failure-dialog.png"));
+                            failResultDlg->accept();
+                            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+                            app.processEvents();
+                        }
+                    }
+                    QFile::setPermissions(roDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+                }
+#endif
                 if(!artifact.isEmpty()){QDir().mkpath(artifact);window.grab().save(QDir(artifact).filePath("问题勾选界面.png"));}
             }
         }

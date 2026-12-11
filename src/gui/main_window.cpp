@@ -23,6 +23,7 @@
 #include <QClipboard>
 #include <QColor>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QDir>
 #include <QApplication>
 #include <QActionGroup>
@@ -71,6 +72,7 @@
 #include <QToolBar>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
+#include <QUrl>
 #include <QtConcurrentRun>
 
 #include <filesystem>
@@ -566,7 +568,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     violationDetails_->setReadOnly(true);
     violationDetails_->setPlaceholderText(tr("选择问题后可查看详细说明和修改建议。"));
 
+    installGlobalPopupPolishGuard(QCoreApplication::instance());
+
     auto* fileMenu = menuBar()->addMenu(tr("文件(&F)"));
+    polishRoundedMenuPopup(fileMenu);
     openProjectAction_ = fileMenu->addAction(tr("打开 RTL 源码(&O)…"));
     openProjectAction_->setObjectName("openProjectAction");
     openProjectAction_->setShortcut(QKeySequence::Open);
@@ -586,6 +591,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     auto* exitAction = fileMenu->addAction(tr("退出(&X)"));
 
     auto* analysisMenu = menuBar()->addMenu(tr("分析(&A)"));
+    polishRoundedMenuPopup(analysisMenu);
     analyzeAction_ = analysisMenu->addAction(tr("运行分析(&R)"));
     analyzeAction_->setObjectName("runAnalysisAction");
     analyzeAction_->setEnabled(false);
@@ -605,6 +611,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     compareReportAction_->setEnabled(false);
 
     auto* viewMenu = menuBar()->addMenu(tr("视图(&V)"));
+    polishRoundedMenuPopup(viewMenu);
     designInsightsAction_ = viewMenu->addAction(tr("设计可视化与 FSM 状态图…"));
     designInsightsAction_->setObjectName("designInsightsAction");
     designInsightsAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+D")));
@@ -615,6 +622,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     findAction_->setShortcut(QKeySequence::Find);
     connect(findAction_, &QAction::triggered, this, &MainWindow::showFindDialog);
     auto* helpMenu = menuBar()->addMenu(tr("帮助(&H)"));
+    polishRoundedMenuPopup(helpMenu);
     auto* aboutAction = helpMenu->addAction(tr("关于(&B)"));
 
     auto* workbench = new QWidget(this);
@@ -736,6 +744,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     exportMenuBtn->setText(tr("导出报告 ▾"));
     exportMenuBtn->setPopupMode(QToolButton::InstantPopup);
     auto* exportDropMenu = new QMenu(exportMenuBtn);
+    polishRoundedMenuPopup(exportDropMenu);
     exportDropMenu->addAction(exportDescriptionsAction_);
     exportDropMenu->addAction(exportHtmlAction_);
     exportDropMenu->addAction(exportSarifAction_);
@@ -1410,12 +1419,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     setCentralWidget(workbench);
     auto* settingsAction=analysisMenu->addAction(tr("分析配置…"));settingsAction->setObjectName("analysisSettingsAction");
     connect(settingsAction,&QAction::triggered,this,&MainWindow::showAnalysisSettings);
-    auto* appearanceMenu=viewMenu->addMenu(tr("外观"));auto* appearanceGroup=new QActionGroup(this);
+    auto* appearanceMenu=viewMenu->addMenu(tr("外观"));polishRoundedMenuPopup(appearanceMenu);auto* appearanceGroup=new QActionGroup(this);
     const QStringList appearances{tr("跟随系统"),tr("浅色"),tr("深色")};
     for(int i=0;i<appearances.size();++i){auto* action=appearanceMenu->addAction(appearances[i]);action->setObjectName(QStringLiteral("appearance%1").arg(i));action->setCheckable(true);appearanceGroup->addAction(action);if(i==0)action->setChecked(true);connect(action,&QAction::triggered,this,[this,i]{applyAppearance(i);});}
 
     // 源码编码菜单（视图菜单 + 源码预览标题栏快捷按钮共享同一菜单）
     auto* encodingMenu = viewMenu->addMenu(tr("源码编码"));
+    polishRoundedMenuPopup(encodingMenu);
     encodingMenu->setObjectName("sourceEncodingMenu");
     encodingGroup_ = new QActionGroup(this);
     encodingGroup_->setExclusive(true);
@@ -1442,6 +1452,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     // 代码字体菜单（视图菜单 + 源码预览标题栏快捷按钮共享同一菜单）
     auto* fontMenu = viewMenu->addMenu(tr("代码字体"));
+    polishRoundedMenuPopup(fontMenu);
     fontMenu->setObjectName("codeFontMenu");
     fontFamilyGroup_ = new QActionGroup(this);
     fontFamilyGroup_->setExclusive(true);
@@ -1481,6 +1492,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     }
     fontMenu->addSeparator();
     auto* sizeMenu = fontMenu->addMenu(tr("字号大小"));
+    polishRoundedMenuPopup(sizeMenu);
     fontSizeGroup_ = new QActionGroup(this);
     fontSizeGroup_->setExclusive(true);
     for (const int pt : {10, 11, 12, 13, 14, 15, 16, 18}) {
@@ -3341,6 +3353,186 @@ void MainWindow::updateCheckedProblems() {
     if(auto* button=findChild<QPushButton*>("exportCheckedProblems")){button->setEnabled(enabled);button->setText(tr("导出勾选 (%1)").arg(count));button->setMinimumWidth(std::max(124,button->sizeHint().width()));}
 }
 
+void MainWindow::showExportResultDialog(bool success, const QString& format,
+                                        const QString& targetPath, std::size_t itemCount,
+                                        qint64 byteSize, const QString& errorDetail) {
+    if (auto* prev = findChild<QDialog*>(QStringLiteral("exportResultDialog"))) {
+        prev->close();
+        prev->deleteLater();
+    }
+    const bool dark = palette().color(QPalette::Window).lightness() < 128;
+    const bool isDocx = (format == QLatin1String("docx"));
+    const QString typeLabel = isDocx
+        ? tr("Word 问题描述单 (.docx)")
+        : format == QLatin1String("html")
+            ? tr("HTML 交互报告 (.html)")
+            : format == QLatin1String("csv")
+                ? tr("代码行数统计 (.csv)")
+                : tr("SARIF 2.1.0 报告 (.sarif)");
+    const QString titleText = isDocx
+        ? (success ? tr("问题单导出成功") : tr("问题单导出失败"))
+        : (success ? tr("报告导出成功") : tr("报告导出失败"));
+    const QString subtitleText = success
+        ? (isDocx
+            ? tr("已将勾选的 %1 条问题导出为 Word 问题描述单，可直接打开审阅或归档。").arg(itemCount)
+            : tr("分析报告已成功写入目标位置，可直接打开查看。"))
+        : (isDocx
+            ? tr("未能完成 Word 问题单导出，请确认目标文件未被 Word 占用且目录具备写入权限。")
+            : tr("未能完成报告导出，请检查目标路径是否可写或文件是否被其他程序占用。"));
+
+    auto formatBytes = [](qint64 n) -> QString {
+        if (n < 1024) return QStringLiteral("%1 B").arg(n);
+        if (n < 1024 * 1024) return QStringLiteral("%1 KB").arg(static_cast<double>(n) / 1024.0, 0, 'f', 1);
+        return QStringLiteral("%1 MB").arg(static_cast<double>(n) / (1024.0 * 1024.0), 0, 'f', 2);
+    };
+
+    class StatusBadgeWidget final : public QWidget {
+    public:
+        StatusBadgeWidget(bool ok, bool isDark, QWidget* parent)
+            : QWidget(parent), ok_(ok), dark_(isDark) {
+            setFixedSize(38, 38);
+        }
+    protected:
+        void paintEvent(QPaintEvent*) override {
+            QPainter p(this);
+            p.setRenderHint(QPainter::Antialiasing, true);
+            const QColor bg = ok_
+                ? QColor(dark_ ? "#163826" : "#E6F7EC")
+                : QColor(dark_ ? "#3E1A1D" : "#FDECEC");
+            const QColor fg = ok_
+                ? QColor(dark_ ? "#34D399" : "#15803D")
+                : QColor(dark_ ? "#F87171" : "#D92D20");
+            p.setPen(QPen(fg.lighter(dark_ ? 105 : 135), 1.2));
+            p.setBrush(bg);
+            p.drawEllipse(QRectF(2.0, 2.0, 34.0, 34.0));
+            QPen iconPen(fg, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+            p.setPen(iconPen);
+            if (ok_) {
+                p.drawLine(QPointF(12.0, 19.5), QPointF(17.0, 24.5));
+                p.drawLine(QPointF(17.0, 24.5), QPointF(26.5, 13.5));
+            } else {
+                p.drawLine(QPointF(13.5, 13.5), QPointF(24.5, 24.5));
+                p.drawLine(QPointF(24.5, 13.5), QPointF(13.5, 24.5));
+            }
+        }
+    private:
+        bool ok_;
+        bool dark_;
+    };
+
+    auto* dlg = new QDialog(this, Qt::Dialog | Qt::WindowTitleHint | Qt::WindowCloseButtonHint);
+    dlg->setObjectName(QStringLiteral("exportResultDialog"));
+    dlg->setWindowTitle(titleText);
+    dlg->setWindowModality(Qt::WindowModal);
+    dlg->setAttribute(Qt::WA_DeleteOnClose, true);
+    dlg->setMinimumWidth(476);
+    dlg->setMaximumWidth(620);
+    dlg->setStyleSheet(studioStyleSheet(dark));
+
+    auto* root = new QVBoxLayout(dlg);
+    root->setContentsMargins(18, 16, 18, 14);
+    root->setSpacing(12);
+
+    auto* headerRow = new QHBoxLayout;
+    headerRow->setSpacing(12);
+    auto* badge = new StatusBadgeWidget(success, dark, dlg);
+    headerRow->addWidget(badge, 0, Qt::AlignTop);
+
+    auto* titleCol = new QVBoxLayout;
+    titleCol->setSpacing(3);
+    auto* titleLbl = new QLabel(titleText, dlg);
+    titleLbl->setObjectName(QStringLiteral("exportResultTitle"));
+    titleLbl->setStyleSheet(QStringLiteral("font-size: 15px; font-weight: 600; color: %1; background: transparent;")
+                                .arg(dark ? "#F2F4F8" : "#1D1D1F"));
+    auto* subLbl = new QLabel(subtitleText, dlg);
+    subLbl->setObjectName(QStringLiteral("exportResultSubtitle"));
+    subLbl->setWordWrap(true);
+    subLbl->setStyleSheet(QStringLiteral("font-size: 12px; color: %1; background: transparent;")
+                              .arg(dark ? "#97A0B3" : "#515155"));
+    titleCol->addWidget(titleLbl);
+    titleCol->addWidget(subLbl);
+    headerRow->addLayout(titleCol, 1);
+    root->addLayout(headerRow);
+
+    auto* card = new QFrame(dlg);
+    card->setObjectName(QStringLiteral("exportResultCard"));
+    card->setStyleSheet(QStringLiteral(
+        "QFrame#exportResultCard { background: %1; border: 1px solid %2; border-radius: 6px; }")
+                            .arg(dark ? "#252934" : "#F5F6F9", dark ? "#353C4E" : "#D8DCE4"));
+    auto* cardLay = new QVBoxLayout(card);
+    cardLay->setContentsMargins(12, 10, 12, 10);
+    cardLay->setSpacing(6);
+
+    auto addRow = [&](const QString& key, const QString& value, bool emphasizeError = false) {
+        if (value.isEmpty()) return;
+        auto* row = new QHBoxLayout;
+        row->setSpacing(10);
+        auto* kLbl = new QLabel(key, card);
+        kLbl->setFixedWidth(68);
+        kLbl->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+        kLbl->setStyleSheet(QStringLiteral("font-size: 11.5px; color: %1; background: transparent;")
+                                .arg(dark ? "#97A0B3" : "#63666F"));
+        auto* vLbl = new QLabel(value, card);
+        vLbl->setWordWrap(true);
+        vLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        const QString valColor = emphasizeError
+            ? (dark ? "#FCA5A5" : "#B42318")
+            : (dark ? "#F2F4F8" : "#1D1D1F");
+        vLbl->setStyleSheet(QStringLiteral("font-size: 11.5px; font-weight: %1; color: %2; background: transparent;")
+                                .arg(emphasizeError ? "600" : "500", valColor));
+        row->addWidget(kLbl, 0, Qt::AlignTop);
+        row->addWidget(vLbl, 1);
+        cardLay->addLayout(row);
+    };
+
+    addRow(tr("文件类型"), typeLabel);
+    if (isDocx && itemCount > 0) {
+        addRow(tr("导出条目"), tr("共 %1 条勾选问题").arg(itemCount));
+    }
+    if (success && byteSize > 0) {
+        addRow(tr("文件大小"), formatBytes(byteSize));
+    }
+    if (!targetPath.isEmpty()) {
+        addRow(tr("保存路径"), QDir::toNativeSeparators(targetPath));
+    }
+    if (!success && !errorDetail.isEmpty()) {
+        addRow(tr("失败原因"), errorDetail, true);
+    }
+    root->addWidget(card);
+
+    auto* btnRow = new QHBoxLayout;
+    btnRow->setSpacing(8);
+    if (success && !targetPath.isEmpty()) {
+        auto* openDirBtn = new QPushButton(tr("打开所在目录"), dlg);
+        openDirBtn->setObjectName(QStringLiteral("exportResultOpenDirBtn"));
+        connect(openDirBtn, &QPushButton::clicked, dlg, [targetPath] {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(targetPath).absolutePath()));
+        });
+        btnRow->addWidget(openDirBtn);
+
+        auto* openFileBtn = new QPushButton(tr("打开文件"), dlg);
+        openFileBtn->setObjectName(QStringLiteral("exportResultOpenFileBtn"));
+        connect(openFileBtn, &QPushButton::clicked, dlg, [targetPath] {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(targetPath));
+        });
+        btnRow->addWidget(openFileBtn);
+    }
+    btnRow->addStretch(1);
+    auto* okBtn = new QPushButton(tr("确定"), dlg);
+    okBtn->setObjectName(QStringLiteral("primary"));
+    okBtn->setMinimumWidth(88);
+    okBtn->setDefault(true);
+    okBtn->setAutoDefault(true);
+    connect(okBtn, &QPushButton::clicked, dlg, &QDialog::accept);
+    btnRow->addWidget(okBtn);
+    root->addLayout(btnRow);
+
+    dlg->adjustSize();
+    dlg->open();
+    okBtn->setFocus();
+    applyNativeWindowTheme(dlg, dark);
+}
+
 void MainWindow::exportReport(const QString& format) {
     if (!lastResult_) return;
     const auto extension = format == "docx" ? "docx" : format == "html" ? "html" : format == "csv" ? "csv" : "sarif";
@@ -3348,17 +3540,55 @@ void MainWindow::exportReport(const QString& format) {
                         format == "csv" ? tr("行数统计 CSV (*.csv)") : tr("SARIF 报告 (*.sarif)");
     const auto suggested = QDir(projectPath_).filePath(QString("fpga-lint-report.") + extension);
     std::ostringstream content;
+    std::size_t exportedCount = 0;
     if (format == "docx") {
         std::vector<std::size_t> selected;
-        for(int row=0;row<problemsTable_->rowCount();++row)if(const auto* item=problemsTable_->item(row,0);item&&item->checkState()==Qt::Checked)selected.push_back(item->data(ViolationIndexRole).toULongLong());
-        try{report::writeProblemDescriptions(*lastResult_,selected,content);}catch(const std::exception& error){QMessageBox::warning(this,tr("无法导出"),QString::fromUtf8(error.what()));return;}
+        for (int row = 0; row < problemsTable_->rowCount(); ++row) {
+            if (const auto* item = problemsTable_->item(row, 0); item && item->checkState() == Qt::Checked) {
+                selected.push_back(item->data(ViolationIndexRole).toULongLong());
+            }
+        }
+        exportedCount = selected.size();
+        try {
+            report::writeProblemDescriptions(*lastResult_, selected, content);
+        } catch (const std::exception& error) {
+            showExportResultDialog(false, format, QString(), exportedCount, 0, QString::fromUtf8(error.what()));
+            return;
+        }
+    } else if (format == "html") {
+        report::writeHtml(*lastResult_, content);
+    } else if (format == "csv") {
+        report::writeLineStatisticsCsv(*lastResult_, content);
+    } else {
+        report::writeSarif(*lastResult_, content);
     }
-    else if (format == "html") report::writeHtml(*lastResult_, content);
-    else if (format == "csv") report::writeLineStatisticsCsv(*lastResult_, content);
-    else report::writeSarif(*lastResult_, content);
-    const auto output=content.str();const QByteArray bytes(output.data(),static_cast<int>(output.size()));
-    auto* dialog=new QFileDialog(this,tr("导出分析报告"));dialog->setObjectName("reportExportDialog");dialog->setAttribute(Qt::WA_DeleteOnClose);dialog->setOption(QFileDialog::DontUseNativeDialog,true);dialog->setAcceptMode(QFileDialog::AcceptSave);dialog->setFileMode(QFileDialog::AnyFile);dialog->setNameFilter(filter);dialog->setDefaultSuffix(extension);dialog->selectFile(suggested);
-    connect(dialog,&QFileDialog::accepted,this,[this,dialog,bytes]{const auto targets=dialog->selectedFiles();if(targets.isEmpty())return;const auto target=targets.front();QSaveFile file(target);if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size()||!file.commit()){QMessageBox::critical(this,tr("导出失败"),tr("无法写入报告：%1").arg(target));return;}statusBar()->showMessage(tr("报告已导出：%1").arg(target),5000);});
+    const auto output = content.str();
+    const QByteArray bytes(output.data(), static_cast<int>(output.size()));
+    auto* dialog = new QFileDialog(this, format == "docx" ? tr("导出勾选问题单") : tr("导出分析报告"));
+    dialog->setObjectName("reportExportDialog");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setOption(QFileDialog::DontUseNativeDialog, true);
+    dialog->setAcceptMode(QFileDialog::AcceptSave);
+    dialog->setFileMode(QFileDialog::AnyFile);
+    dialog->setNameFilter(filter);
+    dialog->setDefaultSuffix(extension);
+    dialog->selectFile(suggested);
+    connect(dialog, &QFileDialog::accepted, this, [this, dialog, bytes, format, exportedCount] {
+        const auto targets = dialog->selectedFiles();
+        if (targets.isEmpty()) return;
+        const auto target = targets.front();
+        QSaveFile file(target);
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+            const QString errReason = file.errorString().isEmpty()
+                ? tr("目标文件无法打开或写入失败")
+                : file.errorString();
+            statusBar()->showMessage(tr("导出失败：%1").arg(target), 6000);
+            showExportResultDialog(false, format, target, exportedCount, 0, errReason);
+            return;
+        }
+        statusBar()->showMessage(tr("报告已导出：%1").arg(target), 5000);
+        showExportResultDialog(true, format, target, exportedCount, bytes.size());
+    });
     dialog->open();
     applyNativeWindowTheme(dialog, palette().color(QPalette::Window).lightness() < 128);
 }

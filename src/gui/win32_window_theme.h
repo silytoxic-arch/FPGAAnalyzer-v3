@@ -51,4 +51,37 @@ inline void applyNativeWindowTheme(QWidget* widget, bool dark) {
 #endif
 }
 
+// Disables Windows 10/11 DWM non-client frame, square drop shadow, and conflicting
+// corner rounding on translucent frameless popup HWNDs (QMenu, combo popups, etc.)
+// so only Qt's anti-aliased rounded surface renders with zero outer square corners.
+inline void disableNativePopupSquareFrame(QWidget* popup) {
+#ifdef _WIN32
+    if (!popup || !popup->isWindow()) return;
+    if (QGuiApplication::platformName() != QLatin1String("windows")) return;
+    const auto hwnd = reinterpret_cast<HWND>(popup->winId());
+    if (!hwnd) return;
+    HMODULE dwmapi = GetModuleHandleW(L"dwmapi.dll");
+    if (!dwmapi) dwmapi = LoadLibraryW(L"dwmapi.dll");
+    if (!dwmapi) return;
+    using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    auto setAttr = reinterpret_cast<DwmSetWindowAttributeFn>(
+        GetProcAddress(dwmapi, "DwmSetWindowAttribute"));
+    if (!setAttr) return;
+    // DWMWA_NCRENDERING_POLICY = 2, DWMNCRP_DISABLED = 1
+    constexpr DWORD kDwmwaNcRenderingPolicy = 2;
+    const DWORD ncPolicyDisabled = 1;
+    setAttr(hwnd, kDwmwaNcRenderingPolicy, &ncPolicyDisabled, sizeof(ncPolicyDisabled));
+    // Windows 11 22000+: DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_DONOTROUND = 1
+    constexpr DWORD kDwmwaWindowCornerPreference = 33;
+    const DWORD doNotRound = 1;
+    setAttr(hwnd, kDwmwaWindowCornerPreference, &doNotRound, sizeof(doNotRound));
+    // Windows 11 22000+: DWMWA_BORDER_COLOR = 34, DWMWA_COLOR_NONE = 0xFFFFFFFE
+    constexpr DWORD kDwmwaBorderColor = 34;
+    const COLORREF noBorder = 0xFFFFFFFEu;
+    setAttr(hwnd, kDwmwaBorderColor, &noBorder, sizeof(noBorder));
+#else
+    static_cast<void>(popup);
+#endif
+}
+
 } // namespace fpga::gui

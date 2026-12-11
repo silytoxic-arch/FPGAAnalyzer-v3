@@ -41,6 +41,14 @@
   - 清理 `scripts/package_windows.ps1` 生成说明中的遗留 CDC 描述，同步为 V3 四区停靠工作台说明。
   - 创建全新独立 GitHub 仓库 `silytoxic-arch/FPGAAnalyzer-v3` 并接入 GitHub Actions (`windows-2022` + Qt 6.8.3 MSVC 2022 x64) 自动构建、执行 155 项 CTest 回归并产出便携 `.zip` 与 `Setup.exe`。
 
+### 🧩 Windows/macOS 菜单与弹窗圆角边框全局精修、问题单导出提示框
+- **全局消除菜单与弹层“R角+方角并存”重影**（[win32_window_theme.h](src/gui/win32_window_theme.h)、[studio_widgets.cpp](src/gui/studio_widgets.cpp)、[main_window.cpp](src/gui/main_window.cpp)、[main.cpp](src/gui/main.cpp)）：
+  - 对顶部菜单栏 `文件`/`分析`/`视图`/`帮助`、子菜单 `外观`/`源码编码`/`代码字体`/`字号大小`、工具栏 `导出报告 ▾` 下拉菜单以及全局任意 `QMenu` / 透明圆角下拉框（含文本框内置右键菜单）安装 `GlobalPopupPolishGuard`，统一启用 `Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint`、`Qt::WA_TranslucentBackground` 与 `setAutoFillBackground(false)`；
+  - 在 Windows 10/11 平台新增 `disableNativePopupSquareFrame`（对透明弹层 HWND 关闭 DWM 非客户区边框/直角投影与冲突圆角），并将 `QToolTip` 统一为无圆角直角样式，彻底避免全软件任一弹层出现外方内圆双边框。
+- **新增原生 V3 问题单/报告导出结果提示框**（[main_window.cpp](src/gui/main_window.cpp) `showExportResultDialog`）：
+  - 导出 Word 问题单（`.docx`）及 HTML/CSV/SARIF 报告无论成功或失败均弹出原生边框 V3 提示框（自动适配浅/深色标题栏，零方角+圆角冲突）；
+  - 成功态展示绿色矢量对勾徽章、文件类型、导出条目数、文件大小、可复制保存路径，并提供一键「打开所在目录」与「打开文件」；失败态展示红色错误徽章、目标路径与具体失败原因（含 Word 文件占用提示）。
+
 ### ✅ 验证记录
 - **macOS arm64 Release**：155 / 155 项 CTest 全部通过，33 项 Mach-O 二进制零外部非系统绝对路径依赖。
 - **Windows x64 Release（GitHub Actions MSVC 2022 + Qt 6.8.3）**：Run [`#48688196386`](https://github.com/silytoxic-arch/FPGAAnalyzer-v3/actions/runs/48688196386) 一次性成功通过（6m13s，155 / 155 项 CTest 通过），SHA-256 校验通过：

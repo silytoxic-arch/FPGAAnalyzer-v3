@@ -1,5 +1,6 @@
 #include "core/application_info.h"
 #include "gui/main_window.h"
+#include "gui/studio_widgets.h"
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
@@ -120,6 +121,7 @@ int main(int argc, char* argv[]) {
     application.setFont(uiFont);
     application.installEventFilter(new WindowsCursorGuard(&application));
 #endif
+    fpga::gui::installGlobalPopupPolishGuard(&application);
     QLocale::setDefault(QLocale(QLocale::Chinese, QLocale::China));
     QTranslator qtTranslator;
     const QLocale zhLocale(QLocale::Chinese, QLocale::China);

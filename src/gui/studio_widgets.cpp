@@ -1,4 +1,5 @@
 #include "gui/studio_widgets.h"
+#include "gui/win32_window_theme.h"
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QEnterEvent>
@@ -30,6 +31,7 @@ RuleSetComboBox::RuleSetComboBox(QWidget* parent):QComboBox(parent) {
     popup_=new QFrame(this,Qt::Popup|Qt::FramelessWindowHint|Qt::NoDropShadowWindowHint);
     popup_->setObjectName("ruleSetPopup");popup_->setAccessibleName(tr("选择规则集"));
     popup_->setAttribute(Qt::WA_TranslucentBackground,true);
+    popup_->setAutoFillBackground(false);
     auto* outerLay=new QVBoxLayout(popup_);outerLay->setContentsMargins(0,0,0,0);outerLay->setSpacing(0);
     auto* card=new QFrame(popup_);card->setObjectName("ruleSetPopupCard");
     outerLay->addWidget(card);
@@ -64,7 +66,7 @@ void RuleSetComboBox::showPopup() {
         point.setX(std::clamp(point.x(),available.left(),std::max(available.left(),available.right()-popup_->width())));
         if(point.y()+popup_->height()>available.bottom())point.setY(mapToGlobal(QPoint(0,0)).y()-popup_->height()-6);
     }
-    popup_->move(point);popup_->ensurePolished();popup_->layout()->activate();popup_->show();options_[std::max(0,currentIndex())]->setFocus(Qt::PopupFocusReason);update();
+    popup_->move(point);popup_->ensurePolished();popup_->layout()->activate();popup_->show();disableNativePopupSquareFrame(popup_);options_[std::max(0,currentIndex())]->setFocus(Qt::PopupFocusReason);update();
 }
 void RuleSetComboBox::mousePressEvent(QMouseEvent* event) {
     if(event->button()==Qt::LeftButton){setFocus(Qt::MouseFocusReason);if(popup_->isVisible())hidePopup();else showPopup();event->accept();return;}
@@ -118,6 +120,7 @@ StudioComboBox::StudioComboBox(QWidget* parent) : QComboBox(parent) {
     popup_ = new QFrame(this, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
     popup_->setObjectName(QStringLiteral("studioComboPopup"));
     popup_->setAttribute(Qt::WA_TranslucentBackground, true);
+    popup_->setAutoFillBackground(false);
     popup_->installEventFilter(this);
 
     auto* outerLay = new QVBoxLayout(popup_);
@@ -240,6 +243,7 @@ void StudioComboBox::showPopup() {
     popup_->ensurePolished();
     popup_->layout()->activate();
     popup_->show();
+    disableNativePopupSquareFrame(popup_);
     if (!options_.isEmpty()) {
         const int idx = std::clamp(currentIndex(), 0, static_cast<int>(options_.size()) - 1);
         options_[idx]->setFocus(Qt::PopupFocusReason);
@@ -766,10 +770,13 @@ QString studioStyleSheet(bool dark) {
         QLineEdit:hover { border-color: @accent; }
         QLineEdit:focus { background: @surface; border: 1.5px solid @accent; }
 
-        QMenu, QDialog, QFileDialog { background: @surface; color: @ink; }
-        QMenu { border: 1px solid @borderStrong; padding: 4px; border-radius: 6px; }
-        QMenu::item { padding: 5px 16px; border-radius: 4px; font-size: 12px; }
-        QMenu::item:selected { background: @primary; color: #FFFFFF; }
+        QDialog, QFileDialog { background: @surface; color: @ink; }
+        QMenu { background-color: @surface; color: @ink; border: 1px solid @borderStrong; padding: 4px; border-radius: 6px; }
+        QMenu::item { background-color: transparent; padding: 5px 18px 5px 14px; border-radius: 4px; font-size: 12px; }
+        QMenu::item:selected { background-color: @primary; color: #FFFFFF; }
+        QMenu::item:disabled { color: @muted; background-color: transparent; }
+        QMenu::separator { height: 1px; background: @grid; margin: 4px 8px; }
+        QToolTip { background-color: @surface; color: @ink; border: 1px solid @borderStrong; border-radius: 0px; padding: 3px 7px; font-size: 11px; }
 
         QFrame#ruleSetPopup, QFrame#studioComboPopup { background: transparent; border: 0; }
         QFrame#ruleSetPopupCard { background: @surface; border: 1px solid @borderStrong; border-radius: 8px; }
@@ -877,7 +884,52 @@ void polishRoundedComboPopup(QComboBox* combo) {
 
 void polishRoundedMenuPopup(QMenu* menu) {
     if (!menu) return;
-    menu->setWindowFlags(menu->windowFlags() | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
+    const auto needed = Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint;
+    if ((menu->windowFlags() & needed) != needed && !menu->isVisible()) {
+        menu->setWindowFlags(menu->windowFlags() | needed);
+    }
     menu->setAttribute(Qt::WA_TranslucentBackground, true);
+    menu->setAutoFillBackground(false);
+    if (menu->testAttribute(Qt::WA_WState_Created)) {
+        disableNativePopupSquareFrame(menu);
+    }
+}
+
+namespace {
+class GlobalPopupPolishGuard final : public QObject {
+public:
+    explicit GlobalPopupPolishGuard(QObject* parent) : QObject(parent) {}
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        const auto type = event->type();
+        if (type == QEvent::Polish) {
+            if (auto* menu = qobject_cast<QMenu*>(watched)) {
+                polishRoundedMenuPopup(menu);
+            }
+        } else if (type == QEvent::Show || type == QEvent::WinIdChange) {
+            if (auto* menu = qobject_cast<QMenu*>(watched)) {
+                if (!menu->testAttribute(Qt::WA_TranslucentBackground)) {
+                    polishRoundedMenuPopup(menu);
+                }
+                disableNativePopupSquareFrame(menu);
+            } else if (auto* widget = qobject_cast<QWidget*>(watched)) {
+                if (widget->isWindow() &&
+                    widget->testAttribute(Qt::WA_TranslucentBackground) &&
+                    (widget->windowFlags() & Qt::Popup)) {
+                    disableNativePopupSquareFrame(widget);
+                }
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+};
+} // namespace
+
+void installGlobalPopupPolishGuard(QCoreApplication* app) {
+    if (!app) return;
+    if (app->property("_fpgaPopupPolishGuardInstalled").toBool()) return;
+    app->setProperty("_fpgaPopupPolishGuardInstalled", true);
+    app->installEventFilter(new GlobalPopupPolishGuard(app));
 }
 }

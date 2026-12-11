@@ -78,6 +78,9 @@ private:
     void applyEditorFont(const QString& family, int pointSize);
     void chooseCustomEditorFont();
     void exportReport(const QString& format);
+    void showExportResultDialog(bool success, const QString& format,
+                                const QString& targetPath, std::size_t itemCount,
+                                qint64 byteSize, const QString& errorDetail = QString());
     void setAnalysisRunning(bool running);
     void populateV3Docks();
     void selectRightFsm(int index);

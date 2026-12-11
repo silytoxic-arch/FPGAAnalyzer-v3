@@ -5,6 +5,7 @@
 #include <QSyntaxHighlighter>
 
 class QFrame;
+class QCoreApplication;
 class QMenu;
 class QPushButton;
 class QPaintEvent;
@@ -94,4 +95,5 @@ private:
 QString studioStyleSheet(bool dark);
 void polishRoundedComboPopup(QComboBox* combo);
 void polishRoundedMenuPopup(QMenu* menu);
+void installGlobalPopupPolishGuard(QCoreApplication* app);
 }
