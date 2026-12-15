@@ -63,31 +63,51 @@ jobs:
 
           Write-Host "Extracting pinned Yosys archive..."
           tar.exe -xzf $TgzPath -C $YosysRoot
-          $YosysExe = Join-Path $YosysRoot "oss-cad-suite\lib\yosys.exe"
+          $SuiteDir = Join-Path $YosysRoot "oss-cad-suite"
+          $YosysBinDir = Join-Path $SuiteDir "bin"
+          $YosysLibDir = Join-Path $SuiteDir "lib"
+          $YosysShareDir = Join-Path $SuiteDir "share"
+          if (Test-Path (Join-Path $SuiteDir "environment.bat")) {
+            Write-Host "--- environment.bat ---"
+            Get-Content (Join-Path $SuiteDir "environment.bat")
+          }
+          $YosysExe = Join-Path $YosysLibDir "yosys.exe"
           if (-not (Test-Path $YosysExe)) {
-            $YosysExe = Join-Path $YosysRoot "oss-cad-suite\bin\yosys.exe"
+            $YosysExe = Join-Path $YosysBinDir "yosys.exe"
           }
           if (-not (Test-Path $YosysExe)) {
-            throw "yosys.exe not found under $YosysRoot"
+            throw "yosys.exe not found under $SuiteDir"
           }
           $ExeSha = (Get-FileHash -Path $YosysExe -Algorithm SHA256).Hash.ToLowerInvariant()
-          $YosysLibDir = Split-Path $YosysExe -Parent
-          $YosysBinDir = Join-Path $YosysRoot "oss-cad-suite\bin"
-          $env:PATH = "$YosysBinDir;$YosysLibDir;$env:PATH"
-          $VerOut = (& $YosysExe -V) -join "`n"
+          $ExtraPathDirs = @($YosysBinDir, $YosysLibDir) | Where-Object { Test-Path $_ }
+          $env:PATH = (($ExtraPathDirs -join ";") + ";" + $env:PATH)
+          $TclLib = Get-ChildItem -Path $YosysLibDir -Directory -Filter "tcl8*" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($TclLib) {
+            $env:TCL_LIBRARY = $TclLib.FullName
+            "TCL_LIBRARY=$($TclLib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          $VerOut = (& $YosysExe -V 2>&1) -join "`n"
+          $VerRc = $LASTEXITCODE
           Write-Host "Yosys Exe: $YosysExe"
           Write-Host "Yosys SHA-256: $ExeSha"
+          Write-Host "Yosys -V ExitCode: $VerRc"
           Write-Host "Yosys Version: $VerOut"
+          if ($VerRc -ne 0 -or [string]::IsNullOrWhiteSpace($VerOut)) {
+            Get-ChildItem $YosysLibDir | Select-Object -First 30
+            throw "yosys.exe -V failed (rc=$VerRc)"
+          }
 
-          # Minimal synthesis smoke verification
+          # Minimal synthesis + Tcl (-c) smoke verification
           $SmokeDir = Join-Path $env:RUNNER_TEMP "yosys_smoke"
           New-Item -ItemType Directory -Force -Path $SmokeDir | Out-Null
           Set-Content -Encoding UTF8 (Join-Path $SmokeDir "smoke.v") "module smoke(input wire a, output wire y); assign y = a; endmodule"
           $SmokeJson = (Join-Path $SmokeDir "smoke.json").Replace('\', '/')
           $SmokeV = (Join-Path $SmokeDir "smoke.v").Replace('\', '/')
-          & $YosysExe -q -p "read_verilog $SmokeV; hierarchy -auto-top; proc; opt_clean; write_json $SmokeJson"
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $SmokeDir "smoke.json"))) {
-            throw "Windows Yosys smoke synthesis failed!"
+          $SmokeOut = (& $YosysExe -q -p "read_verilog $SmokeV; hierarchy -auto-top; proc; opt_clean; write_json $SmokeJson" 2>&1) -join "`n"
+          $SmokeRc = $LASTEXITCODE
+          Write-Host "Yosys smoke rc=$SmokeRc out=$SmokeOut"
+          if ($SmokeRc -ne 0 -or -not (Test-Path (Join-Path $SmokeDir "smoke.json"))) {
+            throw "Windows Yosys smoke synthesis failed (rc=$SmokeRc): $SmokeOut"
           }
 
           $MetaDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
@@ -103,8 +123,9 @@ jobs:
           } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $MetaDir "windows_yosys_info.json")
 
           "FPGA_TEST_YOSYS_PATH=$YosysExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "$YosysBinDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "$YosysLibDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          foreach ($d in $ExtraPathDirs) {
+            "$d" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
 
       - name: Configure and Build Windows x64 MSVC 2022 (Release)
         shell: pwsh
