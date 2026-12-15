@@ -4260,7 +4260,11 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
             std::string reasonCode;
             std::string detailMsg;
             const std::string fileLabel = core::pathToUtf8(source.path().filename());
-            if (recursion.nodeLimitExceeded) {
+            if (recursion.ffiFailed) {
+                reasonCode = "rust_graph_cycles_ffi_failed";
+                detailMsg = "文件 " + fileLabel + " 递归图分析 FFI 执行异常：" +
+                    (recursion.ffiErrorDetail.empty() ? "返回空指针或不一致结构" : recursion.ffiErrorDetail);
+            } else if (recursion.nodeLimitExceeded) {
                 reasonCode = "node_limit_exceeded";
                 detailMsg = "文件 " + fileLabel + " 函数调用图节点数(" +
                     std::to_string(recursion.nodeCount) + ")超过上限 " +
@@ -4276,7 +4280,7 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
                 detailMsg = "文件 " + fileLabel + " 函数或模块语法边界未闭合，递归检查未完成，需人工复核";
             }
             auto& note = out.incompleteRuleNotes["GJB10157.9.3.5"];
-            if (note.reasonCode.empty() || reasonCode == "node_limit_exceeded") {
+            if (note.reasonCode.empty() || reasonCode == "rust_graph_cycles_ffi_failed" || reasonCode == "node_limit_exceeded") {
                 note.reasonCode = reasonCode;
             } else if (note.reasonCode.find(reasonCode) == std::string::npos) {
                 note.reasonCode += "," + reasonCode;

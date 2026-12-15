@@ -671,11 +671,22 @@ target_link_libraries(fpga_m3_a_cross_platform_tests PRIVATE fpga_core fpga_buil
 add_test(NAME m3_a_cross_platform_unit COMMAND fpga_m3_a_cross_platform_tests)
 set_tests_properties(m3_a_cross_platform_unit PROPERTIES TIMEOUT 90)
 
+add_executable(fpga_m3_b_completeness_and_gate_tests m3_b_completeness_and_gate_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_b_completeness_and_gate_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_b_completeness_and_gate_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_b_completeness_and_gate_unit COMMAND fpga_m3_b_completeness_and_gate_tests)
+set_tests_properties(m3_b_completeness_and_gate_unit PROPERTIES TIMEOUT 120)
+
 if(FPGA_ANALYZER_BUILD_GUI)
     add_executable(fpga_gui_m0_5_r_incomplete_tests gui_m0_5_r_incomplete_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
     target_link_libraries(fpga_gui_m0_5_r_incomplete_tests PRIVATE fpga_gui fpga_build_options)
     add_test(NAME gui_m0_5_r_incomplete_unit COMMAND fpga_gui_m0_5_r_incomplete_tests -platform offscreen)
     set_tests_properties(gui_m0_5_r_incomplete_unit PROPERTIES TIMEOUT 60)
+
+    add_executable(fpga_gui_m3_b_cancel_state_tests gui_m3_b_cancel_state_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
+    target_link_libraries(fpga_gui_m3_b_cancel_state_tests PRIVATE fpga_gui fpga_build_options)
+    add_test(NAME gui_m3_b_cancel_state_unit COMMAND fpga_gui_m3_b_cancel_state_tests -platform offscreen)
+    set_tests_properties(gui_m3_b_cancel_state_unit PROPERTIES TIMEOUT 60)
 endif()
 
 if(FPGA_BUILD_BENCHMARKS)

@@ -33,6 +33,11 @@ struct YosysBackendReport {
     bool processSpawned{false};
     std::string parseStatus{"not_run"};
     std::string analysisStatus{"not_run"};
+    bool timedOut{false};
+    bool cancelled{false};
+    bool srcIdentityUnverified{false};
+    std::vector<std::string> unverifiedSrcPaths;
+    std::string failureCode;
     YosysCacheTelemetry cacheTelemetry;
 };
 

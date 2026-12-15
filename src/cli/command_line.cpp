@@ -12,6 +12,7 @@
 #include "report/problem_descriptions.h"
 #include "core/application_info.h"
 #include "core/platform_path.h"
+#include "core/safe_file_io.h"
 #include "project/config_file.h"
 #include "project/eda_project_importer.h"
 #include "project/file_list.h"
@@ -82,6 +83,8 @@ void help(std::ostream& out) {
         << "  --refresh-yosys-cache 跳过 L2 读取并在综合验证通过后刷新条目（需配合 --yosys-cache-dir）\n"
         << "  --yosys-cache-max-bytes N       可选 L2 总容量上限字节数（默认 2 GiB）\n"
         << "  --yosys-cache-max-entry-bytes N 可选 L2 单条上限字节数（默认 256 MiB）\n"
+        << "  --yosys-timeout-ms MS           Yosys 综合超时毫秒数（默认 300000；显式指定 0 表示不限时）\n"
+        << "  --require-complete-analysis     严格完整性门禁：仅限显式 CLI 参数，任一必要阶段未完整完成时返回退出码 3\n"
         << "  --compare-report F  与历史 JSON 报告对比，输出新增/已修复/存量回归分析\n"
         << "  --fail-on-regression 仅在相对 --compare-report 出现新增回归问题时返回 1\n"
         << "  --fix-dry-run       生成安全自动修复方案并预览 Unified Diff（不改写文件）\n"
@@ -92,7 +95,7 @@ void help(std::ostream& out) {
         << "  --exclude GLOB      排除匹配的 HDL 路径，可重复指定\n\n"
         << "  -I, --include-dir D 添加 Verilog/SystemVerilog include 目录\n"
         << "  -D, --define MACRO  定义条件编译宏 MACRO 或 MACRO=value\n\n"
-        << "退出码：0 无阻断问题，1 发现达到阈值的问题，2 输入或分析错误。\n"
+        << "退出码：0 正常通过，1 触发现有违规或新增回归门禁，2 参数/运行/输入/读写错误，3 严格模式下分析未完整。\n"
         << "支持扩展名：.v .vh .sv .svh .vhd .vhdl\n";
 }
 std::vector<std::filesystem::path> collectGitChangedHdlFiles(
@@ -292,6 +295,7 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
     std::optional<std::filesystem::path> exportHierarchyXmlPath;
     std::optional<std::string> diffBaseRef;
     bool failOnRegression = false;
+    bool requireCompleteAnalysis = false;
     bool fixDryRun = false;
     bool fixApply = false;
     bool explicitStandard = !config.analysis.standardId.empty();
@@ -347,7 +351,7 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
                    arg == "--waivers" || arg == "--diff-base" || arg == "--compare-report" ||
                    arg == "--cache-dir" || arg == "--yosys-path" || arg == "--ruleset" ||
                    arg == "--yosys-cache-dir" || arg == "--yosys-cache-max-bytes" ||
-                   arg == "--yosys-cache-max-entry-bytes" ||
+                   arg == "--yosys-cache-max-entry-bytes" || arg == "--yosys-timeout-ms" ||
                    arg == "--export-ruleset" || arg == "--export-hierarchy-xml") {
             ++i;
         }
@@ -361,6 +365,22 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             analysisOptions.enableIncrementalCache = true;
         } else if (arguments[i] == "--fail-on-regression") {
             failOnRegression = true;
+        } else if (arguments[i] == "--require-complete-analysis") {
+            requireCompleteAnalysis = true;
+        } else if (arguments[i] == "--yosys-timeout-ms") {
+            if (++i == arguments.size()) { err << "--yosys-timeout-ms 缺少毫秒数。\n"; return 2; }
+            const auto& s = arguments[i];
+            if (s.empty() || s.front() == '-' || s.front() == '+') {
+                err << "--yosys-timeout-ms 必须为非负整数（0 表示不限时）。\n";
+                return 2;
+            }
+            std::uint64_t val = 0;
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+            if (ec != std::errc{} || ptr != s.data() + s.size()) {
+                err << "--yosys-timeout-ms 数值非法或溢出：" << s << '\n';
+                return 2;
+            }
+            analysisOptions.yosysTimeoutMs = val;
         } else if (arguments[i] == "--compare-report") {
             if (++i == arguments.size()) { err << "--compare-report 缺少历史 JSON 报告路径。\n"; return 2; }
             compareReportPath = core::pathFromUtf8(arguments[i]);
@@ -637,14 +657,6 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         }
         analysis::applyRulesetToOptions(*loaded, analysisOptions);
     }
-    if (exportRulesetPath) {
-        const auto prof = analysis::buildRulesetFromOptions(analysisOptions, analysisOptions.standardId);
-        std::string saveErr;
-        if (!analysis::saveRulesetFile(*exportRulesetPath, prof, &saveErr)) {
-            err << saveErr << '\n';
-            return 2;
-        }
-    }
     if (analysisOptions.countOnly) {
         if (explicitBaseline || writeBaselinePath) {
             err << "--line-count 不能与 --baseline 或 --write-baseline 同时使用。\n";
@@ -657,11 +669,98 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         return 2;
     }
     if (writeBaselinePath) baselinePath.reset();
-    if (outputPath && writeBaselinePath &&
-        std::filesystem::absolute(*outputPath).lexically_normal() ==
-            std::filesystem::absolute(*writeBaselinePath).lexically_normal()) {
-        err << "--output 与 --write-baseline 必须使用不同文件。\n";
+    if (analysisOptions.disableYosysCache &&
+        (analysisOptions.yosysCacheDir.has_value() || analysisOptions.refreshYosysCache)) {
+        err << "参数冲突：--no-yosys-cache 不能与 --yosys-cache-dir 或 --refresh-yosys-cache 同时使用。\n";
         return 2;
+    }
+    if (analysisOptions.refreshYosysCache && !analysisOptions.yosysCacheDir.has_value()) {
+        err << "参数冲突：--refresh-yosys-cache 必须与 --yosys-cache-dir 配合使用。\n";
+        return 2;
+    }
+
+    // M3-B11: Collect all protected paths (inputs + files inside input dirs + config/baseline/compare/waivers/ruleset/constraints)
+    // and verify NO output target collides via path, symlink, hardlink, or alias BEFORE ANY disk write!
+    auto buildProtectedPaths = [&](const std::vector<std::filesystem::path>& curInputs) {
+        std::vector<std::filesystem::path> prot;
+        for (const auto& in : curInputs) {
+            prot.push_back(in);
+            std::error_code ec;
+            if (std::filesystem::is_directory(in, ec) && !ec) {
+                std::vector<std::filesystem::path> stack{in};
+                while (!stack.empty()) {
+                    const auto cur = std::move(stack.back());
+                    stack.pop_back();
+                    std::error_code oec;
+                    std::filesystem::directory_iterator it(cur, oec);
+                    if (oec) continue;
+                    const std::filesystem::directory_iterator end;
+                    while (it != end) {
+                        const auto p = it->path();
+                        std::error_code sec;
+                        const auto sst = it->symlink_status(sec);
+                        if (!sec && std::filesystem::is_directory(sst)) {
+                            stack.push_back(p);
+                        } else if (!sec) {
+                            prot.push_back(p);
+                        }
+                        std::error_code iec;
+                        it.increment(iec);
+                        if (iec) break;
+                    }
+                }
+            }
+        }
+        if (configPath) prot.push_back(*configPath);
+        if (baselinePath) prot.push_back(*baselinePath);
+        if (compareReportPath) prot.push_back(*compareReportPath);
+        if (waiversPath) prot.push_back(*waiversPath);
+        if (rulesetPath) prot.push_back(*rulesetPath);
+        for (const auto& cf : analysisOptions.constraintFiles) prot.push_back(cf);
+        return prot;
+    };
+
+    auto validateAllOutputTargets = [&](const std::vector<std::filesystem::path>& curInputs) -> bool {
+        const auto prot = buildProtectedPaths(curInputs);
+        struct NamedOut { const char* flag; std::filesystem::path path; };
+        std::vector<NamedOut> outs;
+        if (outputPath) outs.push_back({"--output", *outputPath});
+        if (writeBaselinePath) outs.push_back({"--write-baseline", *writeBaselinePath});
+        if (exportHierarchyXmlPath) outs.push_back({"--export-hierarchy-xml", *exportHierarchyXmlPath});
+        if (exportRulesetPath) outs.push_back({"--export-ruleset", *exportRulesetPath});
+
+        // Pairwise output alias / physical collision check
+        for (std::size_t i = 0; i < outs.size(); ++i) {
+            for (std::size_t j = i + 1; j < outs.size(); ++j) {
+                if (core::pathsResolveToSameTarget(outs[i].path, outs[j].path)) {
+                    err << "输出路径冲突：" << outs[i].flag << " 与 " << outs[j].flag
+                        << " 指向同一物理文件（" << core::pathToUtf8(outs[i].path) << "）。\n";
+                    return false;
+                }
+            }
+        }
+        // Output vs protected input/config/baseline/compare collision check
+        for (const auto& o : outs) {
+            if (const auto hit = core::findProtectedPathCollision(o.path, prot)) {
+                err << "拒绝覆盖受保护文件：" << o.flag << " 目标（" << core::pathToUtf8(o.path)
+                    << "）与输入或受保护文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (!validateAllOutputTargets(inputs)) {
+        return 2;
+    }
+
+    if (exportRulesetPath) {
+        const auto prof = analysis::buildRulesetFromOptions(analysisOptions, analysisOptions.standardId);
+        std::string saveErr;
+        if (!analysis::saveRulesetFile(*exportRulesetPath, prof, &saveErr)) {
+            err << saveErr << '\n';
+            return 2;
+        }
     }
 
     if (waiversPath) {
@@ -674,6 +773,58 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             std::make_move_iterator(loadedWaivers.waivers.begin()),
             std::make_move_iterator(loadedWaivers.waivers.end()));
     }
+
+    auto renderReportToString = [&](const analysis::AnalysisResult& res,
+                                    std::string& payloadOut,
+                                    std::string& renderErrOut) -> bool {
+        if (format == "docx" && res.violations.empty()) {
+            renderErrOut = "没有可导出的问题描述。";
+            return false;
+        }
+        std::ostringstream ss;
+        if (format == "docx") {
+            std::vector<std::size_t> selected;
+            selected.reserve(res.violations.size());
+            for (std::size_t i = 0; i < res.violations.size(); ++i) selected.push_back(i);
+            try {
+                report::writeProblemDescriptions(res, selected, ss);
+            } catch (const std::exception& error) {
+                renderErrOut = error.what();
+                return false;
+            }
+        } else if (format == "json") {
+            report::writeJson(res, ss);
+        } else if (format == "sarif") {
+            report::writeSarif(res, ss);
+        } else if (format == "html") {
+            report::writeHtml(res, ss);
+        } else if (format == "csv") {
+            report::writeLineStatisticsCsv(res, ss);
+        } else {
+            report::writeText(res, ss);
+        }
+        payloadOut = ss.str();
+        return true;
+    };
+
+    auto emitRenderedPayload = [&](std::string_view payload) -> bool {
+        if (outputPath) {
+            std::string writeErr;
+            if (!core::atomicWriteFile(*outputPath, payload, writeErr)) {
+                err << "无法写入报告文件：" << writeErr << '\n';
+                return false;
+            }
+            return true;
+        }
+        out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        out.flush();
+        if (!out) {
+            err << "写入分析报告到标准输出失败。\n";
+            return false;
+        }
+        return true;
+    };
+
     if (diffBaseRef) {
         std::filesystem::path gitProbeDir = std::filesystem::current_path();
         if (!inputs.empty()) {
@@ -710,88 +861,54 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             }
         }
         inputs = std::move(filtered);
-        if (analysisOptions.disableYosysCache &&
-        (analysisOptions.yosysCacheDir.has_value() || analysisOptions.refreshYosysCache)) {
-        err << "参数冲突：--no-yosys-cache 不能与 --yosys-cache-dir 或 --refresh-yosys-cache 同时使用。\n";
-        return 2;
-    }
-    if (analysisOptions.refreshYosysCache && !analysisOptions.yosysCacheDir.has_value()) {
-        err << "参数冲突：--refresh-yosys-cache 必须与 --yosys-cache-dir 配合使用。\n";
-        return 2;
-    }
-    if (inputs.empty()) {
-            out << "相对 " << *diffBaseRef << " 未检测到变更的 HDL 文件，无需分析。\n";
+        if (inputs.empty()) {
+            // M3-B03: Confirmed 0 changed HDL files under --diff-base -> emit structured no_work report
+            // (eligibleForProjectGate = false; keep JSON stdout valid JSON; explanation to stderr).
+            if (writeBaselinePath || fixApply) {
+                err << "--diff-base 无变更文件时不支持 --write-baseline 或 --fix-apply。\n";
+                return 2;
+            }
+            analysis::AnalysisResult noWorkResult;
+            noWorkResult.standardId = analysisOptions.standardId;
+            noWorkResult.noWorkScope = true;
+            noWorkResult.projectRoot = gitProbeDir;
+            noWorkResult.completeness = analysis::reduceAnalysisCompleteness(noWorkResult, analysisOptions);
+            std::string payload, renderErr;
+            if (!renderReportToString(noWorkResult, payload, renderErr)) {
+                err << renderErr << '\n';
+                return 2;
+            }
+            if (!emitRenderedPayload(payload)) return 2;
+            err << "相对 " << *diffBaseRef << " 未检测到变更的 HDL 文件（scope=no_work，不授予工程级质量评级）。\n";
             return 0;
         }
     }
 
+    const analysis::AnalysisOptions optionsSnapshot = analysisOptions;
+
     std::optional<std::uint64_t> diskCacheFingerprint;
-    // M0.5-03: Bypass legacy disk report cache (both read and write) whenever Yosys
-    // elaboration is enabled, until full Yosys dependency validation lands in M1.
-    // Pure-static disk report cache remains active; existing user cache files are never deleted.
+    // M0.5-03 / M3-B04: Pure-static FPGACACHE5 disk cache (bypassed when Yosys enabled or writing derived artifacts).
+    // Never blindly inherit old exit code on hit; recompute exit code against current gate policy!
     const bool useDiskCache = cacheDirPath.has_value() && !analysisOptions.enableYosysBackend &&
                               !writeBaselinePath && !fixDryRun && !fixApply && !exportHierarchyXmlPath;
     if (useDiskCache) {
         diskCacheFingerprint = analysis::computeProjectDiskFingerprint(
-            inputs, analysisOptions, format, failOn, failOnRegression, baselinePath, compareReportPath);
+            inputs, analysisOptions, format, failOn, failOnRegression, baselinePath, compareReportPath,
+            requireCompleteAnalysis);
         if (diskCacheFingerprint) {
             if (const auto hit = analysis::tryLoadDiskReportCache(*cacheDirPath, *diskCacheFingerprint, format)) {
-                std::ofstream cachedFile;
-                std::ostream* cachedOut = &out;
-                if (outputPath) {
-                    cachedFile.open(*outputPath, std::ios::binary | std::ios::trunc);
-                    if (!cachedFile) {
-                        err << "无法写入报告文件：" << core::pathToUtf8(*outputPath) << '\n';
-                        return 2;
-                    }
-                    cachedOut = &cachedFile;
+                if (hit->completenessStatus == "complete") {
+                    if (!emitRenderedPayload(hit->payload)) return 2;
+                    // Recompute exit code per M3-B03 / M3-B04 priority (2 > 3 > 1 > 0)
+                    if (requireCompleteAnalysis && hit->completenessStatus != "complete") return 3;
+                    return hit->hasGateViolation ? 1 : 0;
                 }
-                cachedOut->write(hit->payload.data(), static_cast<std::streamsize>(hit->payload.size()));
-                cachedOut->flush();
-                return *cachedOut ? hit->exitCode : 2;
             }
         }
     }
 
     const analysis::Analyzer analyzer(std::move(analysisOptions));
     auto result = analyzer.analyzePaths(inputs);
-    if (exportHierarchyXmlPath) {
-        std::ofstream hxml(*exportHierarchyXmlPath, std::ios::binary | std::ios::trunc);
-        if (!hxml) {
-            err << "无法写入层次结构 XML：" << core::pathToUtf8(*exportHierarchyXmlPath) << '\n';
-            return 2;
-        }
-        hxml << report::renderHierarchyXml(result);
-    }
-    if (fixDryRun || fixApply) {
-        const auto plan = analysis::buildAutoFixPlan(result);
-        std::ofstream fixOutFile;
-        std::ostream* fixOut = &out;
-        if (outputPath) {
-            fixOutFile.open(*outputPath, std::ios::binary | std::ios::trunc);
-            if (!fixOutFile) { err << "无法写入输出文件：" << core::pathToUtf8(*outputPath) << '\n'; return 2; }
-            fixOut = &fixOutFile;
-        }
-        if (plan.patches.empty()) {
-            *fixOut << "未发现可安全自动修复的问题。\n";
-            return 0;
-        }
-        std::string combinedDiff;
-        for (const auto& patch : plan.patches) combinedDiff += patch.unifiedDiff;
-        if (fixApply) {
-            std::vector<std::string> applyErrs;
-            if (!analysis::applyAutoFixPlan(plan, applyErrs)) {
-                for (const auto& e : applyErrs) err << "应用自动修复失败：" << e << '\n';
-                return 2;
-            }
-            *fixOut << "已安全自动修复 " << plan.patches.size() << " 个文件（共 "
-                    << plan.totalEdits << " 处修改）：\n" << combinedDiff;
-        } else {
-            *fixOut << "安全自动修复预览（共 " << plan.patches.size() << " 个文件，"
-                    << plan.totalEdits << " 处修改，未写入磁盘）：\n" << combinedDiff;
-        }
-        return 0;
-    }
     if (baselinePath) {
         auto baseline = analysis::loadBaseline(*baselinePath);
         if (!baseline.errors.empty()) {
@@ -807,72 +924,151 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             return 2;
         }
         result.comparison = analysis::compareWithPreviousReport(
-            result, prev.violations, *compareReportPath);
+            result, prev.violations, *compareReportPath,
+            prev.projectRoot, prev.completenessStatus, prev.reportContradictory);
     }
-    if (writeBaselinePath && result.errors.empty() && result.filesAnalyzed != 0) {
+    // M3-B01: Authoritative completeness re-reduction AFTER comparison/baseline attachment,
+    // BEFORE quality-gate grading, report rendering, or ANY protected write!
+    result.completeness = analysis::reduceAnalysisCompleteness(result, optionsSnapshot);
+
+    // M3-B03 & M3-B11: Compute strict gate verdict BEFORE any derived/source write!
+    const bool hasOperationalError =
+        !result.errors.empty() || (!result.noWorkScope && !result.cancelled && result.filesAnalyzed == 0);
+    const bool strictIncomplete = requireCompleteAnalysis && !result.completeness.complete;
+
+    if (fixDryRun || fixApply) {
+        if (fixApply && (!result.completeness.complete || hasOperationalError)) {
+            err << "拒绝应用自动修复（--fix-apply）：当前分析状态为 "
+                << analysis::completenessStatusName(result.completeness.status)
+                << "，仅完整分析结果允许修改源码。\n";
+            return hasOperationalError ? 2 : (requireCompleteAnalysis ? 3 : 2);
+        }
+        if (fixDryRun && strictIncomplete) {
+            err << "严格完整性门禁未通过（状态："
+                << analysis::completenessStatusName(result.completeness.status)
+                << "），--fix-dry-run 返回退出码 3。\n";
+            return hasOperationalError ? 2 : 3;
+        }
+        const auto plan = analysis::buildAutoFixPlan(result);
+        std::ostringstream fixOut;
+        if (plan.patches.empty()) {
+            fixOut << "未发现可安全自动修复的问题。\n";
+        } else {
+            std::string combinedDiff;
+            for (const auto& patch : plan.patches) combinedDiff += patch.unifiedDiff;
+            if (fixApply) {
+                std::vector<std::string> applyErrs;
+                if (!analysis::applyAutoFixPlan(plan, applyErrs)) {
+                    for (const auto& e : applyErrs) err << "应用自动修复失败：" << e << '\n';
+                    return 2;
+                }
+                fixOut << "已安全自动修复 " << plan.patches.size() << " 个文件（共 "
+                       << plan.totalEdits << " 处修改）：\n" << combinedDiff;
+            } else {
+                fixOut << "安全自动修复预览（共 " << plan.patches.size() << " 个文件，"
+                       << plan.totalEdits << " 处修改，未写入磁盘）：\n" << combinedDiff;
+            }
+        }
+        if (!emitRenderedPayload(fixOut.str())) return 2;
+        return hasOperationalError ? 2 : 0;
+    }
+
+    // M3-B11: Forbid writing baseline whenever analysis is not complete or errored!
+    if (writeBaselinePath) {
+        if (!result.completeness.complete || hasOperationalError) {
+            err << "拒绝生成基线文件（--write-baseline）：当前分析状态为 "
+                << analysis::completenessStatusName(result.completeness.status)
+                << "，仅完整分析结果可写入可信基线。\n";
+            std::string diagPayload, diagErr;
+            if (renderReportToString(result, diagPayload, diagErr)) {
+                (void)emitRenderedPayload(diagPayload);
+            }
+            return hasOperationalError ? 2 : (requireCompleteAnalysis ? 3 : 2);
+        }
         std::string baselineError;
         if (!analysis::writeBaseline(result, *writeBaselinePath, baselineError)) {
             err << baselineError << '\n';
             return 2;
         }
     }
-    if(format=="docx" && result.violations.empty()){err<<"没有可导出的问题描述。\n";return 2;}
-    std::ostringstream bufferedReport;
-    std::ofstream reportFile;
-    std::ostream* reportOutput = &out;
-    if (outputPath) {
-        reportFile.open(*outputPath, std::ios::binary | std::ios::trunc);
-        if (!reportFile) {
-            err << "无法写入报告文件：" << core::pathToUtf8(*outputPath) << '\n';
+
+    // M3-B03 & M3-B11: Forbid writing protected derived hierarchy XML on strict failure or cancellation!
+    if (exportHierarchyXmlPath) {
+        if (strictIncomplete || hasOperationalError || result.cancelled) {
+            err << "拒绝导出层次结构 XML（--export-hierarchy-xml）：当前分析未满足完整性要求（状态："
+                << analysis::completenessStatusName(result.completeness.status) << "）。\n";
+            std::string diagPayload, diagErr;
+            if (renderReportToString(result, diagPayload, diagErr)) {
+                (void)emitRenderedPayload(diagPayload);
+            }
+            return hasOperationalError ? 2 : 3;
+        }
+        std::string hxmlErr;
+        if (!core::atomicWriteFile(*exportHierarchyXmlPath, report::renderHierarchyXml(result), hxmlErr)) {
+            err << "无法写入层次结构 XML：" << hxmlErr << '\n';
             return 2;
         }
-        reportOutput = &reportFile;
     }
-    std::ostream* renderTarget = (useDiskCache && diskCacheFingerprint && result.errors.empty())
-        ? static_cast<std::ostream*>(&bufferedReport) : reportOutput;
-    if(format=="docx") {
-        std::vector<std::size_t> selected;for(std::size_t i=0;i<result.violations.size();++i)selected.push_back(i);
-        try{report::writeProblemDescriptions(result,selected,*renderTarget);}catch(const std::exception& error){err<<error.what()<<'\n';return 2;}
-    }
-    else if (format == "json") report::writeJson(result, *renderTarget);
-    else if (format == "sarif") report::writeSarif(result, *renderTarget);
-    else if (format == "html") report::writeHtml(result, *renderTarget);
-    else if (format == "csv") report::writeLineStatisticsCsv(result, *renderTarget);
-    else report::writeText(result, *renderTarget);
-    if (renderTarget == &bufferedReport) {
-        const auto payload = bufferedReport.str();
-        reportOutput->write(payload.data(), static_cast<std::streamsize>(payload.size()));
-    }
-    reportOutput->flush();
-    if (!*reportOutput) {
-        err << "写入分析报告失败。\n";
+
+    std::string renderedPayload, renderErr;
+    if (!renderReportToString(result, renderedPayload, renderErr)) {
+        err << renderErr << '\n';
         return 2;
     }
-    int exitCode = 0;
-    if (!result.errors.empty() || result.filesAnalyzed == 0) exitCode = 2;
-    else if (writeBaselinePath) exitCode = 0;
-    else if (failOnRegression) {
-        exitCode = (result.comparison && !result.comparison->added.empty()) ? 1 : 0;
-    } else if (failOn != "none") {
-        const auto rank = [](analysis::Severity severity) {
-            switch (severity) {
-            case analysis::Severity::Suggestion:
-            case analysis::Severity::Info: return 0;
-            case analysis::Severity::Warning: return 1;
-            case analysis::Severity::Error: return 2;
-            case analysis::Severity::Critical: return 3;
+    if (!emitRenderedPayload(renderedPayload)) {
+        return 2;
+    }
+
+    // Determine whether violation/regression gate triggers (independent of strict completeness check)
+    bool hasGateViolation = false;
+    if (!writeBaselinePath) {
+        if (failOnRegression) {
+            hasGateViolation = (result.comparison && !result.comparison->added.empty());
+        } else if (failOn != "none") {
+            const auto rank = [](analysis::Severity severity) {
+                switch (severity) {
+                case analysis::Severity::Suggestion:
+                case analysis::Severity::Info: return 0;
+                case analysis::Severity::Warning: return 1;
+                case analysis::Severity::Error: return 2;
+                case analysis::Severity::Critical: return 3;
+                }
+                return 4;
+            };
+            const int threshold = failOn == "info" ? 0 : failOn == "warning" ? 1 :
+                                  failOn == "error" ? 2 : 3;
+            for (const auto& violation : result.violations) {
+                if (rank(violation.severity) >= threshold) { hasGateViolation = true; break; }
             }
-            return 4;
-        };
-        const int threshold = failOn == "info" ? 0 : failOn == "warning" ? 1 :
-                              failOn == "error" ? 2 : 3;
-        for (const auto& violation : result.violations) {
-            if (rank(violation.severity) >= threshold) { exitCode = 1; break; }
         }
     }
-    if (renderTarget == &bufferedReport && exitCode != 2) {
-        analysis::saveDiskReportCache(*cacheDirPath, *diskCacheFingerprint, format,
-            {exitCode, bufferedReport.str(), analysis::buildDiskCacheDependencies(result.resolvedIncludes)});
+
+    // M3-B03 Exit Code Priority (strictly top-to-bottom: 2 > 3 > 1 > 0):
+    int exitCode = 0;
+    if (hasOperationalError) {
+        exitCode = 2;
+    } else if (strictIncomplete) {
+        exitCode = 3;
+        err << "严格完整性门禁未通过（status="
+            << analysis::completenessStatusName(result.completeness.status)
+            << "，原因数=" << result.completeness.reasons.size() << "）。\n";
+    } else if (hasGateViolation) {
+        exitCode = 1;
+    } else {
+        exitCode = 0;
+    }
+
+    // M3-B04: Only persist strictly COMPLETE reports to pure-static FPGACACHE5 disk cache!
+    if (useDiskCache && diskCacheFingerprint && exitCode != 2 &&
+        result.completeness.complete && result.errors.empty()) {
+        analysis::DiskReportCacheEntry entry;
+        entry.exitCode = exitCode;
+        entry.completenessStatus = std::string(analysis::completenessStatusName(result.completeness.status));
+        entry.eligibleForProjectGate = result.completeness.eligibleForProjectGate;
+        entry.hasGateViolation = hasGateViolation;
+        entry.payload = std::move(renderedPayload);
+        entry.dependencies = analysis::buildDiskCacheDependencies(result.resolvedIncludes);
+        analysis::saveDiskReportCache(*cacheDirPath, *diskCacheFingerprint, format, entry);
     }
     return exitCode;
 }

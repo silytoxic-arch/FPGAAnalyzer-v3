@@ -49,6 +49,10 @@ EXCLUDED_NON_BUSINESS_PATHS: list[dict[str, str]] = [
         "path": "yosysBackend.processSpawned",
         "reason": "Intentional scenario process-spawn telemetry (verified separately by Spy and state checks)",
     },
+    {
+        "path": "analysisCompleteness.stages[*].(reused_verified->succeeded, l2_netlist_cache->live_execution)",
+        "reason": "Intentional cache-source marker for verified L2 hit vs live execution only (failed/partial/cancelled/unavailable states are NEVER normalized)",
+    },
 ]
 
 
@@ -167,7 +171,18 @@ def canonicalize_business_document(
     """
     doc = copy.deepcopy(raw_doc)
     for item in EXCLUDED_NON_BUSINESS_PATHS:
-        _delete_dotted_path(doc, item["path"])
+        if "(*)" not in item["path"] and "[*]" not in item["path"]:
+            _delete_dotted_path(doc, item["path"])
+    # Normalize ONLY verified L2 cache reuse markers inside analysisCompleteness.stages[*];
+    # NEVER normalize failed, partial, unavailable, timed_out, cancelled, or skipped states!
+    ac = doc.get("analysisCompleteness")
+    if isinstance(ac, dict) and isinstance(ac.get("stages"), list):
+        for st in ac["stages"]:
+            if isinstance(st, dict):
+                if st.get("state") == "reused_verified":
+                    st["state"] = "succeeded"
+                if st.get("evidenceSource") == "l2_netlist_cache":
+                    st["evidenceSource"] = "live_execution"
     root = dataset_root if dataset_root is not None else infer_verified_dataset_root(doc)
     return _normalize_value(doc, root)
 

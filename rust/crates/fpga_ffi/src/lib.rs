@@ -425,7 +425,7 @@ pub unsafe extern "C" fn fpga_rust_strip_comments(
     len: usize,
     vhdl: u8,
 ) -> *mut FpgaByteBufC {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    match catch_unwind(AssertUnwindSafe(|| {
         let bytes = strip_comments_preserving_lines(input_bytes(ptr, len), vhdl != 0);
         let out_len = bytes.len();
         let data = if out_len == 0 {
@@ -437,12 +437,10 @@ pub unsafe extern "C" fn fpga_rust_strip_comments(
             p
         };
         FpgaByteBufC { data, len: out_len }
-    }))
-    .unwrap_or(FpgaByteBufC {
-        data: ptr::null_mut(),
-        len: 0,
-    });
-    Box::into_raw(Box::new(out))
+    })) {
+        Ok(out) => Box::into_raw(Box::new(out)),
+        Err(_) => ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -462,7 +460,7 @@ pub unsafe extern "C" fn fpga_rust_scan_verilog_long_lines(
     len: usize,
     threshold: usize,
 ) -> *mut FpgaLongLinesResultC {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    match catch_unwind(AssertUnwindSafe(|| {
         let hits = scan_verilog_long_lines(input_bytes(ptr, len), threshold);
         let matches_len = hits.len();
         let matches = if matches_len == 0 {
@@ -477,12 +475,10 @@ pub unsafe extern "C" fn fpga_rust_scan_verilog_long_lines(
             matches,
             matches_len,
         }
-    }))
-    .unwrap_or(FpgaLongLinesResultC {
-        matches: ptr::null_mut(),
-        matches_len: 0,
-    });
-    Box::into_raw(Box::new(out))
+    })) {
+        Ok(out) => Box::into_raw(Box::new(out)),
+        Err(_) => ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -507,7 +503,7 @@ pub unsafe extern "C" fn fpga_rust_eval_header_policy(
     reqs_ptr: *const FpgaHeaderKeywordC,
     reqs_len: usize,
 ) -> *mut FpgaHeaderPolicyResultC {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    match catch_unwind(AssertUnwindSafe(|| {
         let mut reqs = Vec::with_capacity(reqs_len);
         if !reqs_ptr.is_null() && reqs_len > 0 {
             let raw_reqs = slice::from_raw_parts(reqs_ptr, reqs_len);
@@ -551,14 +547,10 @@ pub unsafe extern "C" fn fpga_rust_eval_header_policy(
             missing_keywords,
             missing_keywords_len,
         }
-    }))
-    .unwrap_or(FpgaHeaderPolicyResultC {
-        status: 0,
-        missing_header: 0,
-        missing_keywords: ptr::null_mut(),
-        missing_keywords_len: 0,
-    });
-    Box::into_raw(Box::new(out))
+    })) {
+        Ok(out) => Box::into_raw(Box::new(out)),
+        Err(_) => ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -585,7 +577,7 @@ pub unsafe extern "C" fn fpga_rust_analyze_files_batch(
     inputs_ptr: *const FpgaFileBatchInputC,
     inputs_len: usize,
 ) -> *mut FpgaFileBatchResultC {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    match catch_unwind(AssertUnwindSafe(|| {
         if inputs_ptr.is_null() || inputs_len == 0 {
             return FpgaFileBatchResultC {
                 items: ptr::null_mut(),
@@ -633,12 +625,10 @@ pub unsafe extern "C" fn fpga_rust_analyze_files_batch(
             p
         };
         FpgaFileBatchResultC { items, items_len }
-    }))
-    .unwrap_or(FpgaFileBatchResultC {
-        items: ptr::null_mut(),
-        items_len: 0,
-    });
-    Box::into_raw(Box::new(out))
+    })) {
+        Ok(out) => Box::into_raw(Box::new(out)),
+        Err(_) => ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -862,27 +852,31 @@ pub unsafe extern "C" fn fpga_rust_free_yosys_result(ptr_res: *mut FpgaYosysAnal
 // Iterative Tarjan SCC + Cycle Detection (fpga_engine::graph)
 // ============================================================================
 
-#[no_mangle]
-pub unsafe extern "C" fn fpga_rust_find_graph_cycles(
+fn find_graph_cycles_impl(
     node_count: usize,
     edge_from: *const u32,
     edge_to: *const u32,
     edge_count: usize,
+    run_detector: impl FnOnce(usize, &[Vec<usize>]) -> Vec<Vec<usize>>,
 ) -> *mut FpgaGraphCyclesResultC {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    if edge_count > 0 && (edge_from.is_null() || edge_to.is_null()) {
+        return ptr::null_mut();
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
         let mut adj = vec![Vec::new(); node_count];
-        if edge_count > 0 && !edge_from.is_null() && !edge_to.is_null() {
-            let froms = slice::from_raw_parts(edge_from, edge_count);
-            let tos = slice::from_raw_parts(edge_to, edge_count);
+        if edge_count > 0 {
+            let froms = unsafe { slice::from_raw_parts(edge_from, edge_count) };
+            let tos = unsafe { slice::from_raw_parts(edge_to, edge_count) };
             for (&u, &v) in froms.iter().zip(tos.iter()) {
                 let ui = u as usize;
                 let vi = v as usize;
-                if ui < node_count && vi < node_count {
-                    adj[ui].push(vi);
+                if ui >= node_count || vi >= node_count {
+                    panic!("graph edge endpoint out of bounds");
                 }
+                adj[ui].push(vi);
             }
         }
-        let raw_cycles = find_cycles_dedup_by_nodes(node_count, &adj);
+        let raw_cycles = run_detector(node_count, &adj);
         let cycles_vec: Vec<FpgaGraphCycleC> = raw_cycles
             .into_iter()
             .map(|c| {
@@ -904,12 +898,26 @@ pub unsafe extern "C" fn fpga_rust_find_graph_cycles(
             p
         };
         FpgaGraphCyclesResultC { cycles, cycles_len }
-    }))
-    .unwrap_or(FpgaGraphCyclesResultC {
-        cycles: ptr::null_mut(),
-        cycles_len: 0,
-    });
-    Box::into_raw(Box::new(out))
+    })) {
+        Ok(out) => Box::into_raw(Box::new(out)),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_find_graph_cycles(
+    node_count: usize,
+    edge_from: *const u32,
+    edge_to: *const u32,
+    edge_count: usize,
+) -> *mut FpgaGraphCyclesResultC {
+    find_graph_cycles_impl(
+        node_count,
+        edge_from,
+        edge_to,
+        edge_count,
+        find_cycles_dedup_by_nodes,
+    )
 }
 
 #[no_mangle]
@@ -1835,6 +1843,48 @@ mod tests {
             assert_eq!((*batch_res).items_len, 1);
             assert_eq!((*(*batch_res).items).line_counts.total, 3);
             fpga_rust_free_batch_file_result(batch_res);
+        }
+    }
+
+    #[test]
+    fn ffi_graph_cycles_distinguishes_panic_from_zero_cycles() {
+        unsafe {
+            // 1. Valid acyclic graph -> non-null with cycles_len == 0
+            let from_acyclic = [0u32, 1u32];
+            let to_acyclic = [1u32, 2u32];
+            let ok_zero = fpga_rust_find_graph_cycles(3, from_acyclic.as_ptr(), to_acyclic.as_ptr(), 2);
+            assert!(!ok_zero.is_null());
+            assert_eq!((*ok_zero).cycles_len, 0);
+            assert!((*ok_zero).cycles.is_null());
+            fpga_rust_free_graph_cycles(ok_zero);
+
+            // 2. Valid cyclic graph -> non-null with cycles_len == 1
+            let from_cyc = [0u32, 1u32];
+            let to_cyc = [1u32, 0u32];
+            let ok_cyc = fpga_rust_find_graph_cycles(2, from_cyc.as_ptr(), to_cyc.as_ptr(), 2);
+            assert!(!ok_cyc.is_null());
+            assert_eq!((*ok_cyc).cycles_len, 1);
+            fpga_rust_free_graph_cycles(ok_cyc);
+
+            // 3. Caught panic inside detector -> NULL (never disguised as valid 0 cycles!)
+            let panicking = find_graph_cycles_impl(
+                2,
+                from_acyclic.as_ptr(),
+                to_acyclic.as_ptr(),
+                1,
+                |_, _| panic!("injected test panic"),
+            );
+            assert!(panicking.is_null());
+
+            // 4. Out-of-bounds edge (triggers panic caught by catch_unwind) -> NULL
+            let bad_from = [0u32];
+            let bad_to = [99u32];
+            let oob = fpga_rust_find_graph_cycles(2, bad_from.as_ptr(), bad_to.as_ptr(), 1);
+            assert!(oob.is_null());
+
+            // 5. Invalid null pointers with non-zero edge_count -> NULL
+            let null_in = fpga_rust_find_graph_cycles(2, ptr::null(), ptr::null(), 1);
+            assert!(null_in.is_null());
         }
     }
 }

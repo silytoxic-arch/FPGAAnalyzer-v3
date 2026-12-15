@@ -1,6 +1,7 @@
 #include "analysis/analysis_cache.h"
 #include "core/application_info.h"
 #include "core/platform_path.h"
+#include "core/safe_file_io.h"
 #include "parser/frontend_preprocessor.h"
 
 #include <algorithm>
@@ -33,10 +34,10 @@ namespace {
 
 constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
 constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
-// M05-R02: Bump disk report cache format/semantic schema magic (FPGACACHE3 -> FPGACACHE4)
-// so pre-M0.5 V3.2.0 pure-static cached reports lacking R-12-5 incomplete / yosysBackend
-// metadata are automatically isolated without touching, overwriting, or deleting old files.
-constexpr std::string_view kDiskCacheMagic = "FPGACACHE4";
+// M3-B04: Bump disk report cache format/semantic schema magic (FPGACACHE4 -> FPGACACHE5)
+// and independent key namespace so pre-M3-B pure-static cached reports lacking analysisCompleteness
+// and gate metadata are strictly isolated read-only without modifying or deleting old files.
+constexpr std::string_view kDiskCacheMagic = "FPGACACHE5";
 
 void hashBytes(std::uint64_t& h, std::string_view data) noexcept {
     for (const unsigned char c : data) {
@@ -493,15 +494,25 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     std::string_view failOn,
     bool failOnRegression,
     const std::optional<std::filesystem::path>& baselinePath,
-    const std::optional<std::filesystem::path>& compareReportPath) {
+    const std::optional<std::filesystem::path>& compareReportPath,
+    bool requireCompleteAnalysis) {
     std::uint64_t h = kFnvOffset;
     const auto info = application_info();
+    hashBytes(h, "disk-report-v5");
     hashBytes(h, kDiskCacheMagic);
     hashBytes(h, info.version);
     hashBytes(h, format);
     hashBytes(h, failOn);
     hashBytes(h, failOnRegression ? "1" : "0");
+    hashBytes(h, requireCompleteAnalysis ? "S1" : "S0");
     hashBytes(h, options.standardId);
+    if (options.projectRoot && !options.projectRoot->empty()) {
+        hashBytes(h, core::pathToGenericUtf8(options.projectRoot->lexically_normal()));
+    } else {
+        std::error_code cwdEc;
+        const auto cwd = std::filesystem::current_path(cwdEc);
+        hashBytes(h, cwdEc ? "<no-cwd>" : core::pathToGenericUtf8(cwd));
+    }
     if (options.topModule) hashBytes(h, *options.topModule);
     hashBytes(h, options.countOnly ? "1" : "0");
     hashBytes(h, options.mandatoryOnly ? "1" : "0");
@@ -529,23 +540,59 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
         if (w.signal) hashBytes(h, *w.signal);
     }
 
-    // Collect & hash all HDL inputs in exact deterministic order
+    // Collect & hash all HDL inputs in exact deterministic order.
+    // M3-B02 / M3-B04: Never use skip_permission_denied; any unreadable dir/subdir or
+    // vanished entry forces a safe cache miss so Analyzer reports the exact error.
+    auto scanDirStrictCache = [](const std::filesystem::path& rootDir,
+                                 const auto& pred,
+                                 std::vector<std::filesystem::path>& outList) -> bool {
+        std::vector<std::filesystem::path> stack{rootDir};
+        while (!stack.empty()) {
+            const auto cur = std::move(stack.back());
+            stack.pop_back();
+            std::error_code openEc;
+            std::filesystem::directory_iterator it(cur, openEc);
+            if (openEc) return false;
+            const std::filesystem::directory_iterator end;
+            while (it != end) {
+                const auto p = it->path();
+                std::error_code symEc;
+                const auto symSt = it->symlink_status(symEc);
+                if (symEc) return false;
+                if (std::filesystem::is_directory(symSt)) {
+                    stack.push_back(p);
+                } else {
+                    std::error_code stEc;
+                    const auto st = it->status(stEc);
+                    if (stEc) return false;
+                    if (std::filesystem::is_regular_file(st) && pred(p)) {
+                        outList.push_back(p);
+                    }
+                }
+                std::error_code incEc;
+                it.increment(incEc);
+                if (incEc) return false;
+            }
+        }
+        return true;
+    };
+
     std::vector<std::filesystem::path> files;
     std::set<std::filesystem::path> seen;
     std::error_code ec;
     for (const auto& input : inputs) {
-        if (std::filesystem::is_regular_file(input, ec)) {
+        const auto st = std::filesystem::status(input, ec);
+        if (ec) return std::nullopt;
+        if (std::filesystem::is_regular_file(st)) {
             if (Analyzer::languageFromPath(input) != core::HdlLanguage::Unknown && seen.insert(input).second) {
                 files.push_back(input);
             }
-        } else if (std::filesystem::is_directory(input, ec)) {
+        } else if (std::filesystem::is_directory(st)) {
             std::vector<std::filesystem::path> dirFiles;
-            for (const auto& ent : std::filesystem::recursive_directory_iterator(
-                     input, std::filesystem::directory_options::skip_permission_denied, ec)) {
-                if (ent.is_regular_file(ec) &&
-                    Analyzer::languageFromPath(ent.path()) != core::HdlLanguage::Unknown) {
-                    dirFiles.push_back(ent.path());
-                }
+            if (!scanDirStrictCache(input, [](const std::filesystem::path& p) {
+                    return Analyzer::languageFromPath(p) != core::HdlLanguage::Unknown;
+                }, dirFiles)) {
+                return std::nullopt;
             }
             std::ranges::sort(dirFiles);
             for (const auto& f : dirFiles) {
@@ -580,16 +627,18 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
         if (!hashFileContents(h, dep)) return std::nullopt;
     }
 
-    // Hash headers in include directories so -I header additions/edits always invalidate cache
+    // Hash headers in include directories so -I header additions/edits/permission errors always invalidate cache
     for (const auto& incDir : options.includeDirectories) {
         hashBytes(h, core::pathToGenericUtf8(incDir));
-        if (!std::filesystem::is_directory(incDir, ec)) continue;
+        std::error_code incEc;
+        const auto incSt = std::filesystem::status(incDir, incEc);
+        if (incEc) return std::nullopt;
+        if (!std::filesystem::is_directory(incSt)) continue;
         std::vector<std::filesystem::path> headers;
-        for (const auto& ent : std::filesystem::recursive_directory_iterator(
-                 incDir, std::filesystem::directory_options::skip_permission_denied, ec)) {
-            if (ent.is_regular_file(ec) && isPotentialHeaderFile(ent.path())) {
-                headers.push_back(ent.path());
-            }
+        if (!scanDirStrictCache(incDir, [](const std::filesystem::path& p) {
+                return isPotentialHeaderFile(p);
+            }, headers)) {
+            return std::nullopt;
         }
         std::ranges::sort(headers);
         for (const auto& hf : headers) {
@@ -614,15 +663,25 @@ std::optional<DiskReportCacheEntry> tryLoadDiskReportCache(
     std::ifstream in(path, std::ios::binary);
     if (!in) return std::nullopt;
 
-    std::string magic, fpLine, rcLine, sizeLine, hashLine, depCountLine;
+    std::string magic, fpLine, rcLine, compLine, metaLine, sizeLine, hashLine, depCountLine;
     if (!std::getline(in, magic) || magic != kDiskCacheMagic) return std::nullopt;
     if (!std::getline(in, fpLine) || fpLine != hexFingerprint(fingerprint)) return std::nullopt;
     if (!std::getline(in, rcLine)) return std::nullopt;
+    if (!std::getline(in, compLine)) return std::nullopt;
+    if (!std::getline(in, metaLine)) return std::nullopt;
     if (!std::getline(in, sizeLine)) return std::nullopt;
     if (!std::getline(in, hashLine)) return std::nullopt;
     if (!std::getline(in, depCountLine)) return std::nullopt;
 
+    // M3-B04: Only strictly complete cached reports may be reused!
+    if (compLine != "complete") return std::nullopt;
+    const auto commaPos = metaLine.find(',');
+    if (commaPos == std::string::npos) return std::nullopt;
+
     DiskReportCacheEntry entry;
+    entry.completenessStatus = compLine;
+    entry.eligibleForProjectGate = (metaLine.substr(0, commaPos) == "1");
+    entry.hasGateViolation = (metaLine.substr(commaPos + 1) == "1");
     std::uint64_t expectedBytes = 0;
     std::size_t depCount = 0;
     try {
@@ -685,56 +744,28 @@ void saveDiskReportCache(
     std::uint64_t fingerprint,
     std::string_view format,
     const DiskReportCacheEntry& entry) {
+    // M3-B04: Never persist non-complete reports to disk cache!
+    if (entry.completenessStatus != "complete") return;
     std::error_code ec;
     std::filesystem::create_directories(cacheDir, ec);
     if (ec) return;
 
     const auto targetPath = diskCacheFilePath(cacheDir, fingerprint, format);
-    static std::atomic<std::uint64_t> tmpSeq{0};
-#ifdef _WIN32
-    const auto pid = static_cast<unsigned long>(_getpid());
-#else
-    const auto pid = static_cast<unsigned long>(::getpid());
-#endif
-    const auto seq = tmpSeq.fetch_add(1, std::memory_order_relaxed);
-    const auto tmpPath = cacheDir / (hexFingerprint(fingerprint) + "_" + std::string(format) +
-                                     ".tmp." + std::to_string(pid) + "." + std::to_string(seq));
-
-    {
-        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-        if (!out) return;
-        out << kDiskCacheMagic << '\n'
-            << hexFingerprint(fingerprint) << '\n'
-            << entry.exitCode << '\n'
-            << entry.payload.size() << '\n'
-            << hexFingerprint(fastChecksum64(entry.payload)) << '\n'
-            << entry.dependencies.size() << '\n';
-        for (const auto& dep : entry.dependencies) {
-            out << dep.byteSize << '\t' << hexFingerprint(dep.contentHash) << '\t' << dep.normalizedPath << '\n';
-        }
-        out.write(entry.payload.data(), static_cast<std::streamsize>(entry.payload.size()));
-        out.flush();
-        if (!out) {
-            out.close();
-            std::filesystem::remove(tmpPath, ec);
-            return;
-        }
+    std::ostringstream buf;
+    buf << kDiskCacheMagic << '\n'
+        << hexFingerprint(fingerprint) << '\n'
+        << entry.exitCode << '\n'
+        << entry.completenessStatus << '\n'
+        << (entry.eligibleForProjectGate ? "1" : "0") << ',' << (entry.hasGateViolation ? "1" : "0") << '\n'
+        << entry.payload.size() << '\n'
+        << hexFingerprint(fastChecksum64(entry.payload)) << '\n'
+        << entry.dependencies.size() << '\n';
+    for (const auto& dep : entry.dependencies) {
+        buf << dep.byteSize << '\t' << hexFingerprint(dep.contentHash) << '\t' << dep.normalizedPath << '\n';
     }
-
-    // Atomic replace so concurrent readers never observe partial/truncated cache files
-#ifdef _WIN32
-    const auto srcW = tmpPath.wstring();
-    const auto dstW = targetPath.wstring();
-    if (!MoveFileExW(srcW.c_str(), dstW.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        std::filesystem::remove(tmpPath, ec);
-    }
-#else
-    std::filesystem::rename(tmpPath, targetPath, ec);
-    if (ec) {
-        std::filesystem::remove(tmpPath, ec);
-    }
-#endif
+    buf.write(entry.payload.data(), static_cast<std::streamsize>(entry.payload.size()));
+    std::string writeErr;
+    (void)core::atomicWriteFile(targetPath, buf.str(), writeErr);
 }
 
 } // namespace fpga::analysis

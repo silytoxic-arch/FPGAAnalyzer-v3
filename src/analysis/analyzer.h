@@ -1,6 +1,7 @@
 #pragma once
 
 #include "analysis/violation.h"
+#include "analysis/completeness.h"
 #include "analysis/report_diff.h"
 #include "analysis/waiver_store.h"
 #include "analysis/line_statistics.h"
@@ -11,8 +12,10 @@
 #include "database/design_database.h"
 #include "parser/design_parser.h"
 
+#include <atomic>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -122,6 +125,15 @@ struct AnalysisOptions {
     std::uint64_t yosysCacheMaxTotalBytes{2ULL * 1024ULL * 1024ULL * 1024ULL};
     std::uint64_t yosysCacheMaxEntryBytes{256ULL * 1024ULL * 1024ULL};
     std::uint64_t yosysCacheLockTimeoutMs{30000ULL};
+    // M3-B: Cooperative cancellation token, Yosys monotonic timeout (0 = explicit unlimited),
+    // and explicit project root for cross-version file identity.
+    std::shared_ptr<std::atomic<bool>> cancelToken;
+    std::uint64_t yosysTimeoutMs{300000ULL};
+    std::optional<std::filesystem::path> projectRoot;
+
+    [[nodiscard]] bool isCancelled() const noexcept {
+        return cancelToken && cancelToken->load(std::memory_order_acquire);
+    }
 };
 
 struct YosysCacheTelemetry {
@@ -202,6 +214,10 @@ struct AnalysisResult {
     bool yosysProcessSpawned{false};
     std::string yosysParseStatus{"not_requested"};    // "not_requested", "not_run", "ok", "failed"
     std::string yosysAnalysisStatus{"not_requested"}; // "not_requested", "not_run", "ok", "failed", "skipped"
+    bool yosysTimedOut{false};
+    bool yosysCancelled{false};
+    bool yosysSrcIdentityUnverified{false};
+    std::string yosysFailureCode;
     YosysCacheTelemetry yosysCache;
     std::vector<RuleSeverityOverride> severityOverrides;
     std::string standardId;
@@ -210,6 +226,16 @@ struct AnalysisResult {
     PowerOnPolicy powerOnPolicy;
     VerilogHeaderPolicy verilogHeaderPolicy;
     VerilogKeywordPolicy verilogKeywordPolicy;
+    // M3-B: Unified completeness model & explicit project root metadata.
+    std::filesystem::path projectRoot;
+    bool cancelled{false};
+    bool countOnlyScope{false};
+    bool noWorkScope{false};
+    bool fatalFailure{false};
+    bool fromDiskReportCache{false};
+    bool rulesStageExecuted{false};
+    std::vector<CompletenessReason> recordedReasons;
+    AnalysisCompleteness completeness;
 };
 
 // Discovers HDL inputs, extracts design hierarchy, applies deterministic rules,

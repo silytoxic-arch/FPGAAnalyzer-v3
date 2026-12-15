@@ -321,6 +321,30 @@ void writeLineStatisticsCsv(const analysis::AnalysisResult& result, std::ostream
 void writeText(const analysis::AnalysisResult& result, std::ostream& output) {
     const auto violationSummary = summarizeViolations(result);
     const auto& statistics = result.lineStatistics;
+    const auto& ac = result.completeness;
+    const auto qgHeader = analysis::computeQualityGateSummary(result);
+    auto statusZh = [](analysis::CompletenessStatus st) -> std::string_view {
+        switch (st) {
+        case analysis::CompletenessStatus::Complete: return "完整";
+        case analysis::CompletenessStatus::Partial: return "部分完成";
+        case analysis::CompletenessStatus::Failed: return "失败";
+        case analysis::CompletenessStatus::Cancelled: return "已取消";
+        }
+        return "失败";
+    };
+    output << "分析完整性：" << statusZh(ac.status)
+           << "（status=" << analysis::completenessStatusName(ac.status)
+           << "，scope=" << ac.scope
+           << "，complete=" << (ac.complete ? "true" : "false")
+           << "，eligibleForGate=" << (qgHeader.eligibleForGate ? "true" : "false")
+           << "，provisional=" << (qgHeader.provisional ? "true" : "false") << "）\n";
+    if (!ac.reasons.empty()) {
+        output << "完整性降级原因（" << ac.reasons.size() << " 项）：\n";
+        for (const auto& r : ac.reasons) {
+            output << "  - [" << r.stage << "/" << r.code << "] " << r.affectedScope
+                   << "：" << r.detail << '\n';
+        }
+    }
     output << "代码行数统计：总行数 " << statistics.total.total << "，代码行 "
            << statistics.total.code << "，注释行 " << statistics.total.comment
            << "，空白行 " << statistics.total.blank << "。\n";
@@ -639,7 +663,9 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
              << ",\"writeMs\":" << result.yosysCache.writeMs;
         output << cBuf.str();
     }
-    output << "},\"configuration\":{\"powerOnPolicy\":{\"technology\":";
+    output << "},\"configuration\":{\"projectRoot\":";
+    jsonString(output, core::pathToGenericUtf8(result.projectRoot));
+    output << ",\"powerOnPolicy\":{\"technology\":";
     jsonString(output, analysis::fpgaTechnologyName(result.powerOnPolicy.technology));
     output << ",\"acceptInitialBlocks\":" <<
         (!result.powerOnPolicy.acceptInitialBlocks ? "null" :
@@ -999,12 +1025,44 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
     }
     output << "],\"cacheStats\":{\"hits\":" << result.cacheHits
            << ",\"misses\":" << result.cacheMisses
-           << "},\"qualityGate\":{\"grade\":\"";
+           << "},\"analysisCompleteness\":{\"status\":";
+    jsonString(output, analysis::completenessStatusName(result.completeness.status));
+    output << ",\"complete\":" << (result.completeness.complete ? "true" : "false")
+           << ",\"scope\":";
+    jsonString(output, result.completeness.scope);
+    output << ",\"eligibleForProjectGate\":" << (result.completeness.eligibleForProjectGate ? "true" : "false")
+           << ",\"requestedStages\":[";
+    for (std::size_t i = 0; i < result.completeness.requestedStages.size(); ++i) {
+        if (i) output << ',';
+        jsonString(output, result.completeness.requestedStages[i]);
+    }
+    output << "],\"stages\":[";
+    for (std::size_t i = 0; i < result.completeness.stages.size(); ++i) {
+        if (i) output << ',';
+        const auto& st = result.completeness.stages[i];
+        output << "{\"stage\":"; jsonString(output, st.stage);
+        output << ",\"state\":"; jsonString(output, analysis::stageCompletenessStateName(st.state));
+        output << ",\"evidenceSource\":"; jsonString(output, st.evidenceSource);
+        output << '}';
+    }
+    output << "],\"reasons\":[";
+    for (std::size_t i = 0; i < result.completeness.reasons.size(); ++i) {
+        if (i) output << ',';
+        const auto& r = result.completeness.reasons[i];
+        output << "{\"code\":"; jsonString(output, r.code);
+        output << ",\"stage\":"; jsonString(output, r.stage);
+        output << ",\"affectedScope\":"; jsonString(output, r.affectedScope);
+        output << ",\"detail\":"; jsonString(output, r.detail);
+        output << '}';
+    }
+    output << "]},\"qualityGate\":{\"grade\":\"";
     output.put(qg.grade);
     {
         std::ostringstream qnum;
         qnum << std::fixed << std::setprecision(2)
-             << "\",\"mandatoryPassRate\":" << qg.mandatoryPassRate
+             << "\",\"provisional\":" << (qg.provisional ? "true" : "false")
+             << ",\"eligibleForGate\":" << (qg.eligibleForGate ? "true" : "false")
+             << ",\"mandatoryPassRate\":" << qg.mandatoryPassRate
              << ",\"densityPerKloc\":" << qg.densityPerKloc
              << ",\"mandatoryViolations\":" << qg.mandatoryViolations
              << ",\"advisoryViolations\":" << qg.advisoryViolations << '}';
@@ -1014,7 +1072,10 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
         const auto& cmp = *result.comparison;
         output << ",\"comparison\":{\"baselineReport\":";
         jsonString(output, core::pathToGenericUtf8(cmp.baselineReportPath));
-        output << ",\"addedCount\":" << cmp.added.size()
+        output << ",\"previousCompletenessStatus\":";
+        jsonString(output, cmp.previousCompletenessStatus);
+        output << ",\"identityAmbiguous\":" << (cmp.identityAmbiguous ? "true" : "false")
+               << ",\"addedCount\":" << cmp.added.size()
                << ",\"fixedCount\":" << cmp.fixed.size()
                << ",\"unchangedCount\":" << cmp.unchangedCount << ",\"added\":[";
         for (std::size_t i = 0; i < cmp.added.size(); ++i) {
@@ -1023,6 +1084,15 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
             output << "{\"ruleId\":"; jsonString(output, reportedRuleId(v.ruleId));
             output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(v.file));
             output << ",\"line\":" << v.line << ",\"message\":"; jsonString(output, v.message);
+            output << '}';
+        }
+        output << "],\"fixed\":[";
+        for (std::size_t i = 0; i < cmp.fixed.size(); ++i) {
+            if (i) output << ',';
+            const auto& fv = cmp.fixed[i];
+            output << "{\"ruleId\":"; jsonString(output, fv.ruleId);
+            output << ",\"file\":"; jsonString(output, fv.file);
+            output << ",\"line\":" << fv.line << ",\"message\":"; jsonString(output, fv.message);
             output << '}';
         }
         output << "]}";
@@ -1097,7 +1167,26 @@ void writeSarif(const analysis::AnalysisResult& result, std::ostream& output) {
         output << '}';
     }
     output << "],\"invocations\":[{\"executionSuccessful\":"
-           << (result.errors.empty() ? "true" : "false") << "}],\"properties\":{"
+           << (result.errors.empty() && result.completeness.complete ? "true" : "false")
+           << ",\"toolExecutionNotifications\":[";
+    for (std::size_t i = 0; i < result.completeness.reasons.size(); ++i) {
+        if (i) output << ',';
+        const auto& r = result.completeness.reasons[i];
+        output << "{\"descriptor\":{\"id\":"; jsonString(output, r.code);
+        output << "},\"level\":";
+        jsonString(output, result.completeness.status == analysis::CompletenessStatus::Failed ? "error" : "warning");
+        output << ",\"message\":{\"text\":";
+        jsonString(output, "[" + r.stage + "] " + r.affectedScope + ": " + r.detail);
+        output << "}}";
+    }
+    output << "],\"properties\":{\"analysisCompleteness\":{\"status\":";
+    jsonString(output, analysis::completenessStatusName(result.completeness.status));
+    output << ",\"complete\":" << (result.completeness.complete ? "true" : "false")
+           << ",\"scope\":";
+    jsonString(output, result.completeness.scope);
+    output << ",\"eligibleForProjectGate\":"
+           << (result.completeness.eligibleForProjectGate ? "true" : "false")
+           << "}}}],\"properties\":{"
            << "\"filesAnalyzed\":" << result.filesAnalyzed
            << ",\"lineStatistics\":{\"total\":" << result.lineStatistics.total.total
            << ",\"code\":" << result.lineStatistics.total.code
@@ -1128,7 +1217,14 @@ void writeSarif(const analysis::AnalysisResult& result, std::ostream& output) {
         jsonString(output, analysis::severityName(result.severityOverrides[i].severity));
         output << '}';
     }
-    output << "]}}]}\n";
+    output << "],\"analysisCompleteness\":{\"status\":";
+    jsonString(output, analysis::completenessStatusName(result.completeness.status));
+    output << ",\"complete\":" << (result.completeness.complete ? "true" : "false")
+           << ",\"scope\":";
+    jsonString(output, result.completeness.scope);
+    output << ",\"eligibleForProjectGate\":"
+           << (result.completeness.eligibleForProjectGate ? "true" : "false")
+           << "}}}]}\n";
 }
 
 void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
@@ -1153,7 +1249,52 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
 :root{color-scheme:light dark;--bg:#f5f7fb;--panel:#fff;--text:#172033;--muted:#667085;--line:#d9dfeb;--error:#b42318;--warning:#b54708;--info:#175cd3}
 @media(prefers-color-scheme:dark){:root{--bg:#101521;--panel:#171e2d;--text:#ecf0f8;--muted:#a5afc2;--line:#303a4d;--error:#ff8a80;--warning:#ffc46b;--info:#84adff}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}.page{max-width:1440px;margin:auto;padding:32px}h1{margin:0 0 4px;font-size:28px}h2{margin:32px 0 12px;font-size:19px}.sub{color:var(--muted)}.cards{display:grid;grid-template-columns:repeat(6,minmax(120px,1fr));gap:12px;margin:24px 0}.card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px}.card{padding:15px}.card b{display:block;font-size:24px}.card span{color:var(--muted)}.panel{overflow:auto}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px;border-bottom:1px solid var(--line)}.toolbar input{flex:1;min-width:220px;padding:7px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--text);font:inherit}.toolbar button{padding:6px 12px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text);cursor:pointer;font:inherit}.toolbar button.active{border-color:var(--info);color:var(--info);font-weight:600}.detail{color:var(--muted);font-size:12px;margin-top:3px}table{width:100%;border-collapse:collapse}th,td{padding:10px 12px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}th{white-space:nowrap;color:var(--muted);font-size:12px;text-transform:uppercase}.sev{font-weight:700}.critical,.error{color:var(--error)}.warning{color:var(--warning)}.info,.suggestion{color:var(--info)}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.empty{padding:22px;color:var(--muted)}@media(max-width:800px){.page{padding:18px}.cards{grid-template-columns:repeat(2,1fr)}}
-</style></head><body><main class="page"><h1>FPGA HDL 静态分析报告</h1><div class="sub">静态分析、编码规则检查与设计层次报告</div><div class="cards">)";
+</style></head><body><main class="page"><h1>FPGA HDL 静态分析报告</h1><div class="sub">静态分析、编码规则检查与设计层次报告</div>)";
+    // M3-B05: Prominent first-screen completeness status banner & reasons
+    {
+        const auto& ac = result.completeness;
+        const auto qgBanner = analysis::computeQualityGateSummary(result);
+        const char* bg = "#ecfdf3";
+        const char* border = "#15803d";
+        const char* textCol = "#14532d";
+        const char* titleZh = "分析完整（可参与质量门禁）";
+        if (ac.status == analysis::CompletenessStatus::Complete && !qgBanner.eligibleForGate) {
+            bg = "#eff8ff"; border = "#175cd3"; textCol = "#1849a9";
+            titleZh = "范围执行完成（非全工程范围，不授予工程质量评级资格）";
+        } else if (ac.status == analysis::CompletenessStatus::Partial) {
+            bg = "#fffaeb"; border = "#b54708"; textCol = "#7a2e0e";
+            titleZh = "分析部分完成（暂定结果，不可作为放行门禁依据）";
+        } else if (ac.status == analysis::CompletenessStatus::Failed) {
+            bg = "#fef3f2"; border = "#b42318"; textCol = "#7a271a";
+            titleZh = "分析失败（结果不可信，禁止作为放行依据）";
+        } else if (ac.status == analysis::CompletenessStatus::Cancelled) {
+            bg = "#f2f4f7"; border = "#667085"; textCol = "#344054";
+            titleZh = "分析已取消（剩余产物非完整结果）";
+        }
+        output << "<div style=\"margin:16px 0;padding:12px 16px;border-radius:10px;border:1px solid "
+               << border << ";background:" << bg << ";color:" << textCol << "\">"
+               << "<div style=\"font-weight:700\">完整性状态：";
+        htmlText(output, titleZh);
+        output << "（status=" << analysis::completenessStatusName(ac.status)
+               << " · scope=";
+        htmlText(output, ac.scope);
+        output << " · eligibleForGate=" << (qgBanner.eligibleForGate ? "true" : "false") << "）</div>";
+        if (!ac.reasons.empty()) {
+            output << "<ul style=\"margin:6px 0 0 18px;padding:0\">";
+            for (const auto& r : ac.reasons) {
+                output << "<li><code>";
+                htmlText(output, r.stage + "/" + r.code);
+                output << "</code>（";
+                htmlText(output, r.affectedScope);
+                output << "）：";
+                htmlText(output, r.detail);
+                output << "</li>";
+            }
+            output << "</ul>";
+        }
+        output << "</div>";
+    }
+    output << "<div class=\"cards\">";
     const auto card = [&](std::string_view label, std::size_t value) {
         output << "<div class=\"card\"><b>" << value << "</b><span>";
         htmlText(output, label);
@@ -1184,7 +1325,8 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
     // Quality Gate SVG Dashboard + Top Rule Distribution Bar Chart (100% offline pure SVG)
     {
         const auto qg = analysis::computeQualityGateSummary(result);
-        const char* gradeColor = (qg.grade == 'A') ? "#15803d" : (qg.grade == 'B') ? "#175cd3"
+        const char* gradeColor = (qg.provisional || !qg.eligibleForGate) ? "#b54708"
+                               : (qg.grade == 'A') ? "#15803d" : (qg.grade == 'B') ? "#175cd3"
                                : (qg.grade == 'C') ? "#b54708" : "#b42318";
         constexpr double kCircumference = 2.0 * 3.14159265358979323846 * 40.0;
         const double dash = kCircumference * std::clamp(qg.mandatoryPassRate, 0.0, 100.0) / 100.0;
@@ -1205,8 +1347,12 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
                << gradeColor << "\">" << qg.grade << "</text>"
                << "<text x=\"52\" y=\"67\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--muted)\">"
                << rateBuf.str() << "</text></svg>"
-               << "<div><div style=\"font-size:16px;font-weight:700\">综合质量评级：" << qg.grade << " 级</div>"
+               << "<div><div style=\"font-size:16px;font-weight:700\">综合质量评级：" << qg.grade << " 级"
+               << (qg.provisional ? "（暂定 · 非完整）" : (!qg.eligibleForGate ? "（非全工程门禁范围）" : ""))
+               << "</div>"
                << "<div class=\"sub\" style=\"margin-top:4px\">强制条款通过率：" << rateBuf.str() << "</div>"
+               << "<div class=\"sub\">门禁资格：" << (qg.eligibleForGate ? "具备" : "不具备")
+               << " · 暂定标记：" << (qg.provisional ? "是" : "否") << "</div>"
                << "<div class=\"sub\">强制项违规：" << qg.mandatoryViolations
                << " · 建议项违规：" << qg.advisoryViolations << "</div>"
                << "<div class=\"sub\">代码缺陷密度：" << densBuf.str() << "</div></div></div>";

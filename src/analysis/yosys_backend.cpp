@@ -25,6 +25,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -39,12 +40,14 @@
 #elif defined(__APPLE__)
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #else
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -238,16 +241,111 @@ bool hasDuplicateViolation(const AnalysisResult& result, const AnalysisOptions& 
     return false;
 }
 
-// M2-02 + M3-A03: O(1) hash-indexed, syscall-memoized netlist violation deduplication index.
+// Forward declaration for strict UTF-8 sequence validation used by M3-B00 Yosys path attribution.
+std::size_t validUtf8SequenceLength(std::string_view s, std::size_t pos) noexcept;
+
+int hexNibbleVal(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    return -1;
+}
+
+bool isStrictValidUtf8(std::string_view s) noexcept {
+    std::size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == '\0') return false;
+        const std::size_t len = validUtf8SequenceLength(s, i);
+        if (len == 0) return false;
+        i += len;
+    }
+    return true;
+}
+
+bool containsNoncharOrReplacement(std::string_view s) noexcept {
+    // U+FFFF = EF BF BF; U+FFFD = EF BF BD
+    return s.find("\xEF\xBF\xBF") != std::string_view::npos ||
+           s.find("\xEF\xBF\xBD") != std::string_view::npos;
+}
+
+// M3-B00: Losslessly decode Yosys's upstream sign-extended char JSON escape bug on explicit `src` paths.
+// Upstream Yosys `backends/json/json.cc` formats negative UTF-8 bytes (0x80..0xFF) as `\uFFFFFFXX`,
+// which RFC-8259 JSON parsers decode as U+FFFF (\xEF\xBF\xBF) followed by literal "FFXX".
+// Returns true ONLY when at least one contiguous `\xEF\xBF\xBF FF[80..FF]` run is present AND every
+// reconstructed byte run is strictly valid UTF-8 (no overlong, no surrogates, no NUL, no stray U+FFFF).
+bool decodeYosysSignExtendedUtf8Path(std::string_view rawUtf8, std::string& decodedOut) {
+    decodedOut.clear();
+    if (rawUtf8.find("\xEF\xBF\xBF") == std::string_view::npos) {
+        return false;
+    }
+    std::string out;
+    out.reserve(rawUtf8.size());
+    bool decodedAny = false;
+    std::size_t i = 0;
+    while (i < rawUtf8.size()) {
+        if (i + 7 <= rawUtf8.size() &&
+            static_cast<unsigned char>(rawUtf8[i]) == 0xEF &&
+            static_cast<unsigned char>(rawUtf8[i + 1]) == 0xBF &&
+            static_cast<unsigned char>(rawUtf8[i + 2]) == 0xBF &&
+            (rawUtf8[i + 3] == 'F' || rawUtf8[i + 3] == 'f') &&
+            (rawUtf8[i + 4] == 'F' || rawUtf8[i + 4] == 'f')) {
+            // Collect entire contiguous run of sign-extended high bytes (>= 0x80).
+            std::string runBytes;
+            std::size_t j = i;
+            while (j + 7 <= rawUtf8.size() &&
+                   static_cast<unsigned char>(rawUtf8[j]) == 0xEF &&
+                   static_cast<unsigned char>(rawUtf8[j + 1]) == 0xBF &&
+                   static_cast<unsigned char>(rawUtf8[j + 2]) == 0xBF &&
+                   (rawUtf8[j + 3] == 'F' || rawUtf8[j + 3] == 'f') &&
+                   (rawUtf8[j + 4] == 'F' || rawUtf8[j + 4] == 'f')) {
+                const int hi = hexNibbleVal(rawUtf8[j + 5]);
+                const int lo = hexNibbleVal(rawUtf8[j + 6]);
+                if (hi < 8 || lo < 0) {
+                    return false; // Not a valid sign-extended high byte 0x80..0xFF
+                }
+                const unsigned char byteVal = static_cast<unsigned char>((hi << 4) | lo);
+                runBytes.push_back(static_cast<char>(byteVal));
+                j += 7;
+            }
+            if (runBytes.empty() || !isStrictValidUtf8(runBytes)) {
+                return false;
+            }
+            out.append(runBytes);
+            decodedAny = true;
+            i = j;
+        } else if (i + 3 <= rawUtf8.size() &&
+                   static_cast<unsigned char>(rawUtf8[i]) == 0xEF &&
+                   static_cast<unsigned char>(rawUtf8[i + 1]) == 0xBF &&
+                   static_cast<unsigned char>(rawUtf8[i + 2]) == 0xBF) {
+            // Stray U+FFFF not matching sign-extended pattern -> refuse to guess!
+            return false;
+        } else {
+            out.push_back(rawUtf8[i]);
+            ++i;
+        }
+    }
+    if (!decodedAny || !isStrictValidUtf8(out)) {
+        return false;
+    }
+    decodedOut = std::move(out);
+    return true;
+}
+
+// M2-02 + M3-A03 + M3-B00: O(1) hash-indexed, syscall-memoized netlist violation deduplication
+// and evidence-based Yosys `src` path attribution index.
 // Preserves true OS filesystem semantics (never collapsing symlink/junction + `..` via
 // lexically_normal() before OS resolution) and uses native physical file identity on BOTH
 // POSIX (`stat` dev+ino) and Windows (`CreateFileW` + `GetFileInformationByHandleEx(FileIdInfo)`
 // / `GetFileInformationByHandle` volume+index) so case aliases, hard links, junctions,
-// symlinks, and 8.3 short paths are matched by physical object while distinct/unverified
-// files are NEVER falsely merged.
+// symlinks, NFC/NFD aliases, and 8.3 short paths are matched by physical object while
+// distinct/unverified/conflicting files are NEVER falsely merged.
 class NetlistViolationDedupIndex {
 public:
-    NetlistViolationDedupIndex(const AnalysisResult& result, const AnalysisOptions& options) {
+    NetlistViolationDedupIndex(const AnalysisResult& result,
+                               const AnalysisOptions& options,
+                               const std::vector<std::filesystem::path>& extraKnownFiles = {},
+                               bool strictIdentityVerification = false)
+        : strictIdentityVerification_(strictIdentityVerification) {
         std::unordered_set<std::string> seenBase;
         auto addBase = [&](const std::filesystem::path& d) {
             if (d.empty()) return;
@@ -262,18 +360,185 @@ public:
         for (const auto& lf : result.lineStatistics.files) {
             if (!lf.file.empty()) addBase(lf.file.parent_path());
         }
+        for (const auto& ef : extraKnownFiles) {
+            if (!ef.empty()) addBase(ef.parent_path());
+        }
+
+        // Index known input/dependency physical identities & line counts for M3-B00 verification.
+        auto registerKnown = [&](const std::filesystem::path& p, std::size_t lineCount, bool preferDisplay) {
+            if (p.empty()) return;
+            bool ambig = false;
+            const auto res = resolvePath(p, ambig);
+            if (ambig) return;
+            if (const auto phys = queryPhysicalId(res)) {
+                auto it = knownByPhysId_.find(*phys);
+                if (it == knownByPhysId_.end()) {
+                    knownByPhysId_.emplace(*phys, KnownFileInfo{p, lineCount, preferDisplay});
+                } else {
+                    if (preferDisplay && !it->second.fromPrimaryInput) {
+                        it->second.preferredPath = p;
+                        it->second.fromPrimaryInput = true;
+                    }
+                    if (lineCount > it->second.lineCount) {
+                        it->second.lineCount = lineCount;
+                    }
+                }
+            }
+        };
+        for (const auto& lf : result.lineStatistics.files) {
+            registerKnown(lf.file, lf.lines.total, true);
+        }
+        for (const auto& src : result.sourceSnapshots) {
+            std::size_t lc = 1;
+            for (char c : src.content()) {
+                if (c == '\n') ++lc;
+            }
+            registerKnown(src.path(), lc, true);
+        }
+        for (const auto& incFile : result.resolvedIncludes) {
+            registerKnown(incFile, 0, false);
+        }
+        for (const auto& ef : extraKnownFiles) {
+            registerKnown(ef, 0, false);
+        }
+
         seenKeys_.reserve(result.violations.size() * 2 + 64);
         for (const auto& v : result.violations) {
-            seenKeys_.insert(makeKey(v.ruleId, v.line, v.file));
+            seenKeys_.insert(makeKey(v.ruleId, v.line, v.file, false));
         }
     }
 
-    bool containsOrInsert(std::string_view ruleId, std::size_t line, const std::filesystem::path& file) {
-        auto key = makeKey(ruleId, line, file);
+    // M3-B00: Verify and attribute a Yosys `src` location before deduplication/insertion.
+    // Returns true if attribution is verified; returns false if unverified/conflicting
+    // (in which case `loc.file` is kept intact as raw path and recorded as unverified!).
+    bool attributeYosysLocation(ParsedSrcLoc& loc) {
+        if (loc.file.empty()) {
+            return true;
+        }
+        const std::string rawUtf8 = core::pathToUtf8(loc.file);
+        const bool hasNonchar = containsNoncharOrReplacement(rawUtf8);
+
+        // Memoize path-level attribution (check line bounds per finding).
+        auto cacheIt = attributionCache_.find(rawUtf8);
+        if (cacheIt == attributionCache_.end()) {
+            PathAttribution attr;
+            bool rawAmbig = false;
+            const auto rawResolved = resolvePath(loc.file, rawAmbig);
+            const auto rawPhys = rawAmbig ? std::nullopt : queryPhysicalId(rawResolved);
+
+            std::string decodedUtf8;
+            const bool hasDecodedCandidate = decodeYosysSignExtendedUtf8Path(rawUtf8, decodedUtf8);
+            std::optional<std::string> recPhys;
+            std::filesystem::path recPath;
+            bool recAmbig = false;
+            if (hasDecodedCandidate) {
+                recPath = core::pathFromUtf8(decodedUtf8);
+                const auto recResolved = resolvePath(recPath, recAmbig);
+                if (!recAmbig) {
+                    recPhys = queryPhysicalId(recResolved);
+                }
+            }
+
+            if (rawPhys && recPhys && *rawPhys != *recPhys) {
+                // Conflict: BOTH raw path and recovered path exist as distinct physical files!
+                // Forbid guessing -> preserve raw path & mark unverified (partial).
+                attr.verified = false;
+                attr.attributedPath = loc.file;
+            } else if (rawPhys) {
+                // Raw path exists directly on disk (covers ASCII, normal Unicode, literal escape filenames, NFC/NFD).
+                attr.verified = true;
+                attr.physId = *rawPhys;
+                if (const auto kit = knownByPhysId_.find(*rawPhys); kit != knownByPhysId_.end()) {
+                    attr.attributedPath = kit->second.preferredPath;
+                    attr.knownLineCount = kit->second.lineCount;
+                } else {
+                    attr.attributedPath = loc.file;
+                }
+            } else if (hasDecodedCandidate && recPhys) {
+                // Raw path does not exist, contiguous sign-extended UTF-8 recovery succeeded,
+                // and recovered path resolves to a real physical file on disk!
+                const auto kit = knownByPhysId_.find(*recPhys);
+                if (kit != knownByPhysId_.end()) {
+                    attr.verified = true;
+                    attr.physId = *recPhys;
+                    attr.attributedPath = kit->second.preferredPath;
+                    attr.knownLineCount = kit->second.lineCount;
+                } else if (!strictIdentityVerification_) {
+                    // Direct analyzeRtlilJson unit test without full known-source context: real file exists on disk.
+                    attr.verified = true;
+                    attr.physId = *recPhys;
+                    attr.attributedPath = recPath;
+                } else {
+                    // Strict mode: recovered file exists on disk, verify it belongs to project/include/CWD tree.
+                    std::error_code ec;
+                    const auto recCanon = std::filesystem::canonical(recPath, ec);
+                    bool inKnownDir = false;
+                    if (!ec) {
+                        const std::string recCanonStr = core::pathToGenericUtf8(recCanon);
+                        for (const auto& bd : baseDirs_) {
+                            const std::string bdStr = core::pathToGenericUtf8(bd);
+                            if (!bdStr.empty() && (recCanonStr == bdStr || recCanonStr.starts_with(bdStr + "/"))) {
+                                inKnownDir = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (inKnownDir) {
+                        attr.verified = true;
+                        attr.physId = *recPhys;
+                        attr.attributedPath = recPath;
+                    } else {
+                        attr.verified = false;
+                        attr.attributedPath = loc.file;
+                    }
+                }
+            } else if (hasNonchar || rawAmbig || strictIdentityVerification_) {
+                // Unrecoverable U+FFFF/U+FFFD, ambiguous relative path, or non-existent file under strict verification.
+                attr.verified = false;
+                attr.attributedPath = loc.file;
+            } else {
+                // Non-strict direct analyzeRtlilJson unit test with synthetic in-memory filename (e.g. "top.v").
+                attr.verified = true;
+                attr.attributedPath = loc.file;
+            }
+            cacheIt = attributionCache_.emplace(rawUtf8, std::move(attr)).first;
+        }
+
+        const auto& attr = cacheIt->second;
+        if (!attr.verified) {
+            recordUnverified(rawUtf8);
+            return false;
+        }
+        // Validate source line bounds when known line count is available (allow +1 for EOF line).
+        if (attr.knownLineCount > 0 && (loc.line == 0 || loc.line > attr.knownLineCount + 1)) {
+            recordUnverified(rawUtf8);
+            return false;
+        }
+        loc.file = attr.attributedPath;
+        return true;
+    }
+
+    bool containsOrInsert(std::string_view ruleId, std::size_t line,
+                          const std::filesystem::path& file, bool unverified = false) {
+        auto key = makeKey(ruleId, line, file, unverified);
         return !seenKeys_.insert(std::move(key)).second;
     }
 
+    bool hasUnverifiedSrc() const noexcept { return !unverifiedSrcPaths_.empty(); }
+    const std::vector<std::string>& unverifiedSrcPaths() const noexcept { return unverifiedSrcPaths_; }
+
 private:
+    struct KnownFileInfo {
+        std::filesystem::path preferredPath;
+        std::size_t lineCount{0};
+        bool fromPrimaryInput{false};
+    };
+    struct PathAttribution {
+        bool verified{false};
+        std::string physId;
+        std::filesystem::path attributedPath;
+        std::size_t knownLineCount{0};
+    };
     struct DedupKey {
         std::string ruleId;
         std::size_t line{0};
@@ -289,7 +554,14 @@ private:
         }
     };
 
-    std::filesystem::path resolvePath(const std::filesystem::path& rawPath) const {
+    void recordUnverified(const std::string& rawUtf8) {
+        if (unverifiedSeen_.insert(rawUtf8).second) {
+            unverifiedSrcPaths_.push_back(rawUtf8);
+        }
+    }
+
+    std::filesystem::path resolvePath(const std::filesystem::path& rawPath, bool& ambiguousOut) const {
+        ambiguousOut = false;
         std::error_code ec;
         if (std::filesystem::exists(rawPath, ec) && !ec) {
             const auto canon = std::filesystem::canonical(rawPath, ec);
@@ -325,7 +597,11 @@ private:
                     }
                 }
             }
-            if (uniqueMatch && !ambiguous) return *uniqueMatch;
+            if (ambiguous) {
+                ambiguousOut = true;
+                return rawPath;
+            }
+            if (uniqueMatch) return *uniqueMatch;
         }
         if (rawPath.is_absolute()) {
             const auto canon = std::filesystem::weakly_canonical(rawPath, ec);
@@ -377,6 +653,20 @@ private:
     }
 #endif
 
+    static std::optional<std::string> queryPhysicalId(const std::filesystem::path& resolvedPath) {
+        if (resolvedPath.empty()) return std::nullopt;
+#ifndef _WIN32
+        struct stat st{};
+        if (::stat(resolvedPath.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            return "I:" + std::to_string(static_cast<unsigned long long>(st.st_dev)) +
+                   ":" + std::to_string(static_cast<unsigned long long>(st.st_ino));
+        }
+        return std::nullopt;
+#else
+        return win32PhysicalFileId(resolvedPath);
+#endif
+    }
+
     const std::string& canonicalIdentityKey(const std::filesystem::path& rawPath) {
         if (rawPath.empty()) {
             static const std::string kEmpty = "E:";
@@ -387,48 +677,53 @@ private:
         if (const auto it = pathIdentityCache_.find(rawStr); it != pathIdentityCache_.end()) {
             return it->second;
         }
-        const auto res = resolvePath(rawPath);
+        bool ambig = false;
+        const auto res = resolvePath(rawPath, ambig);
         std::string idKey;
-#ifndef _WIN32
-        struct stat st{};
-        if (::stat(res.c_str(), &st) == 0) {
-            idKey = "I:" + std::to_string(static_cast<unsigned long long>(st.st_dev)) +
-                    ":" + std::to_string(static_cast<unsigned long long>(st.st_ino));
-        } else {
+        if (!ambig) {
+            if (const auto phys = queryPhysicalId(res)) {
+                idKey = *phys;
+            }
+        }
+        if (idKey.empty()) {
             idKey = "P:" + core::pathToGenericUtf8(res);
         }
-#else
-        if (const auto winId = win32PhysicalFileId(res)) {
-            idKey = *winId;
-        } else {
-            // Never blindly lowercase unverified/non-existent paths (prevents false merge / missed findings)
-            idKey = "P:" + core::pathToGenericUtf8(res);
-        }
-#endif
         return pathIdentityCache_.emplace(rawStr, std::move(idKey)).first->second;
     }
 
-    DedupKey makeKey(std::string_view ruleId, std::size_t line, const std::filesystem::path& file) {
+    DedupKey makeKey(std::string_view ruleId, std::size_t line,
+                     const std::filesystem::path& file, bool unverified) {
+        if (unverified) {
+            return DedupKey{std::string(ruleId), line, "U:" + core::pathToGenericUtf8(file)};
+        }
         return DedupKey{std::string(ruleId), line, canonicalIdentityKey(file)};
     }
 
+    bool strictIdentityVerification_{false};
     std::vector<std::filesystem::path> baseDirs_;
+    std::unordered_map<std::string, KnownFileInfo> knownByPhysId_;
+    std::unordered_map<std::string, PathAttribution> attributionCache_;
     std::unordered_map<std::string, std::string> pathIdentityCache_;
     std::unordered_set<DedupKey, DedupKeyHash> seenKeys_;
+    std::unordered_set<std::string> unverifiedSeen_;
+    std::vector<std::string> unverifiedSrcPaths_;
 };
 
 bool addNetlistViolation(AnalysisResult& result, const AnalysisOptions& options,
                          std::string_view gjbClauseId, std::string_view genericRuleId,
                          Severity fallbackSeverity, const std::string& message,
                          const std::string& description, const std::string& recommendation,
-                         const ParsedSrcLoc& loc, const std::string& moduleName,
+                         const ParsedSrcLoc& rawLoc, const std::string& moduleName,
                          const std::string& signalName = {},
                          NetlistViolationDedupIndex* dedupIndex = nullptr) {
     const bool useGjb10157 = (options.standardId == "GJB10157-2021");
     const std::string ruleId = useGjb10157 ? std::string(gjbClauseId) : std::string(genericRuleId);
     if (ruleId.empty() || isDisabledRule(options, ruleId)) return false;
+    ParsedSrcLoc loc = rawLoc;
+    bool unverified = false;
     if (dedupIndex) {
-        if (dedupIndex->containsOrInsert(ruleId, loc.line, loc.file)) return false;
+        unverified = !dedupIndex->attributeYosysLocation(loc);
+        if (dedupIndex->containsOrInsert(ruleId, loc.line, loc.file, unverified)) return false;
     } else if (hasDuplicateViolation(result, options, ruleId, loc.file, loc.line)) {
         return false;
     }
@@ -496,7 +791,12 @@ std::optional<std::filesystem::path> currentExecutableDir() {
 std::optional<std::filesystem::path>
 findYosysExecutable(const std::optional<std::filesystem::path>& hint) {
     try {
-        if (hint && !hint->empty() && isExecutableFile(*hint)) return *hint;
+        // M3-B02: If caller explicitly specified --yosys-path, honor it strictly;
+        // do NOT silently fall back to bundled Yosys when the explicit path is missing!
+        if (hint && !hint->empty()) {
+            if (isExecutableFile(*hint)) return *hint;
+            return std::nullopt;
+        }
 
         // 1. Always prefer the built-in bundled Yosys inside the application package first.
         if (const auto exeDir = currentExecutableDir()) {
@@ -592,9 +892,13 @@ findYosysExecutable(const std::optional<std::filesystem::path>& hint) {
     return std::nullopt;
 }
 
-YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
-                                    const AnalysisOptions& options,
-                                    AnalysisResult& result) {
+namespace {
+
+YosysBackendReport analyzeRtlilJsonImpl(std::string_view rtlilJson,
+                                        const AnalysisOptions& options,
+                                        AnalysisResult& result,
+                                        const std::vector<std::filesystem::path>& extraKnownFiles,
+                                        bool strictIdentityVerification) {
     YosysBackendReport report;
     report.available = true;
     report.jsonBytes = rtlilJson.size();
@@ -605,6 +909,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     if (!raw) {
         report.parseStatus = "failed";
         report.analysisStatus = "not_run";
+        report.failureCode = "yosys_invalid_json";
         report.statusMessage = "RTLIL JSON 解析失败";
         return report;
     }
@@ -613,6 +918,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     if (raw->executed == 0) {
         report.parseStatus = "failed";
         report.analysisStatus = "not_run";
+        report.failureCode = "yosys_invalid_json";
         report.statusMessage = (raw->error && raw->error[0] != '\0')
             ? std::string(raw->error)
             : "RTLIL JSON 解析失败";
@@ -630,6 +936,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     if (report.modulesElaborated == 0 && report.blackboxModules == 0 && hasVerilogModulesInResult) {
         report.executed = false;
         report.analysisStatus = "failed";
+        report.failureCode = "yosys_empty_netlist";
         report.statusMessage = "RTLIL 网表异常：输入包含可综合模块，但细化网表 modules 为空（已保留内置 C++20 静态结果）";
         return report;
     }
@@ -638,8 +945,8 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     report.analysisStatus = "ok";
 
     std::size_t added = 0;
+    NetlistViolationDedupIndex dedupIndex(result, options, extraKnownFiles, strictIdentityVerification);
     if (raw->findings && raw->findings_len > 0) {
-        NetlistViolationDedupIndex dedupIndex(result, options);
         for (std::size_t i = 0; i < raw->findings_len; ++i) {
             const auto& f = raw->findings[i];
             ParsedSrcLoc loc;
@@ -664,10 +971,20 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
         }
     }
     report.netlistFindingsAdded = added;
-    report.statusMessage = "RTLIL 综合细化校验完成：细化模块 " +
-        std::to_string(report.modulesElaborated) + " 个，黑盒 " +
-        std::to_string(report.blackboxModules) + " 个，补充检出 " +
-        std::to_string(added) + " 项网表级问题";
+    if (dedupIndex.hasUnverifiedSrc()) {
+        report.srcIdentityUnverified = true;
+        report.unverifiedSrcPaths = dedupIndex.unverifiedSrcPaths();
+        report.analysisStatus = "partial";
+        report.failureCode = "yosys_src_identity_unverified";
+        report.statusMessage = "RTLIL 细化校验完成，但存在 " +
+            std::to_string(report.unverifiedSrcPaths.size()) +
+            " 个无法验证物理归属的源文件路径（已保留诊断并标记为部分完成）";
+    } else {
+        report.statusMessage = "RTLIL 综合细化校验完成：细化模块 " +
+            std::to_string(report.modulesElaborated) + " 个，黑盒 " +
+            std::to_string(report.blackboxModules) + " 个，补充检出 " +
+            std::to_string(added) + " 项网表级问题";
+    }
     return report;
 #else
     using Clock = std::chrono::steady_clock;
@@ -683,6 +1000,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     if (!rootOpt || !rootOpt->isObject()) {
         report.parseStatus = "failed";
         report.analysisStatus = "not_run";
+        report.failureCode = "yosys_invalid_json";
         report.statusMessage = parsedRes.error.empty()
             ? "RTLIL JSON 解析失败"
             : ("RTLIL JSON 解析失败：" + parsedRes.error);
@@ -693,6 +1011,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     if (!modulesObj) {
         report.parseStatus = "failed";
         report.analysisStatus = "not_run";
+        report.failureCode = "yosys_invalid_json";
         report.statusMessage = "RTLIL JSON 缺少 modules 节点";
         return report;
     }
@@ -729,7 +1048,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     };
 
     std::size_t added = 0;
-    NetlistViolationDedupIndex dedupIndex(result, options);
+    NetlistViolationDedupIndex dedupIndex(result, options, extraKnownFiles, strictIdentityVerification);
     for (const auto& [modName, modVal] : *modulesObj) {
         if (!modVal.isObject()) continue;
         const auto* modAttrs = modVal.field("attributes");
@@ -1048,20 +1367,39 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     if (report.modulesElaborated == 0 && report.blackboxModules == 0 && hasVerilogModulesInResult) {
         report.executed = false;
         report.analysisStatus = "failed";
+        report.failureCode = "yosys_empty_netlist";
         report.netlistMs = elapsedMs(tNetlistStart, Clock::now());
         report.statusMessage = "RTLIL 网表异常：输入包含可综合模块，但细化网表 modules 为空（已保留内置 C++20 静态结果）";
         return report;
     }
 
-    report.analysisStatus = "ok";
     report.netlistFindingsAdded = added;
     report.netlistMs = elapsedMs(tNetlistStart, Clock::now());
-    report.statusMessage = "RTLIL 综合细化校验完成：细化模块 " +
-        std::to_string(report.modulesElaborated) + " 个，黑盒 " +
-        std::to_string(report.blackboxModules) + " 个，补充检出 " +
-        std::to_string(added) + " 项网表级问题";
+    if (dedupIndex.hasUnverifiedSrc()) {
+        report.srcIdentityUnverified = true;
+        report.unverifiedSrcPaths = dedupIndex.unverifiedSrcPaths();
+        report.analysisStatus = "partial";
+        report.failureCode = "yosys_src_identity_unverified";
+        report.statusMessage = "RTLIL 细化校验完成，但存在 " +
+            std::to_string(report.unverifiedSrcPaths.size()) +
+            " 个无法验证物理归属的源文件路径（已保留诊断并标记为部分完成）";
+    } else {
+        report.analysisStatus = "ok";
+        report.statusMessage = "RTLIL 综合细化校验完成：细化模块 " +
+            std::to_string(report.modulesElaborated) + " 个，黑盒 " +
+            std::to_string(report.blackboxModules) + " 个，补充检出 " +
+            std::to_string(added) + " 项网表级问题";
+    }
     return report;
 #endif
+}
+
+} // namespace
+
+YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
+                                    const AnalysisOptions& options,
+                                    AnalysisResult& result) {
+    return analyzeRtlilJsonImpl(rtlilJson, options, result, {}, false);
 }
 
 namespace {
@@ -1304,12 +1642,37 @@ bool writePrivateFile0600(const std::filesystem::path& path, std::string_view co
 }
 
 // Execute external Yosys directly without invoking a shell (no std::system / sh / cmd.exe).
+// M3-B02: Enforces shared monotonic deadline (`deadline`) and cooperative cancel (`cancelToken`),
+// managing the entire process tree via Windows Job Object (KILL_ON_JOB_CLOSE) or POSIX process group
+// (`setpgid(0, 0)` + `kill(-pid, SIGTERM/SIGKILL)`) so no orphan descendants survive timeout/cancel.
 bool runProcessNoShell(const std::filesystem::path& exe,
                        const std::vector<std::string>& args,
                        const std::filesystem::path& logPath,
                        int& exitCodeOut,
-                       std::string& errOut) {
+                       std::string& errOut,
+                       const std::optional<std::chrono::steady_clock::time_point>& deadline = std::nullopt,
+                       const std::shared_ptr<std::atomic<bool>>& cancelToken = nullptr,
+                       bool* timedOutOut = nullptr,
+                       bool* cancelledOut = nullptr) {
     exitCodeOut = -1;
+    if (timedOutOut) *timedOutOut = false;
+    if (cancelledOut) *cancelledOut = false;
+    auto isCancelledNow = [&]() noexcept {
+        return cancelToken && cancelToken->load(std::memory_order_acquire);
+    };
+    auto isTimedOutNow = [&]() noexcept {
+        return deadline.has_value() && std::chrono::steady_clock::now() >= *deadline;
+    };
+    if (isCancelledNow()) {
+        if (cancelledOut) *cancelledOut = true;
+        errOut = "Yosys 执行在启动前已响应取消";
+        return false;
+    }
+    if (isTimedOutNow()) {
+        if (timedOutOut) *timedOutOut = true;
+        errOut = "Yosys 执行预算已耗尽（超时）";
+        return false;
+    }
 #ifdef _WIN32
     auto quoteWinArg = [](const std::string& a) {
         std::string q = "\"";
@@ -1348,6 +1711,14 @@ bool runProcessNoShell(const std::filesystem::path& exe,
         errOut = "创建 Yosys 日志文件失败";
         return false;
     }
+
+    HANDLE hJob = ::CreateJobObjectW(nullptr, nullptr);
+    if (hJob != nullptr) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        ::SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
+
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
@@ -1355,18 +1726,56 @@ bool runProcessNoShell(const std::filesystem::path& exe,
     si.hStdError = hLog;
     si.hStdInput = INVALID_HANDLE_VALUE;
     PROCESS_INFORMATION pi{};
+    const DWORD createFlags = CREATE_NO_WINDOW | (hJob ? CREATE_SUSPENDED : 0);
     const BOOL ok = CreateProcessW(exe.wstring().c_str(), cmdBuf.data(), nullptr, nullptr, TRUE,
-                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+                                   createFlags, nullptr, nullptr, &si, &pi);
     CloseHandle(hLog);
     if (!ok) {
+        if (hJob) ::CloseHandle(hJob);
         errOut = "CreateProcessW 启动 Yosys 失败";
         return false;
     }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    if (GetExitCodeProcess(pi.hProcess, &code)) exitCodeOut = static_cast<int>(code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+
+    bool assignedJob = false;
+    if (hJob) {
+        assignedJob = (::AssignProcessToJobObject(hJob, pi.hProcess) != FALSE);
+        ::ResumeThread(pi.hThread);
+    }
+
+    auto terminateTree = [&](UINT code) {
+        if (assignedJob && hJob) {
+            ::TerminateJobObject(hJob, code);
+        } else {
+            ::TerminateProcess(pi.hProcess, code);
+        }
+        ::WaitForSingleObject(pi.hProcess, 5000);
+    };
+
+    for (;;) {
+        const DWORD waitRes = ::WaitForSingleObject(pi.hProcess, 25);
+        if (waitRes == WAIT_OBJECT_0) {
+            DWORD code = 1;
+            if (::GetExitCodeProcess(pi.hProcess, &code)) exitCodeOut = static_cast<int>(code);
+            break;
+        }
+        if (isCancelledNow()) {
+            if (cancelledOut) *cancelledOut = true;
+            terminateTree(130);
+            exitCodeOut = 130;
+            errOut = "Yosys 细化分析已被用户取消并终止进程树";
+            break;
+        }
+        if (isTimedOutNow()) {
+            if (timedOutOut) *timedOutOut = true;
+            terminateTree(124);
+            exitCodeOut = 124;
+            errOut = "Yosys 细化分析超时并已终止进程树";
+            break;
+        }
+    }
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    if (hJob) ::CloseHandle(hJob);
     return true;
 #else
     const std::string exeStr = core::pathToUtf8(exe);
@@ -1385,6 +1794,8 @@ bool runProcessNoShell(const std::filesystem::path& exe,
         return false;
     }
     if (pid == 0) {
+        // Isolate child into its own process group so timeout/cancel terminates entire process tree.
+        ::setpgid(0, 0);
         ::umask(0077);
         const int devNull = ::open("/dev/null", O_RDONLY);
         if (devNull >= 0) {
@@ -1401,19 +1812,67 @@ bool runProcessNoShell(const std::filesystem::path& exe,
         _exit(127);
     }
 
+    // Best-effort parent-side setpgid to avoid race before child executes setpgid(0, 0).
+    (void)::setpgid(pid, pid);
+
+    auto killProcessGroupAndReap = [&](int& statusOut) {
+        ::kill(-pid, SIGTERM);
+        const auto graceEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        bool reaped = false;
+        while (std::chrono::steady_clock::now() < graceEnd) {
+            const pid_t w = ::waitpid(pid, &statusOut, WNOHANG);
+            if (w == pid || (w < 0 && errno == ECHILD)) {
+                reaped = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        // Always SIGKILL the entire process group to ensure any grandchildren also exit.
+        ::kill(-pid, SIGKILL);
+        if (!reaped) {
+            pid_t w = -1;
+            do {
+                w = ::waitpid(pid, &statusOut, 0);
+            } while (w < 0 && errno == EINTR);
+        }
+        // Brief wait for grandchildren in the process group to dissipate.
+        const auto drainEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        while (::kill(-pid, 0) == 0 && std::chrono::steady_clock::now() < drainEnd) {
+            ::kill(-pid, SIGKILL);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+
     int status = 0;
-    pid_t waited = -1;
-    do {
-        waited = ::waitpid(pid, &status, 0);
-    } while (waited < 0 && errno == EINTR);
-    if (waited != pid) {
-        errOut = std::string("waitpid 等待 Yosys 失败: ") + std::strerror(errno);
-        return false;
+    for (;;) {
+        const pid_t w = ::waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            if (WIFEXITED(status)) exitCodeOut = WEXITSTATUS(status);
+            else if (WIFSIGNALED(status)) exitCodeOut = 128 + WTERMSIG(status);
+            else exitCodeOut = 1;
+            return true;
+        }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            errOut = std::string("waitpid 等待 Yosys 失败: ") + std::strerror(errno);
+            return false;
+        }
+        if (isCancelledNow()) {
+            if (cancelledOut) *cancelledOut = true;
+            killProcessGroupAndReap(status);
+            exitCodeOut = 130;
+            errOut = "Yosys 细化分析已被用户取消并终止进程组";
+            return true;
+        }
+        if (isTimedOutNow()) {
+            if (timedOutOut) *timedOutOut = true;
+            killProcessGroupAndReap(status);
+            exitCodeOut = 124;
+            errOut = "Yosys 细化分析超时并已终止进程组";
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    if (WIFEXITED(status)) exitCodeOut = WEXITSTATUS(status);
-    else if (WIFSIGNALED(status)) exitCodeOut = 128 + WTERMSIG(status);
-    else exitCodeOut = 1;
-    return true;
 #endif
 }
 
@@ -2592,7 +3051,19 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
     report.cacheTelemetry.outcome = l2Requested ? "bypassed" : "disabled";
 
     const auto exe = findYosysExecutable(options.yosysPath);
+    if (options.isCancelled()) {
+        report.cancelled = true;
+        report.failureCode = "yosys_cancelled";
+        report.statusMessage = "Yosys 细化分析已被用户取消";
+        if (l2Requested) {
+            report.cacheTelemetry.outcome = "cancelled";
+            report.cacheTelemetry.reason = "cancelled_before_yosys";
+        }
+        return report;
+    }
+
     if (!exe) {
+        report.failureCode = "yosys_missing";
         report.statusMessage = "未检测到本机 Yosys / yowasp-yosys，已自动使用纯 C++20 内置静态引擎完成分析";
         if (l2Requested) {
             report.cacheTelemetry.outcome = "synthesis_failed";
@@ -2726,7 +3197,9 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         const std::size_t savedViolations = result.violations.size();
         const std::string_view payloadView(
             reinterpret_cast<const char*>(hit.payload_ptr), hit.payload_len);
-        auto analyzed = analyzeRtlilJson(payloadView, options, result);
+        std::vector<std::filesystem::path> knownFiles = verilogFiles;
+        for (const auto& [_, openP] : preDisc.depEntries) knownFiles.push_back(openP);
+        auto analyzed = analyzeRtlilJsonImpl(payloadView, options, result, knownFiles, true);
         if (!analyzed.executed ||
             (analyzed.modulesElaborated == 0 && analyzed.blackboxModules == 0 && hasSynthesizableVerilogModule)) {
             // Discard any intermediate findings added during failed cache branch!
@@ -3079,6 +3552,8 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
 
     int rc = -1;
     std::string execErr;
+    bool timedOut = false;
+    bool cancelled = false;
     bool usedDepE = false;
     std::vector<std::string> yosysArgs;
     if (l2Active) {
@@ -3087,17 +3562,24 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
     } else {
         yosysArgs = {"-q", "-c", core::pathToUtf8(tclScriptPath)};
     }
+    // M3-B Decision 1: Primary and fallback executions share ONE monotonic clock budget;
+    // timeout or cancellation forbids retry!
+    std::optional<Clock::time_point> sharedDeadline;
+    if (options.yosysTimeoutMs > 0) {
+        sharedDeadline = Clock::now() + std::chrono::milliseconds(options.yosysTimeoutMs);
+    }
     const auto tProcStart = Clock::now();
-    const bool launched = runProcessNoShell(*exe, yosysArgs, logPath, rc, execErr);
+    const bool launched = runProcessNoShell(
+        *exe, yosysArgs, logPath, rc, execErr, sharedDeadline, options.cancelToken, &timedOut, &cancelled);
     double processMs = elapsedMs(tProcStart, Clock::now());
     if (launched) {
         cacheTel.synthesisSpawns += 1;
     }
 
     // Safe fallback if Yosys binary was built without Tcl (-c): ONLY allow verified plain-ASCII args;
-    // reject any special characters cleanly rather than risking unsafe script concatenation.
+    // NEVER retry after timeout or cancellation, and share the exact same monotonic deadline!
     bool fellBackNoTcl = false;
-    if (launched && rc != 0 && logIndicatesNoTclSupport(logPath)) {
+    if (!timedOut && !cancelled && launched && rc != 0 && logIndicatesNoTclSupport(logPath)) {
         fellBackNoTcl = true;
         bool allSafeNoTcl = isStrictlySafeNoTclToken(core::pathToGenericUtf8(jsonPath));
         for (const auto& inc : options.includeDirectories) {
@@ -3116,6 +3598,7 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
             report.prepareMs = prepareMs;
             report.processMs = processMs;
             report.processSpawned = launched;
+            report.failureCode = "yosys_no_tcl_rejected";
             report.cleanupMs = tempDir.cleanup();
             report.statusMessage = "Yosys 未启用 Tcl 支持（-c 不可用），无法安全传递含特殊字符的参数（已保留内置 C++20 静态结果）";
             report.cacheTelemetry = cacheTel;
@@ -3137,7 +3620,8 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         std::string fbWriteErr;
         if (writePrivateFile0600(ysFallbackPath, ys.str(), fbWriteErr)) {
             const auto tFbStart = Clock::now();
-            if (runProcessNoShell(*exe, {"-q", "-s", core::pathToUtf8(ysFallbackPath)}, logPath, rc, execErr)) {
+            if (runProcessNoShell(*exe, {"-q", "-s", core::pathToUtf8(ysFallbackPath)}, logPath, rc, execErr,
+                                  sharedDeadline, options.cancelToken, &timedOut, &cancelled)) {
                 cacheTel.synthesisSpawns += 1;
             }
             processMs += elapsedMs(tFbStart, Clock::now());
@@ -3148,7 +3632,7 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
     const auto tReadStart = Clock::now();
     std::string jsonText;
     std::error_code ec;
-    if (launched && rc == 0 &&
+    if (!timedOut && !cancelled && launched && rc == 0 &&
         std::filesystem::is_regular_file(jsonPath, ec) && !ec &&
         !std::filesystem::is_symlink(jsonPath, ec)) {
         std::ifstream jf(jsonPath, std::ios::binary | std::ios::ate);
@@ -3167,13 +3651,13 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
 #if defined(FPGA_HAS_RUST_KERNEL)
     std::vector<std::filesystem::path> eDeps;
     bool depEParsed = false;
-    if (l2Active && usedDepE && launched && rc == 0 && !jsonText.empty()) {
+    if (!timedOut && !cancelled && l2Active && usedDepE && launched && rc == 0 && !jsonText.empty()) {
         depEParsed = parseYosysMakefileDeps(depsPath, realCwd, tempDir.path(), eDeps);
     }
 #endif
 
     std::string yosysErrDetail;
-    if (!launched) {
+    if (cancelled || timedOut || !launched) {
         yosysErrDetail = execErr;
     } else if (rc != 0 || jsonText.empty()) {
         yosysErrDetail = extractFirstYosysError(logPath);
@@ -3181,7 +3665,7 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
 
     const double cleanupMs = tempDir.cleanup();
 
-    if (!launched || rc != 0 || jsonText.empty()) {
+    if (cancelled || timedOut || !launched || rc != 0 || jsonText.empty()) {
         report.prepareMs = prepareMs;
         report.processMs = processMs;
         report.readJsonMs = readJsonMs;
@@ -3190,19 +3674,44 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         report.netlistSource = "none";
         report.parseStatus = "not_run";
         report.analysisStatus = "not_run";
-        report.statusMessage = yosysErrDetail.empty()
-            ? "Yosys 细化未生成有效 RTLIL 网表（已保留内置 C++20 引擎完整结果）"
-            : ("Yosys 细化失败：" + yosysErrDetail + "（已保留内置 C++20 引擎完整结果）");
+        report.timedOut = timedOut;
+        report.cancelled = cancelled;
+        if (cancelled) {
+            report.failureCode = "yosys_cancelled";
+            report.statusMessage = "Yosys 细化分析已被用户取消并终止进程树";
+        } else if (timedOut) {
+            report.failureCode = "yosys_timeout";
+            report.statusMessage = "Yosys 细化分析超时（上限 " +
+                std::to_string(options.yosysTimeoutMs) + " ms）并已终止进程树";
+        } else if (!launched) {
+            report.failureCode = "yosys_launch_failed";
+            report.statusMessage = yosysErrDetail.empty()
+                ? "Yosys 启动失败（已保留内置 C++20 引擎完整结果）"
+                : ("Yosys 启动失败：" + yosysErrDetail);
+        } else if (rc != 0) {
+            report.failureCode = "yosys_nonzero_exit";
+            report.statusMessage = yosysErrDetail.empty()
+                ? ("Yosys 细化进程返回非零退出码 " + std::to_string(rc))
+                : ("Yosys 细化失败：" + yosysErrDetail);
+        } else {
+            report.failureCode = "yosys_empty_json";
+            report.statusMessage = "Yosys 返回退出码 0 但未生成非空 RTLIL JSON 网表";
+        }
         report.cacheTelemetry = cacheTel;
         if (l2Requested) {
-            report.cacheTelemetry.outcome = "synthesis_failed";
-            report.cacheTelemetry.reason = yosysErrDetail.empty() ? "yosys_empty_or_failed" : "yosys_elaboration_failed";
+            report.cacheTelemetry.outcome = cancelled ? "cancelled" : "synthesis_failed";
+            report.cacheTelemetry.reason = report.failureCode;
         }
         return report;
     }
 
-    // M0.5-04 / M05-R04 / M1-03: Validate-before-commit — parse & analyze BEFORE committing anything!
-    auto analyzed = analyzeRtlilJson(jsonText, options, result);
+    // M0.5-04 / M05-R04 / M1-03 / M3-B00: Validate-before-commit with strict physical source attribution!
+    std::vector<std::filesystem::path> knownFiles = verilogFiles;
+#if defined(FPGA_HAS_RUST_KERNEL)
+    for (const auto& [_, openP] : preDisc.depEntries) knownFiles.push_back(openP);
+    for (const auto& ed : eDeps) knownFiles.push_back(ed);
+#endif
+    auto analyzed = analyzeRtlilJsonImpl(jsonText, options, result, knownFiles, true);
     analyzed.executablePath = report.executablePath;
     analyzed.prepareMs = prepareMs;
     analyzed.processMs = processMs;
@@ -3215,6 +3724,7 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         analyzed.cacheHit = false;
         if (hasSynthesizableVerilogModule) {
             analyzed.analysisStatus = "failed";
+            analyzed.failureCode = "yosys_empty_netlist";
             analyzed.statusMessage = "RTLIL 网表异常：输入包含可综合模块，但细化网表 modules 为空（已保留内置 C++20 静态结果）";
         } else {
             analyzed.skipped = true;
@@ -3230,14 +3740,19 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         analyzed.cacheTelemetry = cacheTel;
         if (l2Requested) {
             analyzed.cacheTelemetry.outcome = analyzed.skipped ? "bypassed" : "synthesis_failed";
-            analyzed.cacheTelemetry.reason = analyzed.skipped ? "empty_verilog_skipped" : "netlist_validation_failed";
+            analyzed.cacheTelemetry.reason = analyzed.skipped ? "empty_verilog_skipped"
+                : (analyzed.failureCode.empty() ? "netlist_validation_failed" : analyzed.failureCode);
         }
         return analyzed;
     }
 
 #if defined(FPGA_HAS_RUST_KERNEL)
     if (l2Active) {
-        if (!usedDepE || !depEParsed || fellBackNoTcl) {
+        if (analyzed.srcIdentityUnverified) {
+            // M3-B00 & M3-B04: Never commit an entry whose source path attribution could not be verified!
+            cacheTel.outcome = "bypassed";
+            cacheTel.reason = "yosys_src_identity_unverified";
+        } else if (!usedDepE || !depEParsed || fellBackNoTcl) {
             cacheTel.outcome = "bypassed";
             cacheTel.reason = "dep_e_unavailable";
         } else {

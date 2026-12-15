@@ -29,6 +29,7 @@ add_library(fpga_core STATIC
     src/analysis/analyzer.cpp
     src/analysis/auto_fixer.cpp
     src/analysis/baseline.cpp
+    src/analysis/completeness.cpp
     src/analysis/line_statistics.cpp
     src/analysis/software_metrics.cpp
     src/analysis/report_diff.cpp
@@ -47,6 +48,7 @@ add_library(fpga_core STATIC
     src/core/application_info.cpp
     src/core/mini_json.cpp
     src/core/project.cpp
+    src/core/safe_file_io.cpp
     src/database/design_database.cpp
     src/parser/design_parser.cpp
     src/parser/preprocessor.cpp

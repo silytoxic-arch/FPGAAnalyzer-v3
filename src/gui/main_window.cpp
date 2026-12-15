@@ -12,6 +12,7 @@
 #include "analysis/waiver_store.h"
 #include "analysis/yosys_backend.h"
 #include "core/application_info.h"
+#include "core/safe_file_io.h"
 #include "project/config_file.h"
 #include "project/eda_project_importer.h"
 #include "project/file_list.h"
@@ -21,6 +22,7 @@
 #include <QAction>
 #include <QBrush>
 #include <QClipboard>
+#include <QCloseEvent>
 #include <QColor>
 #include <QComboBox>
 #include <QDesktopServices>
@@ -338,10 +340,13 @@ QStringList splitListField(const QString& text, bool splitSpaces) {
 
 analysis::AnalysisResult analyzeProject(const QString& projectPath, const QStringList& sourcePaths,
                                        const QString& standardId,
-                                       const GuiProjectOverrides& overrides) {
+                                       const GuiProjectOverrides& overrides,
+                                       const std::shared_ptr<std::atomic<bool>>& cancelToken = nullptr) {
     const auto root = filesystemPath(projectPath);
     analysis::AnalysisOptions options;
     options.standardId = standardId.toStdString();
+    options.cancelToken = cancelToken;
+    options.projectRoot = root;
     std::optional<std::filesystem::path> baselinePath;
     std::vector<std::filesystem::path> fileListInputs;
     const auto configPath = root / ".fpga-lint.conf";
@@ -355,6 +360,8 @@ analysis::AnalysisResult analyzeProject(const QString& projectPath, const QStrin
         }
         options = std::move(loaded.config.analysis);
         options.standardId = standardId.toStdString();
+        options.cancelToken = cancelToken;
+        options.projectRoot = root;
         baselinePath = std::move(loaded.config.baseline);
         for (const auto& fileList : loaded.config.fileLists) {
             auto list = project::loadFileList(fileList);
@@ -444,6 +451,7 @@ analysis::AnalysisResult analyzeProject(const QString& projectPath, const QStrin
         if (!fileListInputs.empty()) inputs = std::move(fileListInputs);
         else inputs.push_back(root); // Legacy directory/CLI startup compatibility.
     }
+    const auto optionsCopy = options;
     auto result = analysis::Analyzer(std::move(options)).analyzePaths(inputs);
     if (baselinePath) {
         auto baseline = analysis::loadBaseline(*baselinePath);
@@ -453,16 +461,28 @@ analysis::AnalysisResult analyzeProject(const QString& projectPath, const QStrin
             analysis::applyBaseline(result, baseline.entries);
         }
     }
+    result.completeness = analysis::reduceAnalysisCompleteness(result, optionsCopy);
     return result;
 }
 
 } // namespace
 
 MainWindow::~MainWindow() {
-    disconnect(&analysisWatcher_, nullptr, this, nullptr);
-    if (analysisWatcher_.isRunning()) {
-        analysisWatcher_.waitForFinished();
+    closing_ = true;
+    cancelAllInflightTasks();
+    for (auto& [tok, fut] : inflightTasks_) {
+        if (tok) tok->store(true, std::memory_order_release);
+        if (fut.isRunning()) {
+            fut.waitForFinished();
+        }
     }
+    inflightTasks_.clear();
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    closing_ = true;
+    cancelAllInflightTasks();
+    QMainWindow::closeEvent(event);
 }
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
@@ -596,6 +616,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     analyzeAction_->setObjectName("runAnalysisAction");
     analyzeAction_->setEnabled(false);
     analyzeAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+R")));
+    cancelAction_ = analysisMenu->addAction(tr("停止分析(&S)"));
+    cancelAction_->setObjectName("cancelAnalysisAction");
+    cancelAction_->setEnabled(false);
+    cancelAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+.")));
     ruleTreeAction_ = analysisMenu->addAction(tr("可视化规则树配置…"));
     ruleTreeAction_->setObjectName("ruleTreeAction");
     ruleTreeAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+R")));
@@ -693,6 +717,16 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     });
     connect(runBtn, &QPushButton::clicked, analyzeAction_, &QAction::trigger);
     tbLay->addWidget(runBtn);
+
+    auto* cancelBtn = new QPushButton(tr("停止"), edaToolbar);
+    cancelBtn->setObjectName("cancelAnalysisButton");
+    cancelBtn->setToolTip(tr("取消当前正在运行的静态与 RTLIL 分析任务"));
+    cancelBtn->setEnabled(false);
+    connect(cancelAction_, &QAction::changed, cancelBtn, [this, cancelBtn] {
+        cancelBtn->setEnabled(cancelAction_->isEnabled());
+    });
+    connect(cancelBtn, &QPushButton::clicked, cancelAction_, &QAction::trigger);
+    tbLay->addWidget(cancelBtn);
 
     auto* sep1 = new QFrame(edaToolbar);
     sep1->setFrameShape(QFrame::VLine);
@@ -1532,8 +1566,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     problemsTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(problemsTable_, &QWidget::customContextMenuRequested, this, &MainWindow::showProblemContextMenu);
     connect(standardSelector_, &QComboBox::currentIndexChanged, this, [this] {
-        if (!projectPath_.isEmpty() && !analysisWatcher_.isRunning()) runAnalysis();
+        if (!projectPath_.isEmpty() && !analysisRunning_) runAnalysis();
     });
+    connect(cancelAction_, &QAction::triggered, this, &MainWindow::cancelAnalysis);
     connect(exportDescriptionsAction_, &QAction::triggered, this, [this] { exportReport("docx"); });
     connect(problemsTable_, &QTableWidget::itemChanged,this,[this]{updateCheckedProblems();});
     connect(exportHtmlAction_, &QAction::triggered, this, [this] { exportReport("html"); });
@@ -1552,8 +1587,6 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             tr("FPGA HDL Static Analyzer %1\n支持多语言 HDL 代码检查、RTL 风险检查、设计层次分析和报告导出。")
                 .arg(version));
     });
-    connect(&analysisWatcher_, &QFutureWatcher<analysis::AnalysisResult>::finished,
-            this, &MainWindow::analysisFinished);
     connect(problemsTable_, &QTableWidget::cellActivated,
             this, [this](int row, int) { showViolation(row); });
     connect(problemsTable_, &QTableWidget::cellClicked,
@@ -1628,7 +1661,7 @@ void MainWindow::showAnalysisSettings() {
     layout->setSpacing(7);
 
     auto* label=new QLabel(tr("规则集"),formContainer);label->setObjectName("caption");layout->addWidget(label);
-    auto* choice=new RuleSetComboBox(formContainer);choice->setObjectName("dialogStandardSelector");choice->setDark(palette().color(QPalette::Window).lightness()<128);choice->setCurrentIndex(standardSelector_->currentIndex());choice->setEnabled(!analysisWatcher_.isRunning());layout->addWidget(choice);label->setBuddy(choice);
+    auto* choice=new RuleSetComboBox(formContainer);choice->setObjectName("dialogStandardSelector");choice->setDark(palette().color(QPalette::Window).lightness()<128);choice->setCurrentIndex(standardSelector_->currentIndex());choice->setEnabled(!analysisRunning_);layout->addWidget(choice);label->setBuddy(choice);
 
     const auto addLineField = [&](const QString& title, const char* objectName,
                                   const QString& placeholder, const QString& current) {
@@ -1638,7 +1671,7 @@ void MainWindow::showAnalysisSettings() {
         auto* edit = new QLineEdit(current, formContainer);
         edit->setObjectName(objectName);
         edit->setPlaceholderText(placeholder);
-        edit->setEnabled(!analysisWatcher_.isRunning());
+        edit->setEnabled(!analysisRunning_);
         layout->addWidget(edit);
         fieldLabel->setBuddy(edit);
         return edit;
@@ -1671,7 +1704,7 @@ void MainWindow::showAnalysisSettings() {
     fsmBox->addItem(tr("面积优先"), static_cast<int>(analysis::FsmOptimizationPriority::Area));
     fsmBox->addItem(tr("速度优先"), static_cast<int>(analysis::FsmOptimizationPriority::Speed));
     fsmBox->setCurrentIndex(std::max(0, fsmBox->findData(static_cast<int>(projectOverrides_.fsmPriority))));
-    fsmBox->setEnabled(!analysisWatcher_.isRunning());
+    fsmBox->setEnabled(!analysisRunning_);
     fsmCol->addWidget(fsmLabel);
     fsmCol->addWidget(fsmBox);
     policyRow->addLayout(fsmCol);
@@ -1686,7 +1719,7 @@ void MainWindow::showAnalysisSettings() {
     techBox->addItem(tr("SRAM"), static_cast<int>(analysis::FpgaTechnology::Sram));
     techBox->addItem(tr("非 SRAM"), static_cast<int>(analysis::FpgaTechnology::NonSram));
     techBox->setCurrentIndex(std::max(0, techBox->findData(static_cast<int>(projectOverrides_.fpgaTechnology))));
-    techBox->setEnabled(!analysisWatcher_.isRunning());
+    techBox->setEnabled(!analysisRunning_);
     techCol->addWidget(techLabel);
     techCol->addWidget(techBox);
     policyRow->addLayout(techCol);
@@ -1702,21 +1735,21 @@ void MainWindow::showAnalysisSettings() {
     initBox->addItem(tr("忽略"), 0);
     const int initVal = !projectOverrides_.acceptInitialBlocks ? -1 : (*projectOverrides_.acceptInitialBlocks ? 1 : 0);
     initBox->setCurrentIndex(std::max(0, initBox->findData(initVal)));
-    initBox->setEnabled(!analysisWatcher_.isRunning());
+    initBox->setEnabled(!analysisRunning_);
     initCol->addWidget(initLabel);
     initCol->addWidget(initBox);
     policyRow->addLayout(initCol);
     layout->addLayout(policyRow);
 
     auto* info=new QCheckBox(tr("显示建议及提示级问题"),formContainer);info->setObjectName("showInfoCheckbox");info->setChecked(showInfo_);layout->addWidget(info);
-    auto* mandatoryCheck=new QCheckBox(tr("仅强制要求（R 类）门禁检查 (--mandatory-only)"),formContainer);mandatoryCheck->setObjectName("mandatoryOnlyCheckbox");mandatoryCheck->setChecked(projectOverrides_.mandatoryOnly);mandatoryCheck->setEnabled(!analysisWatcher_.isRunning());layout->addWidget(mandatoryCheck);
-    auto* cacheCheck=new QCheckBox(tr("启用文件级增量分析缓存"),formContainer);cacheCheck->setObjectName("incrementalCacheCheckbox");cacheCheck->setChecked(projectOverrides_.enableIncrementalCache);cacheCheck->setEnabled(!analysisWatcher_.isRunning());layout->addWidget(cacheCheck);
+    auto* mandatoryCheck=new QCheckBox(tr("仅强制要求（R 类）门禁检查 (--mandatory-only)"),formContainer);mandatoryCheck->setObjectName("mandatoryOnlyCheckbox");mandatoryCheck->setChecked(projectOverrides_.mandatoryOnly);mandatoryCheck->setEnabled(!analysisRunning_);layout->addWidget(mandatoryCheck);
+    auto* cacheCheck=new QCheckBox(tr("启用文件级增量分析缓存"),formContainer);cacheCheck->setObjectName("incrementalCacheCheckbox");cacheCheck->setChecked(projectOverrides_.enableIncrementalCache);cacheCheck->setEnabled(!analysisRunning_);layout->addWidget(cacheCheck);
     auto* yosysCheck = new QCheckBox(
         tr("启用内置 RTLIL 综合细化校验（默认开启，精确校验锁存器/细化位宽/组合环路/多驱动）"),
         formContainer);
     yosysCheck->setObjectName("yosysBackendCheckbox");
     yosysCheck->setChecked(projectOverrides_.enableYosysBackend);
-    yosysCheck->setEnabled(!analysisWatcher_.isRunning());
+    yosysCheck->setEnabled(!analysisRunning_);
     layout->addWidget(yosysCheck);
     layout->addStretch();
     scrollArea->setWidget(formContainer);
@@ -1810,7 +1843,7 @@ void MainWindow::showAnalysisSettings() {
         const bool standardChanged = standardSelector_->currentIndex() != choice->currentIndex();
         standardSelector_->setCurrentIndex(choice->currentIndex());
         dialog->accept();
-        if (overridesChanged && !standardChanged && !projectPath_.isEmpty() && !analysisWatcher_.isRunning()) {
+        if (overridesChanged && !standardChanged && !projectPath_.isEmpty() && !analysisRunning_) {
             runAnalysis();
         }
     });
@@ -1872,12 +1905,73 @@ void MainWindow::openProject() {
     dialog->activateWindow();
 }
 
+void MainWindow::pruneFinishedTasks() {
+    std::erase_if(inflightTasks_, [](const auto& pair) {
+        return pair.second.isFinished();
+    });
+}
+
+void MainWindow::cancelAllInflightTasks() {
+    if (activeCancelToken_) {
+        activeCancelToken_->store(true, std::memory_order_release);
+    }
+    for (auto& [tok, _] : inflightTasks_) {
+        if (tok) tok->store(true, std::memory_order_release);
+    }
+    ++activeTaskId_;
+}
+
+bool MainWindow::canExportCurrentResult() const noexcept {
+    if (analysisRunning_ || !lastResult_.has_value()) return false;
+    const auto st = lastResult_->completeness.status;
+    return st != analysis::CompletenessStatus::Cancelled &&
+           st != analysis::CompletenessStatus::Failed;
+}
+
+bool MainWindow::canAutoFixCurrentResult() const noexcept {
+    return !analysisRunning_ && lastResult_.has_value() && lastResult_->completeness.complete;
+}
+
+void MainWindow::triggerAnalysis() {
+    runAnalysis();
+}
+
+void MainWindow::cancelAnalysis() {
+    if (!analysisRunning_) return;
+    if (activeCancelToken_) {
+        activeCancelToken_->store(true, std::memory_order_release);
+    }
+    ++activeTaskId_;
+    analysisRunning_ = false;
+
+    analysis::AnalysisResult cancelled;
+    cancelled.standardId = standardSelector_->currentData().toString().toStdString();
+    cancelled.projectRoot = filesystemPath(projectPath_);
+    cancelled.cancelled = true;
+    analysis::AnalysisOptions opts;
+    opts.standardId = cancelled.standardId;
+    opts.enableYosysBackend = projectOverrides_.enableYosysBackend;
+    cancelled.completeness = analysis::reduceAnalysisCompleteness(cancelled, opts);
+    lastResult_ = std::move(cancelled);
+
+    if (messagesLog_) {
+        messagesLog_->appendPlainText(tr("[分析取消] 已发出取消指令，当前任务终止，剩余产物不可作为最终放行结果。"));
+    }
+    updateCompletenessIndicator();
+    setAnalysisRunning(false);
+    statusBar()->showMessage(tr("⚪ 分析已取消（剩余产物非完整结果，已禁用导出与自动修复）"));
+}
+
 void MainWindow::openProjectPath(const QString& selected) {
     if (QFileInfo(selected).isFile()) {
         openSourceFiles({selected});
         return;
     }
-    if (analysisWatcher_.isRunning() || !QFileInfo(selected).isDir()) return;
+    if (!QFileInfo(selected).isDir()) return;
+    if (analysisRunning_) {
+        cancelAllInflightTasks();
+        analysisRunning_ = false;
+    }
     sourcePaths_.clear();
     projectPath_ = QDir(selected).absolutePath();
     projectName_->setText(QFileInfo(projectPath_).fileName());
@@ -1888,7 +1982,7 @@ void MainWindow::openProjectPath(const QString& selected) {
 }
 
 void MainWindow::openSourceFiles(const QStringList& paths) {
-    if (analysisWatcher_.isRunning() || paths.isEmpty()) return;
+    if (paths.isEmpty()) return;
     QStringList selected;
     for (const auto& path : paths) {
         const QFileInfo file(path);
@@ -1898,6 +1992,10 @@ void MainWindow::openSourceFiles(const QStringList& paths) {
             return;
         }
         selected.push_back(file.absoluteFilePath());
+    }
+    if (analysisRunning_) {
+        cancelAllInflightTasks();
+        analysisRunning_ = false;
     }
     selected.removeDuplicates();
     sourcePaths_ = selected;
@@ -1912,25 +2010,99 @@ void MainWindow::openSourceFiles(const QStringList& paths) {
 }
 
 void MainWindow::setAnalysisRunning(bool running) {
+    analysisRunning_ = running;
     standardSelector_->setEnabled(!running);
-    if(running)exportDescriptionsAction_->setEnabled(false);else updateCheckedProblems();
-    openProjectAction_->setEnabled(!running);
+    if (running) exportDescriptionsAction_->setEnabled(false); else updateCheckedProblems();
+    openProjectAction_->setEnabled(true); // M3-B06: allow switching project (cancels old task cleanly)
     if (importEdaAction_) importEdaAction_->setEnabled(!running);
     if (ruleTreeAction_) ruleTreeAction_->setEnabled(!running);
     analyzeAction_->setEnabled(!running && !projectPath_.isEmpty());
+    if (cancelAction_) cancelAction_->setEnabled(running);
     const bool hasResult = !running && lastResult_.has_value();
-    exportHtmlAction_->setEnabled(hasResult);
-    exportSarifAction_->setEnabled(hasResult);
-    exportStatisticsAction_->setEnabled(hasResult);
-    if (designInsightsAction_) designInsightsAction_->setEnabled(hasResult);
-    if (autoFixAction_) autoFixAction_->setEnabled(hasResult);
+    const bool canExport = canExportCurrentResult();
+    const bool canFix = canAutoFixCurrentResult();
+    exportHtmlAction_->setEnabled(canExport);
+    exportSarifAction_->setEnabled(canExport);
+    exportStatisticsAction_->setEnabled(canExport);
+    if (designInsightsAction_) designInsightsAction_->setEnabled(hasResult && canExport);
+    if (autoFixAction_) autoFixAction_->setEnabled(canFix);
     if (waivedListAction_) waivedListAction_->setEnabled(hasResult);
-    if (compareReportAction_) compareReportAction_->setEnabled(hasResult);
-    if (running) statusBar()->showMessage(tr("正在分析 %1…").arg(projectPath_));
+    if (compareReportAction_) compareReportAction_->setEnabled(hasResult && canExport);
+    if (running) {
+        statusBar()->showMessage(tr("正在分析 %1…（可随时点击“停止”取消）").arg(projectPath_));
+        if (statusBadge_) {
+            statusBadge_->setText(tr("分析运行中…"));
+            statusBadge_->setStyleSheet(QStringLiteral("color: #175CD3; font-weight: 600;"));
+        }
+    }
+}
+
+void MainWindow::updateCompletenessIndicator() {
+    if (!statusBadge_ || !lastResult_) return;
+    const auto& ac = lastResult_->completeness;
+    const auto qg = analysis::computeQualityGateSummary(*lastResult_);
+    const QString stdLabel = lastResult_->standardId.empty()
+        ? tr("Generic RTL")
+        : QString::fromStdString(lastResult_->standardId);
+    const QString rtlilSuffix = lastResult_->yosysBackendExecuted && !lastResult_->yosysSrcIdentityUnverified
+        ? tr("RTLIL 已校验")
+        : (lastResult_->yosysBackendRequested &&
+           (lastResult_->yosysBackendState == "failed" || lastResult_->yosysBackendState == "unavailable" ||
+            lastResult_->yosysBackendState == "partial" || lastResult_->yosysTimedOut))
+            ? tr("RTLIL 失败降级")
+            : (lastResult_->yosysBackendRequested && lastResult_->yosysBackendState == "skipped")
+                ? tr("RTLIL 已跳过")
+                : tr("RTLIL 待机");
+
+    QString badgeText;
+    QString badgeStyle;
+    switch (ac.status) {
+    case analysis::CompletenessStatus::Complete:
+        if (qg.eligibleForGate) {
+            badgeText = tr("🟢 分析完整 · %1 · %2").arg(stdLabel, rtlilSuffix);
+            badgeStyle = QStringLiteral("color: #067647; font-weight: 600;");
+        } else {
+            badgeText = tr("🔵 范围完成（无工程门禁资格）· %1 · %2").arg(stdLabel, rtlilSuffix);
+            badgeStyle = QStringLiteral("color: #175CD3; font-weight: 600;");
+        }
+        break;
+    case analysis::CompletenessStatus::Partial:
+        badgeText = tr("🟡 部分完成（暂定 · 不可放行）· %1 · %2 项原因").arg(rtlilSuffix).arg(ac.reasons.size());
+        badgeStyle = QStringLiteral("color: #B54708; font-weight: 600;");
+        break;
+    case analysis::CompletenessStatus::Failed:
+        badgeText = tr("🔴 分析失败（结果不可信）· %1 · %2 项原因").arg(rtlilSuffix).arg(ac.reasons.size());
+        badgeStyle = QStringLiteral("color: #B42318; font-weight: 600;");
+        break;
+    case analysis::CompletenessStatus::Cancelled:
+        badgeText = tr("⚪ 分析已取消（非完整结果）");
+        badgeStyle = QStringLiteral("color: #475467; font-weight: 600;");
+        break;
+    }
+    statusBadge_->setText(badgeText);
+    statusBadge_->setStyleSheet(badgeStyle);
+    QStringList tipLines;
+    tipLines << tr("状态: %1 | 范围: %2 | 门禁资格: %3")
+        .arg(QString::fromUtf8(analysis::completenessStatusName(ac.status).data()),
+             QString::fromStdString(ac.scope),
+             qg.eligibleForGate ? tr("具备") : tr("不具备"));
+    for (const auto& r : ac.reasons) {
+        tipLines << tr("[%1/%2] %3: %4")
+            .arg(QString::fromStdString(r.stage),
+                 QString::fromStdString(r.code),
+                 QString::fromStdString(r.affectedScope),
+                 QString::fromStdString(r.detail));
+    }
+    statusBadge_->setToolTip(tipLines.join('\n'));
 }
 
 void MainWindow::runAnalysis() {
-    if (projectPath_.isEmpty() || analysisWatcher_.isRunning()) return;
+    if (projectPath_.isEmpty()) return;
+    if (analysisRunning_) {
+        cancelAllInflightTasks();
+        analysisRunning_ = false;
+    }
+    pruneFinishedTasks();
     lastResult_.reset();
     loadedSourcePath_.clear();
     problemsTable_->setRowCount(0);
@@ -1944,43 +2116,88 @@ void MainWindow::runAnalysis() {
         if (metricValues_[i]) metricValues_[i]->setText(QStringLiteral("—"));
         if (metricNotes_[i]) metricNotes_[i]->setText(tr("正在分析"));
     }
+    const std::uint64_t taskId = ++activeTaskId_;
+    auto cancelToken = std::make_shared<std::atomic<bool>>(false);
+    activeCancelToken_ = cancelToken;
+
     if (messagesLog_) {
-        messagesLog_->appendPlainText(tr("[分析启动] 工程：%1 · 标准：%2 · 文件数：%3")
-            .arg(projectPath_, standardSelector_->currentText()).arg(sourcePaths_.size()));
+        messagesLog_->appendPlainText(tr("[分析启动 #%1] 工程：%2 · 标准：%3 · 文件数：%4")
+            .arg(taskId).arg(projectPath_, standardSelector_->currentText()).arg(sourcePaths_.size()));
     }
     setAnalysisRunning(true);
     const auto standardId = standardSelector_->currentData().toString();
     const auto overrides = projectOverrides_;
-    analysisWatcher_.setFuture(QtConcurrent::run([path = projectPath_, files = sourcePaths_, standardId, overrides] {
+    QPointer<MainWindow> self(this);
+    auto fut = QtConcurrent::run([self, taskId, cancelToken, path = projectPath_, files = sourcePaths_, standardId, overrides] {
+        analysis::AnalysisResult res;
         try {
-            return analyzeProject(path, files, standardId, overrides);
+            res = analyzeProject(path, files, standardId, overrides, cancelToken);
         } catch (const std::exception& ex) {
-            analysis::AnalysisResult failed;
-            failed.errors.push_back(std::string("分析过程发生异常：") + ex.what());
-            return failed;
+            res.errors.push_back(std::string("分析过程发生异常：") + ex.what());
+            res.fatalFailure = true;
+            analysis::AnalysisOptions opts;
+            opts.standardId = standardId.toStdString();
+            opts.enableYosysBackend = overrides.enableYosysBackend;
+            res.completeness = analysis::reduceAnalysisCompleteness(res, opts);
         } catch (...) {
-            analysis::AnalysisResult failed;
-            failed.errors.push_back("分析过程发生未知异常。");
-            return failed;
+            res.errors.push_back("分析过程发生未知异常。");
+            res.fatalFailure = true;
+            analysis::AnalysisOptions opts;
+            opts.standardId = standardId.toStdString();
+            opts.enableYosysBackend = overrides.enableYosysBackend;
+            res.completeness = analysis::reduceAnalysisCompleteness(res, opts);
         }
-    }));
+        if (self) {
+            QMetaObject::invokeMethod(self, [self, taskId, r = std::move(res)]() mutable {
+                if (self) {
+                    self->applyCompletedAnalysisTask(taskId, std::move(r));
+                }
+            }, Qt::QueuedConnection);
+        }
+    });
+    inflightTasks_.emplace_back(std::move(cancelToken), std::move(fut));
 }
 
 void MainWindow::analysisFinished() {
-    try {
-        lastResult_ = analysisWatcher_.result();
-    } catch (const std::exception& ex) {
-        analysis::AnalysisResult failed;
-        failed.errors.push_back(std::string("读取分析结果失败：") + ex.what());
-        lastResult_ = std::move(failed);
-    } catch (...) {
-        analysis::AnalysisResult failed;
-        failed.errors.push_back("读取分析结果时发生未知异常。");
-        lastResult_ = std::move(failed);
+    // Legacy slot retained for header compatibility; active delivery goes via applyCompletedAnalysisTask.
+}
+
+void MainWindow::applyCompletedAnalysisTask(std::uint64_t taskId, analysis::AnalysisResult result) {
+    pruneFinishedTasks();
+    // M3-B06: Strictly discard late callbacks from cancelled or superseded tasks!
+    if (closing_ || taskId != activeTaskId_) {
+        if (messagesLog_ && !closing_) {
+            messagesLog_->appendPlainText(
+                tr("[忽略迟到回调] 丢弃过期任务 #%1 的返回结果（当前活动任务 #%2）。")
+                    .arg(taskId).arg(activeTaskId_));
+        }
+        return;
     }
+    lastResult_ = std::move(result);
     populateResult();
+    updateCompletenessIndicator();
     setAnalysisRunning(false);
-    if (!lastResult_->errors.empty()) {
+    if (messagesLog_ && !lastResult_->completeness.reasons.empty()) {
+        messagesLog_->appendPlainText(tr("[完整性状态] status=%1（%2 项降级原因）：")
+            .arg(QString::fromUtf8(analysis::completenessStatusName(lastResult_->completeness.status).data()))
+            .arg(lastResult_->completeness.reasons.size()));
+        for (const auto& r : lastResult_->completeness.reasons) {
+            messagesLog_->appendPlainText(tr("  - [%1/%2] %3: %4")
+                .arg(QString::fromStdString(r.stage),
+                     QString::fromStdString(r.code),
+                     QString::fromStdString(r.affectedScope),
+                     QString::fromStdString(r.detail)));
+        }
+    }
+    const QString baseStatusMsg = statusBar()->currentMessage();
+    if (lastResult_->completeness.status == analysis::CompletenessStatus::Partial) {
+        statusBar()->showMessage(tr("🟡 部分完成（暂定，自动修复已禁用）· %1").arg(baseStatusMsg));
+    } else if (lastResult_->completeness.status == analysis::CompletenessStatus::Failed) {
+        statusBar()->showMessage(tr("🔴 分析失败（已禁用导出与自动修复）· %1").arg(baseStatusMsg));
+    } else if (lastResult_->completeness.status == analysis::CompletenessStatus::Cancelled) {
+        statusBar()->showMessage(tr("⚪ 分析已取消（已禁用导出与自动修复）"));
+    }
+    if (!lastResult_->errors.empty() && !qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) {
         QStringList shown;
         const std::size_t limit = std::min<std::size_t>(lastResult_->errors.size(), 10);
         for (std::size_t i = 0; i < limit; ++i) {
@@ -2031,10 +2248,16 @@ void MainWindow::populateResult() {
     if (metricValues_[6]) metricValues_[6]->setText(QStringLiteral("%1%").arg(swMetrics.commentRate, 0, 'f', 1));
     if (metricValues_[7]) metricValues_[7]->setText(QLocale().toString(static_cast<qulonglong>(swMetrics.totalModules)));
     const bool isDarkNow = palette().color(QPalette::Window).lightness() < 128;
+    const bool isCompleteNow = lastResult_->completeness.complete;
     if (metricValues_[2]) {
-        metricValues_[2]->setStyleSheet(warnings > 0
-            ? QStringLiteral("color: %1;").arg(isDarkNow ? "#FF6961" : "#D92D20")
-            : QStringLiteral("color: %1;").arg(isDarkNow ? "#32D74B" : "#067647"));
+        if (warnings > 0) {
+            metricValues_[2]->setStyleSheet(QStringLiteral("color: %1;").arg(isDarkNow ? "#FF6961" : "#D92D20"));
+        } else if (!isCompleteNow) {
+            // M3-B06: Zero violations under non-complete analysis must NEVER appear green / passed!
+            metricValues_[2]->setStyleSheet(QStringLiteral("color: %1;").arg(isDarkNow ? "#F59E0B" : "#B54708"));
+        } else {
+            metricValues_[2]->setStyleSheet(QStringLiteral("color: %1;").arg(isDarkNow ? "#32D74B" : "#067647"));
+        }
     }
     if (metricValues_[3]) {
         metricValues_[3]->setStyleSheet(infos > 0
@@ -2043,7 +2266,11 @@ void MainWindow::populateResult() {
     }
     if (metricNotes_[0]) metricNotes_[0]->setText(tr("%1 个设计单元").arg(lastResult_->structure.size()));
     if (metricNotes_[1]) metricNotes_[1]->setText(tr("设计单元间实例关系"));
-    if (metricNotes_[2]) metricNotes_[2]->setText(tr("需要优先检查"));
+    if (metricNotes_[2]) {
+        metricNotes_[2]->setText(!isCompleteNow
+            ? tr("分析未完整 · 不可视为 0 告警通过")
+            : tr("需要优先检查"));
+    }
     if (metricNotes_[3]) metricNotes_[3]->setText(tr("编码规范与设计建议"));
     if (metricNotes_[4]) metricNotes_[4]->setText(tr("%1 个 HDL 文件 · 有效+注释+空行").arg(statistics.files.size()));
     const double effectivePct = swMetrics.totalLines
@@ -2710,24 +2937,12 @@ void MainWindow::populateV3Docks() {
         waiversTable_->resizeColumnsToContents();
     }
 
-    // 7. Bottom Status Bar Right Badge
-    if (statusBadge_) {
-        const QString stdLabel = lastResult_->standardId.empty()
-            ? tr("Generic RTL")
-            : QString::fromStdString(lastResult_->standardId);
-        const QString rtlil = lastResult_->yosysBackendExecuted
-            ? tr("RTLIL 已校验")
-            : (lastResult_->yosysBackendRequested && lastResult_->yosysBackendState == "failed")
-                ? tr("RTLIL 失败降级")
-                : (lastResult_->yosysBackendRequested && lastResult_->yosysBackendState == "skipped")
-                    ? tr("RTLIL 已跳过")
-                    : tr("RTLIL 待机");
-        statusBadge_->setText(tr("%1 · %2").arg(stdLabel, rtlil));
-    }
+    // 7. Bottom Status Bar Right Badge (driven solely by unified AnalysisCompleteness!)
+    updateCompletenessIndicator();
 }
 
 void MainWindow::showRuleTreeDialog() {
-    if (analysisWatcher_.isRunning()) return;
+    if (analysisRunning_) return;
     const auto stdId = standardSelector_->currentData().toString();
     const auto currentDisabled = splitListField(projectOverrides_.disabledRules, true);
     RuleTreeDialog dialog(stdId, currentDisabled, projectOverrides_.mandatoryOnly,
@@ -2756,7 +2971,14 @@ void MainWindow::showDesignInsights() {
 }
 
 void MainWindow::showAutoFixDialog() {
-    if (!lastResult_ || analysisWatcher_.isRunning()) return;
+    if (!canAutoFixCurrentResult()) {
+        if (lastResult_ && !lastResult_->completeness.complete) {
+            QMessageBox::warning(this, tr("禁止自动修复"),
+                tr("当前分析状态为 %1（未完整完成），为保护源码安全已禁用自动修复。")
+                    .arg(QString::fromUtf8(analysis::completenessStatusName(lastResult_->completeness.status).data())));
+        }
+        return;
+    }
     auto plan = analysis::buildAutoFixPlan(*lastResult_);
     const bool dark = palette().color(QPalette::Window).lightness() < 128;
     AutoFixDialog dialog(std::move(plan), dark, this);
@@ -2768,7 +2990,7 @@ void MainWindow::showAutoFixDialog() {
 }
 
 void MainWindow::importEdaProject() {
-    if (analysisWatcher_.isRunning()) return;
+    if (analysisRunning_) return;
     auto* dialog = new QFileDialog(this, tr("导入 EDA 工程 (.xpr / .qsf / .prj)"),
         projectPath_.isEmpty() ? QDir::homePath() : projectPath_);
     dialog->setObjectName("edaProjectDialog");
@@ -2937,7 +3159,8 @@ void MainWindow::showCompareReportDialog() {
         return;
     }
     const auto cmp = analysis::compareWithPreviousReport(
-        *lastResult_, prev.violations, filesystemPath(path));
+        *lastResult_, prev.violations, filesystemPath(path),
+        prev.projectRoot, prev.completenessStatus, prev.reportContradictory);
     auto* dlg = new ReportCompareDialog(cmp,
         [this](const QString& file, int line) {
             if (!file.isEmpty()) loadSourceLocation(file, line);
@@ -3373,7 +3596,7 @@ void MainWindow::chooseCustomEditorFont() {
 void MainWindow::updateCheckedProblems() {
     std::size_t count=0;
     for(int row=0;row<problemsTable_->rowCount();++row)if(const auto* item=problemsTable_->item(row,0);item&&item->checkState()==Qt::Checked)++count;
-    const bool enabled=count>0&&!analysisWatcher_.isRunning();
+    const bool enabled=count>0&&canExportCurrentResult();
     if(exportDescriptionsAction_)exportDescriptionsAction_->setEnabled(enabled);
     if(auto* button=findChild<QPushButton*>("exportCheckedProblems")){button->setEnabled(enabled);button->setText(tr("导出勾选 (%1)").arg(count));button->setMinimumWidth(std::max(124,button->sizeHint().width()));}
 }
@@ -3559,7 +3782,18 @@ void MainWindow::showExportResultDialog(bool success, const QString& format,
 }
 
 void MainWindow::exportReport(const QString& format) {
-    if (!lastResult_) return;
+    if (!canExportCurrentResult()) {
+        if (lastResult_) {
+            QMessageBox::warning(this, tr("禁止导出最终报告"),
+                tr("当前分析状态为 %1，已取消或失败的产物禁止作为最终报告导出。")
+                    .arg(QString::fromUtf8(analysis::completenessStatusName(lastResult_->completeness.status).data())));
+        }
+        return;
+    }
+    const bool isPartialExport = !lastResult_->completeness.complete;
+    if (isPartialExport && messagesLog_) {
+        messagesLog_->appendPlainText(tr("[部分结果导出提示] 正在导出非完整（partial）分析的 %1 报告，结果不可作为最终放行依据。").arg(format.toUpper()));
+    }
     const auto extension = format == "docx" ? "docx" : format == "html" ? "html" : format == "csv" ? "csv" : "sarif";
     const auto filter = format == "docx" ? tr("Word 问题描述 (*.docx)") : format == "html" ? tr("HTML 报告 (*.html)") :
                         format == "csv" ? tr("行数统计 CSV (*.csv)") : tr("SARIF 报告 (*.sarif)");
@@ -3598,10 +3832,22 @@ void MainWindow::exportReport(const QString& format) {
     dialog->setNameFilter(filter);
     dialog->setDefaultSuffix(extension);
     dialog->selectFile(suggested);
-    connect(dialog, &QFileDialog::accepted, this, [this, dialog, bytes, format, exportedCount] {
+    connect(dialog, &QFileDialog::accepted, this, [this, dialog, bytes, format, exportedCount, isPartialExport] {
         const auto targets = dialog->selectedFiles();
         if (targets.isEmpty()) return;
         const auto target = targets.front();
+        const auto targetPath = filesystemPath(target);
+        std::vector<std::filesystem::path> protectedInputs;
+        for (const auto& sp : sourcePaths_) protectedInputs.push_back(filesystemPath(sp));
+        if (lastResult_) {
+            for (const auto& s : lastResult_->sourceSnapshots) protectedInputs.push_back(s.path());
+        }
+        if (const auto hit = core::findProtectedPathCollision(targetPath, protectedInputs)) {
+            const QString errReason = tr("拒绝覆盖受保护源文件：%1").arg(displayPath(*hit));
+            statusBar()->showMessage(errReason, 6000);
+            showExportResultDialog(false, format, target, exportedCount, 0, errReason);
+            return;
+        }
         QSaveFile file(target);
         if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
             const QString errReason = file.errorString().isEmpty()
@@ -3611,7 +3857,9 @@ void MainWindow::exportReport(const QString& format) {
             showExportResultDialog(false, format, target, exportedCount, 0, errReason);
             return;
         }
-        statusBar()->showMessage(tr("报告已导出：%1").arg(target), 5000);
+        statusBar()->showMessage(isPartialExport
+            ? tr("🟡 已导出部分结果报告（非完整，不可作为放行依据）：%1").arg(target)
+            : tr("报告已导出：%1").arg(target), 6000);
         showExportResultDialog(true, format, target, exportedCount, bytes.size());
     });
     dialog->open();

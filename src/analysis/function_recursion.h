@@ -35,9 +35,54 @@ struct FunctionRecursionResult {
     bool unresolvedCallee{false};
     bool unsupportedConstruct{false};
     bool syntaxTruncated{false};
+    bool ffiFailed{false};
+    std::string ffiErrorDetail;
     std::size_t nodeCount{0};
     std::size_t nodeLimit{4096};
 };
+
+#if defined(FPGA_HAS_RUST_KERNEL)
+// M3-B02: Strict validation & conversion of FFI graph cycles result (null / panic / structural mismatch -> ffiFailed).
+inline bool consumeRustGraphCyclesResult(const FpgaGraphCyclesResultC* rawCycles,
+                                         const std::vector<std::size_t>& nodeToFuncIdx,
+                                         FunctionRecursionResult& result) {
+    if (!rawCycles) {
+        result.incomplete = true;
+        result.ffiFailed = true;
+        result.ffiErrorDetail = "Rust 图环路分析 FFI 返回空指针（可能发生已捕获 panic 或输入非法）";
+        return false;
+    }
+    if (rawCycles->cycles_len > 0 && !rawCycles->cycles) {
+        result.incomplete = true;
+        result.ffiFailed = true;
+        result.ffiErrorDetail = "Rust 图环路分析 FFI 返回结构不一致（cycles_len > 0 但 cycles 指针为空）";
+        return false;
+    }
+    for (std::size_t ci = 0; ci < rawCycles->cycles_len; ++ci) {
+        const auto& rc = rawCycles->cycles[ci];
+        if (rc.nodes_len == 0 || !rc.nodes) {
+            result.incomplete = true;
+            result.ffiFailed = true;
+            result.ffiErrorDetail = "Rust 图环路分析 FFI 返回空环路或空节点指针";
+            return false;
+        }
+        FunctionRecursionCycle cycle;
+        cycle.functions.reserve(rc.nodes_len);
+        for (std::size_t ni = 0; ni < rc.nodes_len; ++ni) {
+            const auto nodeIdx = static_cast<std::size_t>(rc.nodes[ni]);
+            if (nodeIdx >= nodeToFuncIdx.size()) {
+                result.incomplete = true;
+                result.ffiFailed = true;
+                result.ffiErrorDetail = "Rust 图环路分析 FFI 返回越界节点索引";
+                return false;
+            }
+            cycle.functions.push_back(nodeToFuncIdx[nodeIdx]);
+        }
+        result.cycles.push_back(std::move(cycle));
+    }
+    return true;
+}
+#endif
 
 [[nodiscard]] inline FunctionRecursionResult functionRecursion(
     const core::SourceFile& source,
@@ -221,20 +266,7 @@ struct FunctionRecursionResult {
         edgeFrom.empty() ? nullptr : edgeFrom.data(),
         edgeTo.empty() ? nullptr : edgeTo.data(),
         edgeFrom.size()));
-    if (rawCycles && rawCycles->cycles && rawCycles->cycles_len > 0) {
-        for (std::size_t ci = 0; ci < rawCycles->cycles_len; ++ci) {
-            const auto& rc = rawCycles->cycles[ci];
-            FunctionRecursionCycle cycle;
-            cycle.functions.reserve(rc.nodes_len);
-            for (std::size_t ni = 0; ni < rc.nodes_len; ++ni) {
-                const auto nodeIdx = static_cast<std::size_t>(rc.nodes[ni]);
-                if (nodeIdx < nodeToFuncIdx.size()) {
-                    cycle.functions.push_back(nodeToFuncIdx[nodeIdx]);
-                }
-            }
-            if (!cycle.functions.empty()) result.cycles.push_back(std::move(cycle));
-        }
-    }
+    (void)consumeRustGraphCyclesResult(rawCycles.get(), nodeToFuncIdx, result);
     return result;
 #else
     // Iterative O(V + E) Tarjan SCC + canonical elementary cycle extraction

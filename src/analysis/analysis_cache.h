@@ -29,6 +29,9 @@ struct DiskCacheDependency {
 
 struct DiskReportCacheEntry {
     int exitCode{0};
+    std::string completenessStatus{"complete"};
+    bool eligibleForProjectGate{true};
+    bool hasGateViolation{false};
     std::string payload;
     std::vector<DiskCacheDependency> dependencies;
 };
@@ -60,7 +63,8 @@ struct DiskReportCacheEntry {
     std::string_view failOn,
     bool failOnRegression,
     const std::optional<std::filesystem::path>& baselinePath,
-    const std::optional<std::filesystem::path>& compareReportPath);
+    const std::optional<std::filesystem::path>& compareReportPath,
+    bool requireCompleteAnalysis = false);
 
 [[nodiscard]] std::optional<DiskReportCacheEntry> tryLoadDiskReportCache(
     const std::filesystem::path& cacheDir,

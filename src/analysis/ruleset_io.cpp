@@ -3,6 +3,7 @@
 #include "analysis/standard_profiles.h"
 #include "core/mini_json.h"
 #include "core/platform_path.h"
+#include "core/safe_file_io.h"
 #if defined(FPGA_HAS_RUST_KERNEL)
 #include "rust_bridge/fpga_rust_ffi.h"
 #endif
@@ -403,11 +404,7 @@ std::optional<RulesetProfile> loadRulesetFile(const std::filesystem::path& path,
 
 bool saveRulesetFile(const std::filesystem::path& path, const RulesetProfile& profile,
                      std::string* errorOut) {
-    std::ofstream ofs(path, std::ios::binary);
-    if (!ofs) {
-        if (errorOut) *errorOut = "无法写入规则集文件：" + core::pathToUtf8(path);
-        return false;
-    }
+    std::ostringstream ofs;
     const auto ext = lowerAscii(core::pathToUtf8(path.extension()));
     if (ext == ".xml" || ext == ".lprp") {
         ofs << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n"
@@ -460,7 +457,12 @@ bool saveRulesetFile(const std::filesystem::path& path, const RulesetProfile& pr
                 << "severity = \"" << severityName(st.severity) << "\"\n\n";
         }
     }
-    return ofs.good();
+    std::string writeErr;
+    if (!core::atomicWriteFile(path, ofs.str(), writeErr)) {
+        if (errorOut) *errorOut = writeErr;
+        return false;
+    }
+    return true;
 }
 
 } // namespace fpga::analysis
