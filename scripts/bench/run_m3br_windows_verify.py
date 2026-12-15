@@ -479,12 +479,18 @@ def run_paired_benchmarks(
     shutil.rmtree(bench_work, ignore_errors=True)
     bench_work.mkdir(parents=True, exist_ok=True)
 
-    ds_small = generate_dataset(bench_work / "ds_small", 8, 25, "sep", seed=3101)
-    ds_10k_sep = generate_dataset(bench_work / "ds_10k_sep", 50, 200, "sep", seed=3102)
-    ds_10k_same = generate_dataset(bench_work / "ds_10k_same", 50, 200, "same", seed=3103)
+    m_small = generate_dataset(bench_work, "small", 800, False)
+    m_10k_sep = generate_dataset(bench_work, "10k_sep", 10000, False)
+    m_10k_same = generate_dataset(bench_work, "10k_same", 10000, True)
+    ds_small = pathlib.Path(m_small["root_dir"])
+    ds_10k_sep = pathlib.Path(m_10k_sep["root_dir"])
+    ds_10k_same = pathlib.Path(m_10k_same["root_dir"])
 
     def make_args(ds: pathlib.Path, scenario: str, cache_dir: pathlib.Path | None, yosys_exe: pathlib.Path | None = None) -> list[str]:
         base = ["--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none"]
+        inc = ds / "include"
+        if inc.is_dir():
+            base += ["-I", str(inc)]
         if scenario == "A":
             pass
         else:
@@ -494,7 +500,7 @@ def run_paired_benchmarks(
             else:
                 assert cache_dir is not None
                 base += ["--yosys-cache-dir", str(cache_dir)]
-        base.append(str(ds))
+        base.append(str(ds / "src"))
         return base
 
     def run_paired(name: str, ds: pathlib.Path, scenario: str) -> dict[str, Any]:
@@ -571,6 +577,74 @@ def run_paired_benchmarks(
         scenarios["OFF_10k_sep_A"] = run_paired("OFF_10k_sep_A", ds_10k_sep, "A")
         scenarios["OFF_10k_sep_B"] = run_paired("OFF_10k_sep_B", ds_10k_sep, "B")
         scenarios["OFF_10k_same_A"] = run_paired("OFF_10k_same_A", ds_10k_same, "A")
+
+    # Also measure static FPGACACHE5 disk-cache hit & repeated in-project `-o result.json .` (new CLI)
+    static_cache_old = bench_work / "fpgacache5_old"
+    static_cache_new = bench_work / "fpgacache5_new"
+    shutil.rmtree(static_cache_old, ignore_errors=True)
+    shutil.rmtree(static_cache_new, ignore_errors=True)
+    inc_sep = ds_10k_sep / "include"
+    base_static_args = ["--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", "-I", str(inc_sep)]
+    run_cli_once(old_cli, base_static_args + ["--cache-dir", str(static_cache_old), str(ds_10k_sep / "src")])
+    run_cli_once(new_cli, base_static_args + ["--cache-dir", str(static_cache_new), str(ds_10k_sep / "src")])
+    sc_old_s: list[dict[str, Any]] = []
+    sc_new_s: list[dict[str, Any]] = []
+    for r in range(base_rounds):
+        order = [("old", old_cli, static_cache_old), ("new", new_cli, static_cache_new)] if r % 2 == 0 else [("new", new_cli, static_cache_new), ("old", old_cli, static_cache_old)]
+        for side, cli_bin, cdir in order:
+            rc, wms, rss, _, _ = run_cli_once(cli_bin, base_static_args + ["--cache-dir", str(cdir), str(ds_10k_sep / "src")])
+            (sc_old_s if side == "old" else sc_new_s).append({"round": r, "rc": rc, "wall_ms": round(wms, 3), "peak_rss_bytes": rss})
+    sc_old_sum = summarize_samples(sc_old_s)
+    sc_new_sum = summarize_samples(sc_new_s)
+    sc_d_ms = sc_new_sum["wall_ms_median"] - sc_old_sum["wall_ms_median"]
+    sc_d_pct = (sc_d_ms / max(sc_old_sum["wall_ms_median"], 0.001)) * 100.0
+    sc_r_pct = ((sc_new_sum["rss_bytes_median"] - sc_old_sum["rss_bytes_median"]) / max(sc_old_sum["rss_bytes_median"], 1)) * 100.0
+    scenarios[f"{rust_mode}_10k_sep_static_disk_cache_hit"] = {
+        "scenario": f"{rust_mode}_10k_sep_static_disk_cache_hit",
+        "rounds": len(sc_new_s),
+        "old_summary": sc_old_sum,
+        "new_summary": sc_new_sum,
+        "median_delta_ms": round(sc_d_ms, 3),
+        "median_delta_pct": round(sc_d_pct, 2),
+        "rss_delta_pct": round(sc_r_pct, 2),
+        "threshold_exceeded": ((sc_d_pct > 5.0 and sc_d_ms > 5.0) or sc_r_pct > 10.0),
+    }
+
+    # In-project repeated `-o result.json .` on 10k_sep/src (note: frozen M3-B fails Run 2 due to R04, so old uses external path)
+    ext_out_old = bench_work / "old_ext_result.json"
+    inproj_out_new = ds_10k_sep / "src" / "result.json"
+    if inproj_out_new.exists():
+        inproj_out_new.unlink()
+    run_cli_once(old_cli, base_static_args + ["-o", str(ext_out_old), "."], cwd=ds_10k_sep / "src")
+    run_cli_once(new_cli, base_static_args + ["-o", "result.json", "."], cwd=ds_10k_sep / "src")
+    ip_old_s: list[dict[str, Any]] = []
+    ip_new_s: list[dict[str, Any]] = []
+    for r in range(base_rounds):
+        order = [("old", old_cli), ("new", new_cli)] if r % 2 == 0 else [("new", new_cli), ("old", old_cli)]
+        for side, cli_bin in order:
+            if side == "old":
+                rc, wms, rss, _, _ = run_cli_once(cli_bin, base_static_args + ["-o", str(ext_out_old), "."], cwd=ds_10k_sep / "src")
+            else:
+                rc, wms, rss, _, _ = run_cli_once(cli_bin, base_static_args + ["-o", "result.json", "."], cwd=ds_10k_sep / "src")
+            assert rc == 0, f"inproj_repeated_output failed on {side}: rc={rc}"
+            (ip_old_s if side == "old" else ip_new_s).append({"round": r, "rc": rc, "wall_ms": round(wms, 3), "peak_rss_bytes": rss})
+    if inproj_out_new.exists():
+        inproj_out_new.unlink()
+    ip_old_sum = summarize_samples(ip_old_s)
+    ip_new_sum = summarize_samples(ip_new_s)
+    ip_d_ms = ip_new_sum["wall_ms_median"] - ip_old_sum["wall_ms_median"]
+    ip_d_pct = (ip_d_ms / max(ip_old_sum["wall_ms_median"], 0.001)) * 100.0
+    ip_r_pct = ((ip_new_sum["rss_bytes_median"] - ip_old_sum["rss_bytes_median"]) / max(ip_old_sum["rss_bytes_median"], 1)) * 100.0
+    scenarios[f"{rust_mode}_10k_sep_inproj_repeated_output"] = {
+        "scenario": f"{rust_mode}_10k_sep_inproj_repeated_output",
+        "rounds": len(ip_new_s),
+        "old_summary": ip_old_sum,
+        "new_summary": ip_new_sum,
+        "median_delta_ms": round(ip_d_ms, 3),
+        "median_delta_pct": round(ip_d_pct, 2),
+        "rss_delta_pct": round(ip_r_pct, 2),
+        "threshold_exceeded": ((ip_d_pct > 5.0 and ip_d_ms > 5.0) or ip_r_pct > 10.0),
+    }
 
     # Separate Spy zero-spawn verification on 10k_sep D (Rust ON)
     spy_results: dict[str, Any] = {}
