@@ -901,6 +901,10 @@ ProtectedDependencyDiscovery discoverProtectedInputsAndDependencies(
                 if (!seenParentCwds.insert(pKey).second) continue;
                 const auto pDisc = discoverVerilogDependencies(
                     verilogFiles, options.includeDirectories, options.defines, parent);
+                if (pDisc.incomplete) {
+                    out.incomplete = true;
+                    if (out.incompleteReason.empty()) out.incompleteReason = pDisc.incompleteReason;
+                }
                 for (const auto& dep : pDisc.dependencies) {
                     addDep(dep);
                 }

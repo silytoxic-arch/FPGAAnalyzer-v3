@@ -2250,6 +2250,7 @@ struct PreDiscoveryResult {
     std::size_t macroExpandedIncludesResolved{0};
     bool sawReadmem{false};
     bool sawNonLiteralReadmem{false};
+    ParamEnvTraversalStats paramEnvStats;
 };
 
 // M1-R-F01: Syntactically clean ONLY redundant `.` segments and separators WITHOUT EVER
@@ -2937,7 +2938,8 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
     const std::vector<std::filesystem::path>& verilogFiles,
     const std::vector<std::filesystem::path>& includeDirs,
     const std::vector<std::string>& defines,
-    const std::filesystem::path& cwd) {
+    const std::filesystem::path& cwd,
+    std::size_t maxParamEnvStates = 256) {
     PreDiscoveryResult res;
     std::unordered_set<std::string> seenRaw;
     std::unordered_set<std::string> seenNeg;
@@ -3018,7 +3020,13 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         }
 
         std::ifstream ifs(curFile, std::ios::binary);
-        if (!ifs) return;
+        if (!ifs) {
+            res.uncertainDynamicDep = true;
+            if (res.uncertainReason.empty()) {
+                res.uncertainReason = "dep_scan_source_read_failed:" + curFileKey;
+            }
+            return;
+        }
         std::ostringstream ss;
         ss << ifs.rdbuf();
         const std::string rawText = ss.str();
@@ -3369,6 +3377,11 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                             pendingReadmems.push_back(PendingReadmemCall{curFile, curModuleName, argExpr, macros});
                         }
                         continue;
+                    } else {
+                        res.uncertainDynamicDep = true;
+                        if (res.uncertainReason.empty()) res.uncertainReason = "readmem_missing_paren";
+                        i = j;
+                        continue;
                     }
                 }
             }
@@ -3391,7 +3404,13 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         ModuleParamGraph graph;
         for (const auto& sfPath : scannedFilePaths) {
             std::ifstream gfs(sfPath, std::ios::binary);
-            if (!gfs) continue;
+            if (!gfs) {
+                res.uncertainDynamicDep = true;
+                if (res.uncertainReason.empty()) {
+                    res.uncertainReason = "module_graph_source_read_failed:" + core::pathToUtf8(sfPath);
+                }
+                continue;
+            }
             std::ostringstream gss;
             gss << gfs.rdbuf();
             const core::SourceFile sf(sfPath, core::HdlLanguage::Verilog, gss.str());
@@ -3407,8 +3426,53 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         using ParamEnv = std::unordered_map<std::string, std::string>;
         std::unordered_map<std::string, std::vector<ParamEnv>> moduleEnvs;
         std::unordered_map<std::string, std::vector<ModuleInstOverride>> instsByParent;
+        std::unordered_map<std::string, std::vector<std::string>> parentsByChild;
         for (const auto& inst : graph.instantiations) {
             instsByParent[inst.parentModule].push_back(inst);
+            parentsByChild[inst.childModule].push_back(inst.parentModule);
+        }
+
+        // Provably safe reverse-reachability pruning: only modules that directly contain a
+        // non-literal $readmem or can reach one through instantiation can affect ROM dependencies.
+        std::unordered_set<std::string> readmemModules;
+        bool hasUnattributedReadmem = false;
+        for (const auto& call : pendingReadmems) {
+            if (call.moduleName.empty()) {
+                hasUnattributedReadmem = true;
+            } else {
+                readmemModules.insert(call.moduleName);
+            }
+        }
+        std::unordered_set<std::string> relevantModules;
+        if (hasUnattributedReadmem) {
+            for (const auto& [modName, _] : graph.moduleParams) relevantModules.insert(modName);
+        } else {
+            std::vector<std::string> revQueue;
+            for (const auto& rm : readmemModules) {
+                if (relevantModules.insert(rm).second) revQueue.push_back(rm);
+            }
+            for (std::size_t ri = 0; ri < revQueue.size(); ++ri) {
+                const auto cur = revQueue[ri];
+                if (const auto pit = parentsByChild.find(cur); pit != parentsByChild.end()) {
+                    for (const auto& pMod : pit->second) {
+                        if (relevantModules.insert(pMod).second) revQueue.push_back(pMod);
+                    }
+                }
+            }
+        }
+        // Only modules with at least one relevant child need BFS expansion; leaf $readmem modules
+        // record their ParamEnv directly in moduleEnvs without consuming a BFS propagation slot.
+        std::unordered_set<std::string> expandableModules;
+        for (const auto& modName : relevantModules) {
+            if (const auto iit = instsByParent.find(modName); iit != instsByParent.end()) {
+                for (const auto& inst : iit->second) {
+                    if (graph.moduleParams.contains(inst.childModule) &&
+                        relevantModules.contains(inst.childModule)) {
+                        expandableModules.insert(modName);
+                        break;
+                    }
+                }
+            }
         }
 
         auto makeDefaultEnv = [&](const std::string& modName) -> ParamEnv {
@@ -3434,14 +3498,49 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
             return fp;
         };
 
+        ParamEnvTraversalStats stats;
+        stats.budget = maxParamEnvStates;
+        const std::size_t maxLeafEnvs = std::max<std::size_t>(maxParamEnvStates * 64, 4096);
+        std::size_t totalLeafEnvsRecorded = 0;
+        bool leafCapExceeded = false;
+        std::size_t statesOverflowPending = 0;
+
         std::unordered_map<std::string, std::unordered_set<std::string>> seenEnvFps;
-        auto addEnv = [&](const std::string& modName, ParamEnv env) -> bool {
+        std::vector<std::pair<std::string, ParamEnv>> queue;
+
+        auto recordAndMaybeEnqueue = [&](const std::string& modName, ParamEnv env) {
             const auto fp = envFingerprint(env);
-            if (seenEnvFps[modName].insert(fp).second) {
-                moduleEnvs[modName].push_back(std::move(env));
-                return true;
+            auto& modSeen = seenEnvFps[modName];
+            if (modSeen.contains(fp)) {
+                ++stats.statesDeduplicated;
+                return;
             }
-            return false;
+            if (expandableModules.contains(modName)) {
+                if (queue.size() < maxParamEnvStates) {
+                    modSeen.insert(fp);
+                    if (readmemModules.contains(modName) || hasUnattributedReadmem) {
+                        moduleEnvs[modName].push_back(env);
+                    }
+                    queue.emplace_back(modName, std::move(env));
+                    ++stats.statesEnqueued;
+                } else {
+                    // Track distinct unseen overflow states without unbounded ParamEnv storage.
+                    if (modSeen.size() < std::max<std::size_t>(maxParamEnvStates * 16, 4096)) {
+                        modSeen.insert(fp);
+                    }
+                    ++statesOverflowPending;
+                }
+            } else {
+                // Leaf relevant module: record directly for $readmem evaluation (bounded by maxLeafEnvs).
+                if (totalLeafEnvsRecorded < maxLeafEnvs) {
+                    modSeen.insert(fp);
+                    moduleEnvs[modName].push_back(std::move(env));
+                    ++totalLeafEnvsRecorded;
+                } else {
+                    leafCapExceeded = true;
+                    ++statesOverflowPending;
+                }
+            }
         };
 
         const auto baseMacros = initMacroTable();
@@ -3463,32 +3562,52 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
             return expr;
         };
 
-        std::vector<std::pair<std::string, ParamEnv>> queue;
-        for (const auto& [modName, _] : graph.moduleParams) {
+        // Deterministic seeding: sort relevant module names so traversal order does not depend on hash order.
+        std::vector<std::string> sortedRelevant(relevantModules.begin(), relevantModules.end());
+        std::sort(sortedRelevant.begin(), sortedRelevant.end());
+
+        // 1. Seed all uninstantiated roots in relevantModules.
+        std::unordered_set<std::string> reachableFromSeeds;
+        std::vector<std::string> reachQ;
+        for (const auto& modName : sortedRelevant) {
+            if (!graph.moduleParams.contains(modName)) continue;
             if (!graph.instantiatedModules.contains(modName)) {
-                auto env = makeDefaultEnv(modName);
-                if (addEnv(modName, env)) {
-                    queue.emplace_back(modName, std::move(env));
+                recordAndMaybeEnqueue(modName, makeDefaultEnv(modName));
+                if (reachableFromSeeds.insert(modName).second) reachQ.push_back(modName);
+            }
+        }
+        // Mark all relevant modules reachable from uninstantiated roots.
+        for (std::size_t ri = 0; ri < reachQ.size(); ++ri) {
+            const auto cur = reachQ[ri];
+            if (const auto iit = instsByParent.find(cur); iit != instsByParent.end()) {
+                for (const auto& inst : iit->second) {
+                    if (relevantModules.contains(inst.childModule) &&
+                        reachableFromSeeds.insert(inst.childModule).second) {
+                        reachQ.push_back(inst.childModule);
+                    }
                 }
             }
         }
-        if (queue.empty()) {
-            for (const auto& [modName, _] : graph.moduleParams) {
-                auto env = makeDefaultEnv(modName);
-                if (addEnv(modName, env)) {
-                    queue.emplace_back(modName, std::move(env));
-                }
+        // 2. Also seed any disconnected relevant cycle / unrooted relevant module so cycles are never skipped.
+        for (const auto& modName : sortedRelevant) {
+            if (!graph.moduleParams.contains(modName)) continue;
+            if (!reachableFromSeeds.contains(modName)) {
+                recordAndMaybeEnqueue(modName, makeDefaultEnv(modName));
             }
         }
 
         std::size_t qIdx = 0;
-        constexpr std::size_t kMaxEnvStates = 256;
-        while (qIdx < queue.size() && qIdx < kMaxEnvStates) {
+        while (qIdx < queue.size() && qIdx < maxParamEnvStates) {
             const auto [parentMod, parentEnv] = queue[qIdx++];
+            ++stats.statesProcessed;
             const auto iit = instsByParent.find(parentMod);
             if (iit == instsByParent.end()) continue;
             for (const auto& inst : iit->second) {
                 if (!graph.moduleParams.contains(inst.childModule)) continue;
+                if (!relevantModules.contains(inst.childModule)) {
+                    ++stats.statesPrunedIrrelevant;
+                    continue;
+                }
                 ParamEnv childEnv = makeDefaultEnv(inst.childModule);
                 const auto& childSpecs = graph.moduleParams[inst.childModule];
                 if (!inst.positionalOverrides.empty()) {
@@ -3509,16 +3628,31 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                         childEnv[pName] = resolveInParent(pExpr, parentEnv, dpFileKey);
                     }
                 }
-                if (addEnv(inst.childModule, childEnv)) {
-                    queue.emplace_back(inst.childModule, std::move(childEnv));
-                }
+                recordAndMaybeEnqueue(inst.childModule, std::move(childEnv));
             }
         }
+
+        const std::size_t remainingInQueue = (qIdx < queue.size()) ? (queue.size() - qIdx) : 0;
+        stats.statesPending = remainingInQueue + statesOverflowPending;
+        if (stats.statesPending > 0 || leafCapExceeded) {
+            stats.limitExceeded = true;
+            stats.stopReason = "budget_exhausted_with_pending";
+            res.uncertainDynamicDep = true;
+            if (res.uncertainReason.empty()) {
+                res.uncertainReason = "parameter_environment_limit_exceeded";
+            }
+        } else {
+            stats.limitExceeded = false;
+            stats.stopReason = "completed";
+        }
+        res.paramEnvStats = stats;
 
         for (const auto& call : pendingReadmems) {
             std::vector<ParamEnv> envs;
             if (!call.moduleName.empty() && moduleEnvs.contains(call.moduleName)) {
                 envs = moduleEnvs[call.moduleName];
+            } else if (!call.moduleName.empty() && graph.moduleParams.contains(call.moduleName)) {
+                envs.push_back(makeDefaultEnv(call.moduleName));
             } else {
                 envs.push_back(ParamEnv{});
             }
@@ -4667,7 +4801,8 @@ VerilogDependencyDiscovery discoverVerilogDependencies(
     const std::vector<std::filesystem::path>& verilogFiles,
     const std::vector<std::filesystem::path>& includeDirs,
     const std::vector<std::string>& defines,
-    const std::filesystem::path& cwd) {
+    const std::filesystem::path& cwd,
+    std::size_t maxParamEnvStates) {
     VerilogDependencyDiscovery out;
     if (verilogFiles.empty()) return out;
     std::filesystem::path effCwd = cwd;
@@ -4675,10 +4810,12 @@ VerilogDependencyDiscovery discoverVerilogDependencies(
         std::error_code ec;
         effCwd = std::filesystem::current_path(ec);
     }
-    const auto disc = discoverPreSynthesisDependencies(verilogFiles, includeDirs, defines, effCwd);
+    const auto disc = discoverPreSynthesisDependencies(
+        verilogFiles, includeDirs, defines, effCwd, maxParamEnvStates);
     out.incomplete = disc.uncertainDynamicDep;
     out.incompleteReason = disc.uncertainReason;
     out.sawReadmem = disc.sawReadmem;
+    out.paramEnvStats = disc.paramEnvStats;
     out.dependencies.reserve(disc.depEntries.size());
     for (const auto& [_, openP] : disc.depEntries) {
         out.dependencies.push_back(openP);

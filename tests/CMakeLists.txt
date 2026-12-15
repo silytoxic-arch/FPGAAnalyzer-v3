@@ -695,6 +695,12 @@ target_link_libraries(fpga_m3_b_close_tests PRIVATE fpga_core fpga_build_options
 add_test(NAME m3_b_close_unit COMMAND fpga_m3_b_close_tests)
 set_tests_properties(m3_b_close_unit PROPERTIES TIMEOUT 180)
 
+add_executable(fpga_m3_b_patch_01_tests m3_b_patch_01_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_b_patch_01_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_b_patch_01_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_b_patch_01_unit COMMAND fpga_m3_b_patch_01_tests)
+set_tests_properties(m3_b_patch_01_unit PROPERTIES TIMEOUT 180)
+
 if(FPGA_ANALYZER_BUILD_GUI)
     add_executable(fpga_gui_m0_5_r_incomplete_tests gui_m0_5_r_incomplete_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
     target_link_libraries(fpga_gui_m0_5_r_incomplete_tests PRIVATE fpga_gui fpga_build_options)

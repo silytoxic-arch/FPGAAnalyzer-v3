@@ -45,11 +45,23 @@ struct YosysBackendReport {
     YosysCacheTelemetry cacheTelemetry;
 };
 
+struct ParamEnvTraversalStats {
+    std::size_t budget{0};
+    std::size_t statesProcessed{0};
+    std::size_t statesPending{0};
+    std::size_t statesEnqueued{0};
+    std::size_t statesDeduplicated{0};
+    std::size_t statesPrunedIrrelevant{0};
+    bool limitExceeded{false};
+    std::string stopReason{"not_needed"}; // "not_needed" | "completed" | "budget_exhausted_with_pending"
+};
+
 struct VerilogDependencyDiscovery {
     std::vector<std::filesystem::path> dependencies;
     bool incomplete{false};
     std::string incompleteReason;
     bool sawReadmem{false};
+    ParamEnvTraversalStats paramEnvStats;
 };
 
 // Macro- and conditional-aware dependency discovery (direct/nested/macro `include + $readmemh/$readmemb)
@@ -58,7 +70,8 @@ struct VerilogDependencyDiscovery {
     const std::vector<std::filesystem::path>& verilogFiles,
     const std::vector<std::filesystem::path>& includeDirs,
     const std::vector<std::string>& defines,
-    const std::filesystem::path& cwd = {});
+    const std::filesystem::path& cwd = {},
+    std::size_t maxParamEnvStates = 256);
 
 // Locate a native `yosys` or `yowasp-yosys` executable (optional user hint checked first).
 [[nodiscard]] std::optional<std::filesystem::path>

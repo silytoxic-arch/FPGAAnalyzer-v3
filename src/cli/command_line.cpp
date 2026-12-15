@@ -1344,9 +1344,11 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         exitCode = 0;
     }
 
-    // M3-B04: Only persist strictly COMPLETE reports to pure-static FPGACACHE5 disk cache!
+    // M3-B04 / M3-B-PATCH-01: Only persist strictly COMPLETE reports with closed dependency discovery
+    // to pure-static FPGACACHE6 disk cache!
     if (useDiskCache && diskCacheFingerprint && exitCode != 2 &&
-        result.completeness.complete && result.errors.empty()) {
+        result.completeness.complete && result.errors.empty() &&
+        !result.dependencyDiscoveryIncomplete && !activeDiscoveryIncomplete) {
         analysis::DiskReportCacheEntry entry;
         entry.exitCode = exitCode;
         entry.completenessStatus = std::string(analysis::completenessStatusName(result.completeness.status));

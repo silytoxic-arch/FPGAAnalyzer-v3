@@ -273,6 +273,91 @@ int main(int argc, char* argv[]) {
                   "GUI CLOSE-01: exportReportBytesToPath blocks overwriting cross-file #/*gui*/( ROM init.hex");
         }
 
+        // 6c. M3-B-PATCH-01 (T05): 256 distinct wrap->child instances with target init.hex at last position
+        {
+            const fs::path projPatch01 = tmpRoot / "proj_patch01_256_last_gui";
+            fs::create_directories(projPatch01);
+            writeFile(projPatch01 / "default.hex", "AA\n55\n");
+            writeFile(projPatch01 / "init.hex", "DE\nAD\n");
+            writeFile(projPatch01 / "child.v",
+                "module child(input wire a, output wire [7:0] q);\n"
+                "  parameter FILE = \"default.hex\";\n"
+                "  reg [7:0] mem [0:1];\n"
+                "  initial $readmemh(FILE, mem);\n"
+                "  assign q = mem[a];\n"
+                "endmodule\n");
+            writeFile(projPatch01 / "wrap.v",
+                "module wrap #(parameter P = \"default.hex\")\n"
+                "  (input wire a, output wire [7:0] q);\n"
+                "  child #(.FILE(P)) c(a, q);\n"
+                "endmodule\n");
+            std::ostringstream top256;
+            top256 << "module top(input wire a, output wire [7:0] q);\n";
+            for (int idx = 0; idx < 255; ++idx) {
+                const std::string rname = "r" + std::to_string(idx) + ".hex";
+                writeFile(projPatch01 / rname, "12\n34\n");
+                top256 << "  wrap #(.P(\"" << rname << "\")) w" << idx << "(a,);\n";
+            }
+            top256 << "  wrap #(.P(\"init.hex\")) last(a, q);\n"
+                   << "endmodule\n";
+            writeFile(projPatch01 / "top.v", top256.str());
+            std::error_code symEc;
+            const fs::path symInit = projPatch01 / "link_init.hex";
+            fs::create_symlink(projPatch01 / "init.hex", symInit, symEc);
+            const bool madeSym = !symEc;
+
+            win.openProjectPath(QString::fromStdString(core::pathToUtf8(projPatch01)));
+            waitUntilIdle(win);
+            check(win.lastAnalysisResult().has_value() &&
+                  win.lastAnalysisResult()->dependencyDiscoveryIncomplete &&
+                  win.lastAnalysisResult()->dependencyDiscoveryIncompleteReason == "parameter_environment_limit_exceeded",
+                  "GUI PATCH-01 (T05): 256-last propagates dependencyDiscoveryIncomplete=parameter_environment_limit_exceeded to MainWindow");
+
+            QString exportErr;
+            const bool initBlocked = !win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(projPatch01 / "init.hex")),
+                QByteArray("SHOULD_NOT_OVERWRITE_256"), exportErr);
+            std::ifstream ifsInit(projPatch01 / "init.hex", std::ios::binary);
+            const std::string initAfter((std::istreambuf_iterator<char>(ifsInit)), {});
+            const bool validReason =
+                exportErr.contains(QStringLiteral("parameter_environment_limit_exceeded")) ||
+                exportErr.contains(QStringLiteral("拒绝覆盖受保护输入或依赖文件"));
+            check(initBlocked && initAfter == "DE\nAD\n" && validReason,
+                  "GUI PATCH-01 (T05): 256-last export to init.hex refused cleanly without overwriting");
+
+            // Also verify fail-closed incomplete-discovery protection on another existing file in the project
+            const fs::path otherExisting = projPatch01 / "existing_asset.dat";
+            writeFile(otherExisting, "KEEP_ME\n");
+            QString failClosedErr;
+            const bool failClosedBlocked = !win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(otherExisting)),
+                QByteArray("SHOULD_NOT_OVERWRITE_OTHER"), failClosedErr);
+            check(failClosedBlocked &&
+                  readFile(otherExisting) == "KEEP_ME\n" &&
+                  failClosedErr.contains(QStringLiteral("parameter_environment_limit_exceeded")),
+                  "GUI PATCH-01 (T05): 256-last fail-closed guard blocks existing asset with parameter_environment_limit_exceeded");
+
+            if (madeSym) {
+                QString symErr;
+                const bool symBlocked = !win.exportReportBytesToPath(
+                    QString::fromStdString(core::pathToUtf8(symInit)),
+                    QByteArray("SHOULD_NOT_OVERWRITE_SYM"), symErr);
+                std::ifstream ifsInit2(projPatch01 / "init.hex", std::ios::binary);
+                const std::string initAfter2((std::istreambuf_iterator<char>(ifsInit2)), {});
+                check(symBlocked && initAfter2 == "DE\nAD\n" &&
+                      fs::is_symlink(symInit) && fs::read_symlink(symInit) == (projPatch01 / "init.hex"),
+                      "GUI PATCH-01 (T05): 256-last export to symlink alias refused without touching link/target");
+            }
+
+            QString safeErr;
+            const fs::path safeOut = tmpRoot / "gui_patch01_safe_export.json";
+            const bool safeOk = win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(safeOut)),
+                QByteArray("{\"ok\":true}\n"), safeErr);
+            check(safeOk && fs::exists(safeOut),
+                  "GUI PATCH-01 (T05): 256-last export to safe new path succeeds");
+        }
+
         // 7. Close window while running -> no hang / no use-after-free on destructor!
         win.triggerAnalysis();
         win.close();
