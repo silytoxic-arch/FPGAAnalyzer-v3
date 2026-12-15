@@ -1918,8 +1918,15 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
             }
         }
         std::sort(uniquePaths.begin(), uniquePaths.end());
+        // Assign the SAME rank to paths equivalent under std::filesystem::path::operator<
+        // (e.g., Windows '/' vs '\' separators for the same file) so violations within one file
+        // always sort strictly by (line, column, ruleId) identically across Windows and POSIX.
+        std::uint32_t currentRank = 0;
         for (std::uint32_t r = 0; r < uniquePaths.size(); ++r) {
-            pathToRank[uniquePaths[r].native()] = r;
+            if (r > 0 && uniquePaths[r - 1] < uniquePaths[r]) {
+                ++currentRank;
+            }
+            pathToRank[uniquePaths[r].native()] = currentRank;
         }
         struct SortRec {
             std::uint32_t idx;

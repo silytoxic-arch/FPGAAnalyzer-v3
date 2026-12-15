@@ -793,7 +793,7 @@ pub fn entry_lookup(
         }
     };
 
-    let mut manifest: EntryManifest = match serde_json::from_slice(&manifest_bytes) {
+    let manifest: EntryManifest = match serde_json::from_slice(&manifest_bytes) {
         Ok(m) => m,
         Err(e) => {
             let mut o = LookupOutcome::empty(LookupStatus::Corrupt, format!("manifest_json_corrupt: {}", e));
@@ -1018,13 +1018,27 @@ pub fn entry_lookup(
         return o;
     }
 
-    // Best-effort LRU access timestamp refresh (never fails a valid hit if read-only)
-    manifest.last_accessed_unix_ms = now_unix_ms();
-    if let Ok(updated) = serde_json::to_vec(&manifest) {
+    // Best-effort LRU access timestamp refresh (never fails a valid hit if read-only or contended).
+    // Guarded by a non-blocking 0ms budget lock + payload_sha256 re-check so a reader can never
+    // overwrite a concurrent writer's newer manifest or recreate an evicted manifest.
+    if let Ok(Some(_lru_bg)) = acquire_budget_lock_at(&ns, 0) {
         #[cfg(unix)]
-        let _ = ns.write_private_file_atomic_at(&ns.entries_dir, &manifest_name, &updated, "lru");
+        let cur_m_res = ns.read_private_file_bounded_at(&ns.entries_dir, &manifest_name, MAX_MANIFEST_BYTES);
         #[cfg(not(unix))]
-        let _ = ns.write_private_file_atomic_at("entries", &manifest_name, &updated, "lru");
+        let cur_m_res = ns.read_private_file_bounded_at("entries", &manifest_name, MAX_MANIFEST_BYTES);
+        if let Ok(cur_mb) = cur_m_res {
+            if let Ok(mut cur_m) = serde_json::from_slice::<EntryManifest>(&cur_mb) {
+                if cur_m.payload_sha256 == actual_payload_sha {
+                    cur_m.last_accessed_unix_ms = now_unix_ms();
+                    if let Ok(updated) = serde_json::to_vec(&cur_m) {
+                        #[cfg(unix)]
+                        let _ = ns.write_private_file_atomic_at(&ns.entries_dir, &manifest_name, &updated, "lru");
+                        #[cfg(not(unix))]
+                        let _ = ns.write_private_file_atomic_at("entries", &manifest_name, &updated, "lru");
+                    }
+                }
+            }
+        }
     }
 
     LookupOutcome {
@@ -1057,6 +1071,17 @@ fn empty_commit(status: CommitStatus, reason: impl Into<String>, write_ms: f64, 
     }
 }
 
+/// Test-only commit sync/fault hooks. Strictly gated under `#[cfg(test)]` so zero fault-injection
+/// code ever compiles into release `fpga_ffi` or product binaries (M3-A-R03).
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+#[derive(Default)]
+struct TestCommitHooks<'a> {
+    after_ns_verified: Option<&'a dyn Fn(&VerifiedNamespace)>,
+    after_payload_before_manifest: Option<&'a dyn Fn(&VerifiedNamespace) -> bool>,
+    after_manifest_before_cleanup: Option<&'a dyn Fn(&VerifiedNamespace)>,
+}
+
 /// Atomically commit a validated RTLIL JSON entry into L2 with:
 /// - Namespace-wide short `BudgetLock` (`_budget.lock`) preventing cross-key concurrent over-budget commits
 /// - Automatic dead orphan payload & dead temp reclamation prior to budget check
@@ -1064,16 +1089,21 @@ fn empty_commit(status: CommitStatus, reason: impl Into<String>, write_ms: f64, 
 /// - Active-safe LRU eviction skipping entries locked by other processes
 /// - FD-anchored born-0600 atomic write (payload FIRST, then manifest) with `(dev, ino)` identity re-check.
 pub fn entry_commit(cfg: &CacheConfig, manifest: EntryManifest, payload: &[u8]) -> CommitOutcome {
-    entry_commit_internal(cfg, manifest, payload, None, None)
+    #[cfg(test)]
+    {
+        entry_commit_internal(cfg, manifest, payload, &TestCommitHooks::default())
+    }
+    #[cfg(not(test))]
+    {
+        entry_commit_internal(cfg, manifest, payload)
+    }
 }
 
-#[allow(clippy::type_complexity)]
 fn entry_commit_internal(
     cfg: &CacheConfig,
     mut manifest: EntryManifest,
     payload: &[u8],
-    after_ns_verified_hook: Option<&dyn Fn(&VerifiedNamespace)>,
-    after_payload_before_manifest_hook: Option<&dyn Fn(&VerifiedNamespace) -> bool>,
+    #[cfg(test)] hooks: &TestCommitHooks<'_>,
 ) -> CommitOutcome {
     let t_start = Instant::now();
     if !is_valid_hex_key(&manifest.synth_key_sha256) || !is_valid_hex_key(&manifest.tool_key_sha256) {
@@ -1105,7 +1135,8 @@ fn entry_commit_internal(
         }
     };
 
-    if let Some(hook) = after_ns_verified_hook {
+    #[cfg(test)]
+    if let Some(hook) = hooks.after_ns_verified {
         hook(&ns);
     }
 
@@ -1276,7 +1307,8 @@ fn entry_commit_internal(
     }
 
     // Test-only controlled crash/sync point between payload publish and manifest publish
-    if let Some(hook) = after_payload_before_manifest_hook {
+    #[cfg(test)]
+    if let Some(hook) = hooks.after_payload_before_manifest {
         if !hook(&ns) {
             let (final_usage, _) = reclaim_and_measure_locked(&ns, false, None);
             return CommitOutcome {
@@ -1316,6 +1348,12 @@ fn entry_commit_internal(
             budget_lock_wait_ms,
             usage: final_usage,
         };
+    }
+
+    // Test-only controlled crash/sync point AFTER manifest commit, BEFORE hint cleanup & budget lock release
+    #[cfg(test)]
+    if let Some(hook) = hooks.after_manifest_before_cleanup {
+        hook(&ns);
     }
 
     // Clean any obsolete learning hint for this key once committed
@@ -1624,12 +1662,14 @@ mod tests {
                 &cfg_swap,
                 manifest,
                 payload,
-                Some(&|_| {
-                    // Deterministically swap swap_dir -> symlink to sentinel RIGHT AFTER open_or_create!
-                    fs::rename(&swap_dir, &moved_aside).unwrap();
-                    symlink(&sentinel, &swap_dir).unwrap();
-                }),
-                None,
+                &TestCommitHooks {
+                    after_ns_verified: Some(&|_| {
+                        // Deterministically swap swap_dir -> symlink to sentinel RIGHT AFTER open_or_create!
+                        fs::rename(&swap_dir, &moved_aside).unwrap();
+                        symlink(&sentinel, &swap_dir).unwrap();
+                    }),
+                    ..Default::default()
+                },
             );
             assert_eq!(c.status, CommitStatus::IoError);
             assert!(
@@ -1719,8 +1759,10 @@ mod tests {
             &cfg,
             mk_m(&k_crash),
             &payload,
-            None,
-            Some(&|_| false), // Abort right after payload write, before manifest publish!
+            &TestCommitHooks {
+                after_payload_before_manifest: Some(&|_| false), // Abort right after payload write, before manifest publish!
+                ..Default::default()
+            },
         );
         assert_eq!(crash_res.status, CommitStatus::IoError);
 
@@ -1939,11 +1981,13 @@ mod tests {
             &cfg_swap,
             manifest,
             payload,
-            Some(&|_| {
-                fs::rename(&swap_dir, &moved_aside).unwrap();
-                create_windows_junction(&swap_dir, &sentinel);
-            }),
-            None,
+            &TestCommitHooks {
+                after_ns_verified: Some(&|_| {
+                    fs::rename(&swap_dir, &moved_aside).unwrap();
+                    create_windows_junction(&swap_dir, &sentinel);
+                }),
+                ..Default::default()
+            },
         );
         assert_eq!(c.status, CommitStatus::IoError);
         assert!(
@@ -2069,6 +2113,882 @@ mod tests {
 
         assert_eq!(sha256_file_hex(&v2_sentinel).unwrap().0, v2_sha_before);
         let _ = fs::remove_dir(proj.join("alias"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m3_a_r02_windows_volume_policy_branches() {
+        use fs_sec::{
+            validate_windows_volume_policy, WindowsVolumeProbe, WIN_DRIVE_CDROM, WIN_DRIVE_FIXED,
+            WIN_DRIVE_REMOTE, WIN_DRIVE_REMOVABLE, WIN_DRIVE_UNKNOWN, WIN_FILE_PERSISTENT_ACLS,
+        };
+
+        // 1. Local fixed NTFS with persistent ACLs -> ACCEPTED
+        let ok_ntfs = WindowsVolumeProbe {
+            drive_root: "C:\\".to_string(),
+            drive_type: WIN_DRIVE_FIXED,
+            fs_name: Some("NTFS".to_string()),
+            fs_flags: Some(WIN_FILE_PERSISTENT_ACLS),
+            query_error: None,
+        };
+        assert!(validate_windows_volume_policy(&ok_ntfs).is_ok());
+
+        // 2. Mapped network drive (DRIVE_REMOTE) -> REJECTED
+        let remote = WindowsVolumeProbe {
+            drive_root: "Z:\\".to_string(),
+            drive_type: WIN_DRIVE_REMOTE,
+            fs_name: None,
+            fs_flags: None,
+            query_error: None,
+        };
+        let err_remote = validate_windows_volume_policy(&remote).unwrap_err();
+        assert_eq!(err_remote.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err_remote.to_string().contains("DRIVE_REMOTE"));
+
+        // 3. Non-NTFS filesystems (FAT32 / exFAT) -> REJECTED
+        for fs_kind in ["FAT32", "exFAT", "ReFS"] {
+            let non_ntfs = WindowsVolumeProbe {
+                drive_root: "E:\\".to_string(),
+                drive_type: WIN_DRIVE_FIXED,
+                fs_name: Some(fs_kind.to_string()),
+                fs_flags: Some(WIN_FILE_PERSISTENT_ACLS),
+                query_error: None,
+            };
+            let err = validate_windows_volume_policy(&non_ntfs).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(err.to_string().contains(fs_kind));
+        }
+
+        // 4. NTFS missing FILE_PERSISTENT_ACLS -> REJECTED
+        let no_acls = WindowsVolumeProbe {
+            drive_root: "D:\\".to_string(),
+            drive_type: WIN_DRIVE_FIXED,
+            fs_name: Some("NTFS".to_string()),
+            fs_flags: Some(0),
+            query_error: None,
+        };
+        let err_acls = validate_windows_volume_policy(&no_acls).unwrap_err();
+        assert_eq!(err_acls.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err_acls.to_string().contains("FILE_PERSISTENT_ACLS"));
+
+        // 5. GetVolumeInformationW failure -> REJECTED
+        let query_fail = WindowsVolumeProbe {
+            drive_root: "C:\\".to_string(),
+            drive_type: WIN_DRIVE_FIXED,
+            fs_name: None,
+            fs_flags: None,
+            query_error: Some("os error 21: device not ready".to_string()),
+        };
+        let err_qf = validate_windows_volume_policy(&query_fail).unwrap_err();
+        assert_eq!(err_qf.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err_qf.to_string().contains("volume information query failed"));
+
+        // 6. Unknown / removable / CDROM drive types -> REJECTED
+        for dt in [WIN_DRIVE_UNKNOWN, WIN_DRIVE_REMOVABLE, WIN_DRIVE_CDROM] {
+            let other = WindowsVolumeProbe {
+                drive_root: "F:\\".to_string(),
+                drive_type: dt,
+                fs_name: Some("NTFS".to_string()),
+                fs_flags: Some(WIN_FILE_PERSISTENT_ACLS),
+                query_error: None,
+            };
+            assert_eq!(
+                validate_windows_volume_policy(&other).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn run_icacls(args: &[&str]) {
+        let out = std::process::Command::new("icacls")
+            .args(args)
+            .output()
+            .expect("spawn icacls");
+        assert!(
+            out.status.success(),
+            "icacls {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn m3_a_r01_r02_windows_acl_owner_and_volume_boundary() {
+        let root = mk_temp_dir("m3a_r01_acl");
+        let src = root.join("top.v");
+        fs::write(&src, "module top; endmodule\n").unwrap();
+        let dep = snapshot_dependency(&src.to_string_lossy(), &src).unwrap();
+        let k = sha256_hex(b"r01_acl_key");
+        let t = sha256_hex(b"r01_acl_tool");
+        let payload = br#"{"modules":{"top":{}}}"#;
+        let manifest = EntryManifest {
+            format_version: CACHE_FORMAT_VERSION,
+            synth_key_sha256: k.clone(),
+            tool_key_sha256: t.clone(),
+            payload_bytes: payload.len() as u64,
+            payload_sha256: sha256_hex(payload),
+            modules_elaborated: 1,
+            blackbox_modules: 0,
+            has_synthesizable_module: true,
+            dependencies: vec![dep],
+            negative_probes: vec![],
+            created_unix_ms: 0,
+            last_accessed_unix_ms: 0,
+        };
+
+        // Case 1: Born-private auto-created cache directory -> commit & lookup succeed!
+        let private_cache = root.join("born_private_cache");
+        let cfg_priv = CacheConfig::new(&private_cache);
+        assert_eq!(
+            entry_commit(&cfg_priv, manifest.clone(), payload).status,
+            CommitStatus::Committed
+        );
+        assert_eq!(entry_lookup(&cfg_priv, &k, &t).status, LookupStatus::Hit);
+
+        // Case 2: Isolated fixture dir granted Everyone:(OI)(CI)(M) -> MUST reject without writing/evicting!
+        let world_dir = root.join("world_writable_cache");
+        fs::create_dir_all(&world_dir).unwrap();
+        let world_sentinel = world_dir.join("sentinel.txt");
+        fs::write(&world_sentinel, "KEEP_INTACT").unwrap();
+        run_icacls(&[&world_dir.to_string_lossy(), "/grant", "*S-1-1-0:(OI)(CI)(M)"]);
+        let cfg_world = CacheConfig::new(&world_dir);
+        let lk_world = entry_lookup(&cfg_world, &k, &t);
+        assert_eq!(lk_world.status, LookupStatus::CacheUnavailable);
+        assert!(
+            lk_world.reason.contains("untrusted writable DACL"),
+            "unexpected reason: {}",
+            lk_world.reason
+        );
+        let cm_world = entry_commit(&cfg_world, manifest.clone(), payload);
+        assert_eq!(cm_world.status, CommitStatus::IoError);
+        assert!(
+            !world_dir.join(fs_sec::NAMESPACE_DIR_NAME).exists(),
+            "must not create namespace in untrusted world-writable dir"
+        );
+        assert_eq!(fs::read_to_string(&world_sentinel).unwrap(), "KEEP_INTACT");
+
+        // Case 3: Inherited untrusted permission (parent grants BUILTIN\Users:(OI)(CI)(M)) -> child MUST reject!
+        let inh_parent = root.join("inherited_users_parent");
+        fs::create_dir_all(&inh_parent).unwrap();
+        run_icacls(&[&inh_parent.to_string_lossy(), "/grant", "*S-1-5-32-545:(OI)(CI)(M)"]);
+        let inh_child = inh_parent.join("child_cache");
+        fs::create_dir_all(&inh_child).unwrap();
+        let lk_inh = entry_lookup(&CacheConfig::new(&inh_child), &k, &t);
+        assert_eq!(lk_inh.status, LookupStatus::CacheUnavailable);
+        assert!(
+            lk_inh.reason.contains("inherited=true"),
+            "expected inherited=true reason, got: {}",
+            lk_inh.reason
+        );
+        assert!(!inh_child.join(fs_sec::NAMESPACE_DIR_NAME).exists());
+
+        // Case 4: READ_CONTROL denied (unable to obtain ownership/DACL) -> MUST reject cleanly!
+        let denied_dir = root.join("read_control_denied");
+        fs::create_dir_all(&denied_dir).unwrap();
+        run_icacls(&[&denied_dir.to_string_lossy(), "/deny", "*S-1-1-0:(RC)"]);
+        let lk_denied = entry_lookup(&CacheConfig::new(&denied_dir), &k, &t);
+        assert_eq!(lk_denied.status, LookupStatus::CacheUnavailable);
+        assert_eq!(
+            entry_commit(&CacheConfig::new(&denied_dir), manifest.clone(), payload).status,
+            CommitStatus::IoError
+        );
+        // Restore READ_CONTROL so cleanup succeeds cleanly.
+        run_icacls(&[&denied_dir.to_string_lossy(), "/remove:d", "*S-1-1-0"]);
+
+        // Case 5: Post-open ACL weakening between open_or_create and commit -> verify_still_bound() MUST catch!
+        let weaken_dir = root.join("post_open_weaken");
+        let weaken_dir_clone = weaken_dir.clone();
+        let c_weaken = entry_commit_internal(
+            &CacheConfig::new(&weaken_dir),
+            manifest.clone(),
+            payload,
+            &TestCommitHooks {
+                after_ns_verified: Some(&move |_| {
+                    run_icacls(&[
+                        &weaken_dir_clone.to_string_lossy(),
+                        "/grant",
+                        "*S-1-1-0:(OI)(CI)(M)",
+                    ]);
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(c_weaken.status, CommitStatus::IoError);
+        assert!(
+            c_weaken.reason.contains("untrusted writable DACL")
+                || c_weaken.reason.contains("namespace_rebind_failed"),
+            "unexpected post-open weaken reason: {}",
+            c_weaken.reason
+        );
+
+        // Case 6: Single-file ACL weakening on manifest -> entry_lookup & entry_commit MUST reject!
+        let mp = private_cache
+            .join(fs_sec::NAMESPACE_DIR_NAME)
+            .join("entries")
+            .join(format!("{}.manifest.json", k));
+        run_icacls(&[&mp.to_string_lossy(), "/grant", "*S-1-1-0:(M)"]);
+        let lk_file_weak = entry_lookup(&cfg_priv, &k, &t);
+        assert_ne!(lk_file_weak.status, LookupStatus::Hit);
+        assert!(
+            lk_file_weak.reason.contains("untrusted writable DACL"),
+            "unexpected file weaken reason: {}",
+            lk_file_weak.reason
+        );
+        let cm_file_weak = entry_commit(&cfg_priv, manifest.clone(), payload);
+        assert_eq!(cm_file_weak.status, CommitStatus::IoError);
+        run_icacls(&[&mp.to_string_lossy(), "/remove:g", "*S-1-1-0"]);
+        assert_eq!(entry_lookup(&cfg_priv, &k, &t).status, LookupStatus::Hit);
+
+        // Case 7: M3-A-R02 injectable volume probe overrides via full open_or_create/lookup/commit path!
+        let vol_cache = root.join("vol_probe_cache");
+        for probe in [
+            fs_sec::WindowsVolumeProbe {
+                drive_root: "Z:\\".to_string(),
+                drive_type: fs_sec::WIN_DRIVE_REMOTE,
+                fs_name: None,
+                fs_flags: None,
+                query_error: None,
+            },
+            fs_sec::WindowsVolumeProbe {
+                drive_root: "E:\\".to_string(),
+                drive_type: fs_sec::WIN_DRIVE_FIXED,
+                fs_name: Some("FAT32".to_string()),
+                fs_flags: Some(0),
+                query_error: None,
+            },
+            fs_sec::WindowsVolumeProbe {
+                drive_root: "C:\\".to_string(),
+                drive_type: fs_sec::WIN_DRIVE_FIXED,
+                fs_name: None,
+                fs_flags: None,
+                query_error: Some("simulated GetVolumeInformationW failure".to_string()),
+            },
+        ] {
+            fs_sec::set_test_win_volume_probe_override(Some(probe));
+            let lk_vol = entry_lookup(&CacheConfig::new(&vol_cache), &k, &t);
+            let cm_vol = entry_commit(&CacheConfig::new(&vol_cache), manifest.clone(), payload);
+            fs_sec::set_test_win_volume_probe_override(None);
+            assert_eq!(lk_vol.status, LookupStatus::CacheUnavailable);
+            assert_eq!(cm_vol.status, CommitStatus::IoError);
+            assert!(!vol_cache.exists(), "must not create cache dir on rejected volume");
+        }
+
+        // Cleanup test fixtures (never touched any user dirs)
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn wait_for_file_exists(path: &Path, timeout_ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while Instant::now() < deadline {
+            if path.is_file() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        path.is_file()
+    }
+
+    #[test]
+    #[ignore]
+    fn m3_a_r03_crash_worker() {
+        let stage = std::env::var("FPGA_M3AR03_CRASH_STAGE").expect("CRASH_STAGE env");
+        let cache_dir = PathBuf::from(std::env::var("FPGA_M3AR03_CACHE_DIR").expect("CACHE_DIR env"));
+        let src_path = PathBuf::from(std::env::var("FPGA_M3AR03_SRC_PATH").expect("SRC_PATH env"));
+        let ready_file = PathBuf::from(std::env::var("FPGA_M3AR03_READY_FILE").expect("READY_FILE env"));
+        let key = std::env::var("FPGA_M3AR03_KEY").expect("KEY env");
+        let tool = std::env::var("FPGA_M3AR03_TOOL").expect("TOOL env");
+
+        let dep = snapshot_dependency(&src_path.to_string_lossy(), &src_path).unwrap();
+        let payload = vec![b'P'; 4096];
+        let mut cfg = CacheConfig::new(&cache_dir);
+        cfg.max_entry_bytes = 64 * 1024;
+        cfg.max_total_bytes = 64 * 1024;
+        cfg.lock_timeout_ms = 5_000;
+
+        let manifest = EntryManifest {
+            format_version: CACHE_FORMAT_VERSION,
+            synth_key_sha256: key.clone(),
+            tool_key_sha256: tool.clone(),
+            payload_bytes: payload.len() as u64,
+            payload_sha256: sha256_hex(&payload),
+            modules_elaborated: 1,
+            blackbox_modules: 0,
+            has_synthesizable_module: true,
+            dependencies: vec![dep],
+            negative_probes: vec![],
+            created_unix_ms: 0,
+            last_accessed_unix_ms: 0,
+        };
+
+        // Pre-seed a hint file so stage 3 can prove crash happened AFTER manifest publish, BEFORE hint cleanup.
+        let _ = hint_store(
+            &cfg,
+            HintRecord {
+                format_version: CACHE_FORMAT_VERSION,
+                synth_key_sha256: key.clone(),
+                tool_key_sha256: tool.clone(),
+                discovered_paths: vec![src_path.to_string_lossy().into_owned()],
+                created_unix_ms: 0,
+            },
+        );
+
+        let _key_lock = acquire_key_lock(&cfg, &key).unwrap().unwrap();
+        let ready_clone = ready_file.clone();
+        let pid = std::process::id();
+
+        match stage.as_str() {
+            "mid_tmp_write" => {
+                let stage_clone = stage.clone();
+                fs_sec::set_test_mid_tmp_write_hook(Some(Box::new(move |tmp_name: &str| {
+                    let marker = serde_json::json!({
+                        "stage": stage_clone,
+                        "pid": pid,
+                        "tmp_name": tmp_name,
+                    });
+                    let _ = fs::write(&ready_clone, marker.to_string());
+                    // Block indefinitely until parent hard-kills this process (TerminateProcess / SIGKILL).
+                    std::thread::sleep(Duration::from_secs(60));
+                })));
+                let _ = entry_commit_internal(&cfg, manifest, &payload, &TestCommitHooks::default());
+                fs_sec::set_test_mid_tmp_write_hook(None);
+            }
+            "after_payload_before_manifest" => {
+                let key_c = key.clone();
+                let stage_c = stage.clone();
+                let _ = entry_commit_internal(
+                    &cfg,
+                    manifest,
+                    &payload,
+                    &TestCommitHooks {
+                        after_payload_before_manifest: Some(&move |ns| {
+                            let payload_path = ns.ns_path.join("entries").join(format!("{}.payload.json", key_c));
+                            let manifest_path = ns.ns_path.join("entries").join(format!("{}.manifest.json", key_c));
+                            let marker = serde_json::json!({
+                                "stage": stage_c,
+                                "pid": pid,
+                                "payload_exists": payload_path.is_file(),
+                                "manifest_exists": manifest_path.is_file(),
+                            });
+                            let _ = fs::write(&ready_clone, marker.to_string());
+                            std::thread::sleep(Duration::from_secs(60));
+                            true
+                        }),
+                        ..Default::default()
+                    },
+                );
+            }
+            "after_manifest_before_cleanup" => {
+                let key_c = key.clone();
+                let stage_c = stage.clone();
+                let _ = entry_commit_internal(
+                    &cfg,
+                    manifest,
+                    &payload,
+                    &TestCommitHooks {
+                        after_manifest_before_cleanup: Some(&move |ns| {
+                            let payload_path = ns.ns_path.join("entries").join(format!("{}.payload.json", key_c));
+                            let manifest_path = ns.ns_path.join("entries").join(format!("{}.manifest.json", key_c));
+                            let hint_path = ns.ns_path.join("hints").join(format!("{}.hint.json", key_c));
+                            let marker = serde_json::json!({
+                                "stage": stage_c,
+                                "pid": pid,
+                                "payload_exists": payload_path.is_file(),
+                                "manifest_exists": manifest_path.is_file(),
+                                "hint_exists": hint_path.is_file(),
+                            });
+                            let _ = fs::write(&ready_clone, marker.to_string());
+                            std::thread::sleep(Duration::from_secs(60));
+                        }),
+                        ..Default::default()
+                    },
+                );
+            }
+            other => panic!("unknown crash stage: {}", other),
+        }
+    }
+
+    #[test]
+    fn m3_a_r03_three_point_real_process_termination_recovery() {
+        let root = mk_temp_dir("m3a_r03_crash");
+        let exe = std::env::current_exe().expect("current_exe");
+        let src = root.join("crash_top.v");
+        fs::write(&src, "module crash_top; endmodule\n").unwrap();
+        let dep = snapshot_dependency(&src.to_string_lossy(), &src).unwrap();
+        let tool = sha256_hex(b"r03_crash_tool");
+        let expected_payload = vec![b'P'; 4096];
+        let expected_sha = sha256_hex(&expected_payload);
+
+        let mut records = Vec::new();
+
+        for stage in [
+            "mid_tmp_write",
+            "after_payload_before_manifest",
+            "after_manifest_before_cleanup",
+        ] {
+            let cache_dir = root.join(format!("cache_{}", stage));
+            let ready_file = root.join(format!("ready_{}.json", stage));
+            let key = sha256_hex(format!("r03_crash_key_{}", stage).as_bytes());
+            let mut cfg = CacheConfig::new(&cache_dir);
+            cfg.max_entry_bytes = 64 * 1024;
+            cfg.max_total_bytes = 64 * 1024;
+            cfg.lock_timeout_ms = 2_000;
+
+            let mut child = std::process::Command::new(&exe)
+                .args(["--exact", "tests::m3_a_r03_crash_worker", "--ignored", "--nocapture"])
+                .env("FPGA_M3AR03_CRASH_STAGE", stage)
+                .env("FPGA_M3AR03_CACHE_DIR", &cache_dir)
+                .env("FPGA_M3AR03_SRC_PATH", &src)
+                .env("FPGA_M3AR03_READY_FILE", &ready_file)
+                .env("FPGA_M3AR03_KEY", &key)
+                .env("FPGA_M3AR03_TOOL", &tool)
+                .spawn()
+                .expect("spawn crash worker");
+
+            assert!(
+                wait_for_file_exists(&ready_file, 15_000),
+                "crash worker did not reach sync point '{}' in time",
+                stage
+            );
+            let marker_text = fs::read_to_string(&ready_file).unwrap();
+            let marker_json: serde_json::Value = serde_json::from_str(&marker_text).unwrap();
+
+            // Verify the child REALLY holds the key lock while paused at the sync point!
+            let mut zero_cfg = cfg.clone();
+            zero_cfg.lock_timeout_ms = 0;
+            let contended = acquire_key_lock(&zero_cfg, &key).unwrap();
+            assert!(
+                contended.is_none(),
+                "expected key lock held by live child at sync point '{}'",
+                stage
+            );
+
+            // Hard-kill the writer process (TerminateProcess on Windows / SIGKILL on Unix)!
+            let child_pid = child.id();
+            child.kill().expect("hard kill child process");
+            let exit_status = child.wait().expect("wait killed child");
+            assert!(
+                !exit_status.success(),
+                "killed child at '{}' unexpectedly exited with success",
+                stage
+            );
+
+            // Lock MUST be immediately released by OS after process termination!
+            let post_kill_lock = acquire_key_lock(&zero_cfg, &key).unwrap();
+            assert!(
+                post_kill_lock.is_some(),
+                "OS did not release key lock after hard kill at '{}'",
+                stage
+            );
+            drop(post_kill_lock);
+
+            let ns_dir = cache_dir.join(fs_sec::NAMESPACE_DIR_NAME);
+            let usage_before_reclaim = inspect_usage(&cfg, false).unwrap();
+            let post_kill_lookup = entry_lookup(&cfg, &key, &tool);
+
+            match stage {
+                "mid_tmp_write" => {
+                    assert!(
+                        marker_json["tmp_name"].as_str().unwrap_or("").ends_with(".part"),
+                        "expected partial tmp artifact in marker: {}",
+                        marker_text
+                    );
+                    assert!(
+                        usage_before_reclaim.temp_bytes > 0,
+                        "expected partial temp bytes visible before reclaim at mid_tmp_write"
+                    );
+                    assert_eq!(
+                        post_kill_lookup.status,
+                        LookupStatus::Miss,
+                        "partial temp file must NEVER produce a cache Hit"
+                    );
+                }
+                "after_payload_before_manifest" => {
+                    assert_eq!(marker_json["payload_exists"], serde_json::json!(true));
+                    assert_eq!(marker_json["manifest_exists"], serde_json::json!(false));
+                    assert!(
+                        usage_before_reclaim.orphan_bytes >= expected_payload.len() as u64,
+                        "expected orphan payload bytes visible before reclaim"
+                    );
+                    assert_eq!(
+                        post_kill_lookup.status,
+                        LookupStatus::Miss,
+                        "orphan payload without manifest must NEVER produce a cache Hit"
+                    );
+                }
+                "after_manifest_before_cleanup" => {
+                    assert_eq!(marker_json["payload_exists"], serde_json::json!(true));
+                    assert_eq!(marker_json["manifest_exists"], serde_json::json!(true));
+                    assert_eq!(marker_json["hint_exists"], serde_json::json!(true));
+                    assert_eq!(
+                        post_kill_lookup.status,
+                        LookupStatus::Hit,
+                        "committed manifest+payload must remain a valid Hit after post-commit crash"
+                    );
+                    assert_eq!(post_kill_lookup.payload_sha256, expected_sha);
+                }
+                _ => unreachable!(),
+            }
+
+            // Reclaim dead orphans/temps and verify clean subsequent commit & hit within budget!
+            let usage_reclaimed = inspect_usage(&cfg, true).unwrap();
+            assert_eq!(usage_reclaimed.orphan_bytes, 0);
+            assert_eq!(usage_reclaimed.temp_bytes, 0);
+            assert!(usage_reclaimed.total_managed_bytes <= cfg.max_total_bytes);
+            assert_eq!(usage_reclaimed.total_managed_bytes, walk_real_disk_bytes(&ns_dir));
+
+            let fresh_manifest = EntryManifest {
+                format_version: CACHE_FORMAT_VERSION,
+                synth_key_sha256: key.clone(),
+                tool_key_sha256: tool.clone(),
+                payload_bytes: expected_payload.len() as u64,
+                payload_sha256: expected_sha.clone(),
+                modules_elaborated: 1,
+                blackbox_modules: 0,
+                has_synthesizable_module: true,
+                dependencies: vec![dep.clone()],
+                negative_probes: vec![],
+                created_unix_ms: 0,
+                last_accessed_unix_ms: 0,
+            };
+            let recomputed = entry_commit(&cfg, fresh_manifest, &expected_payload);
+            assert_eq!(recomputed.status, CommitStatus::Committed);
+            let final_hit = entry_lookup(&cfg, &key, &tool);
+            assert_eq!(final_hit.status, LookupStatus::Hit);
+            assert_eq!(final_hit.payload_sha256, expected_sha);
+
+            let final_usage = inspect_usage(&cfg, true).unwrap();
+            assert_eq!(final_usage.orphan_bytes, 0);
+            assert_eq!(final_usage.temp_bytes, 0);
+            assert!(final_usage.total_managed_bytes <= cfg.max_total_bytes);
+            assert_eq!(final_usage.total_managed_bytes, walk_real_disk_bytes(&ns_dir));
+
+            records.push(serde_json::json!({
+                "stage": stage,
+                "killed_pid": child_pid,
+                "sync_marker": marker_json,
+                "pre_reclaim_orphan_bytes": usage_before_reclaim.orphan_bytes,
+                "pre_reclaim_temp_bytes": usage_before_reclaim.temp_bytes,
+                "post_kill_lookup_status": post_kill_lookup.status.as_str(),
+                "post_reclaim_orphan_bytes": usage_reclaimed.orphan_bytes,
+                "post_reclaim_temp_bytes": usage_reclaimed.temp_bytes,
+                "post_recovery_commit_status": recomputed.status.as_str(),
+                "post_recovery_lookup_status": final_hit.status.as_str(),
+                "final_total_managed_bytes": final_usage.total_managed_bytes,
+                "max_total_bytes": cfg.max_total_bytes,
+            }));
+        }
+
+        if let Ok(ev_dir) = std::env::var("FPGA_M3AR03_EVIDENCE_DIR") {
+            let p = PathBuf::from(ev_dir);
+            let _ = fs::create_dir_all(&p);
+            let _ = fs::write(
+                p.join("m3_a_r03_three_point_crash_evidence.json"),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "platform": std::env::consts::OS,
+                    "stages_verified": records.len(),
+                    "records": records,
+                }))
+                .unwrap(),
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore]
+    fn m3_a_r03_race_worker() {
+        let role = std::env::var("FPGA_M3AR03_ROLE").expect("ROLE");
+        let worker_id = std::env::var("FPGA_M3AR03_WORKER_ID").expect("WORKER_ID");
+        let cache_dir = PathBuf::from(std::env::var("FPGA_M3AR03_CACHE_DIR").expect("CACHE_DIR"));
+        let barrier_dir = PathBuf::from(std::env::var("FPGA_M3AR03_BARRIER_DIR").expect("BARRIER_DIR"));
+        let src_path = PathBuf::from(std::env::var("FPGA_M3AR03_SRC_PATH").expect("SRC_PATH"));
+        let log_path = PathBuf::from(std::env::var("FPGA_M3AR03_LOG_PATH").expect("LOG_PATH"));
+        let rounds: usize = std::env::var("FPGA_M3AR03_ROUNDS").unwrap().parse().unwrap();
+        let max_total: u64 = std::env::var("FPGA_M3AR03_MAX_TOTAL").unwrap().parse().unwrap();
+        let tool = std::env::var("FPGA_M3AR03_TOOL").expect("TOOL");
+
+        let dep = snapshot_dependency(&src_path.to_string_lossy(), &src_path).unwrap();
+        let mut cfg = CacheConfig::new(&cache_dir);
+        cfg.max_entry_bytes = 16 * 1024;
+        cfg.max_total_bytes = max_total;
+        cfg.lock_timeout_ms = 5_000;
+
+        let keys: Vec<String> = (0..6)
+            .map(|i| sha256_hex(format!("m3ar03_race_key_{}", i).as_bytes()))
+            .collect();
+
+        let mut log_lines = Vec::new();
+
+        for r in 0..rounds {
+            // Synchronize all 4 processes at the exact start of each round via parent barrier!
+            let ready = barrier_dir.join(format!("r{:02}_ready_{}", r, worker_id));
+            fs::write(&ready, "1").unwrap();
+            let go = barrier_dir.join(format!("r{:02}_go", r));
+            assert!(
+                wait_for_file_exists(&go, 30_000),
+                "worker {} timed out waiting for barrier round {}",
+                worker_id,
+                r
+            );
+
+            if role == "writer" {
+                let w_idx: usize = worker_id.trim_start_matches('w').parse().unwrap_or(0);
+                // Write 2 distinct keys per round with distinct version tags to force tight-budget eviction!
+                for step in 0..2 {
+                    let k_idx = (r * 2 + w_idx * 3 + step) % keys.len();
+                    let key = &keys[k_idx];
+                    let tag = format!("W{}_R{:02}_K{}_S{}", w_idx, r, k_idx, step);
+                    let mut payload = format!("{{\"version\":\"{}\",\"pad\":\"", tag).into_bytes();
+                    payload.resize(2600, b'A' + ((r + w_idx + step) % 26) as u8);
+                    payload.extend_from_slice(b"\"}");
+                    let p_sha = sha256_hex(&payload);
+
+                    let lk = acquire_key_lock(&cfg, key).unwrap();
+                    let (lock_acquired, lock_wait_ms, commit_status, evicted, total_bytes) =
+                        if let Some(guard) = lk {
+                            let lw = guard.wait_ms;
+                            let manifest = EntryManifest {
+                                format_version: CACHE_FORMAT_VERSION,
+                                synth_key_sha256: key.clone(),
+                                tool_key_sha256: tool.clone(),
+                                payload_bytes: payload.len() as u64,
+                                payload_sha256: p_sha.clone(),
+                                modules_elaborated: 1,
+                                blackbox_modules: 0,
+                                has_synthesizable_module: true,
+                                dependencies: vec![dep.clone()],
+                                negative_probes: vec![],
+                                created_unix_ms: 0,
+                                last_accessed_unix_ms: 0,
+                            };
+                            let c = entry_commit(&cfg, manifest, &payload);
+                            drop(guard);
+                            (
+                                true,
+                                lw,
+                                c.status.as_str().to_string(),
+                                c.evicted_entries,
+                                c.total_cache_bytes,
+                            )
+                        } else {
+                            (false, 0.0, "key_lock_timeout".to_string(), 0, 0)
+                        };
+
+                    log_lines.push(
+                        serde_json::json!({
+                            "worker": worker_id,
+                            "role": "writer",
+                            "round": r,
+                            "key_idx": k_idx,
+                            "key": key,
+                            "version": tag,
+                            "payload_sha256": p_sha,
+                            "lock_acquired": lock_acquired,
+                            "lock_wait_ms": lock_wait_ms,
+                            "status": commit_status,
+                            "evicted_entries": evicted,
+                            "total_cache_bytes": total_bytes,
+                        })
+                        .to_string(),
+                    );
+                }
+            } else {
+                // Reader scans all 6 keys overlapping with writers/evictors!
+                for (k_idx, key) in keys.iter().enumerate() {
+                    let lk = entry_lookup(&cfg, key, &tool);
+                    let mut version_seen = String::new();
+                    let mut payload_valid_json = false;
+                    let mut sha_self_consistent = false;
+                    if lk.status == LookupStatus::Hit {
+                        sha_self_consistent = sha256_hex(&lk.payload) == lk.payload_sha256;
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&lk.payload) {
+                            if let Some(vs) = v.get("version").and_then(|x| x.as_str()) {
+                                version_seen = vs.to_string();
+                                payload_valid_json = true;
+                            }
+                        }
+                    }
+                    log_lines.push(
+                        serde_json::json!({
+                            "worker": worker_id,
+                            "role": "reader",
+                            "round": r,
+                            "key_idx": k_idx,
+                            "key": key,
+                            "status": lk.status.as_str(),
+                            "reason": lk.reason,
+                            "version_seen": version_seen,
+                            "payload_sha256": lk.payload_sha256,
+                            "payload_valid_json": payload_valid_json,
+                            "sha_self_consistent": sha_self_consistent,
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+        }
+
+        fs::write(&log_path, log_lines.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn m3_a_r03_cross_process_read_write_evict_race() {
+        let root = mk_temp_dir("m3a_r03_race");
+        let cache_dir = root.join("cache");
+        let barrier_dir = root.join("barrier");
+        let logs_dir = root.join("logs");
+        fs::create_dir_all(&barrier_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let src = root.join("race_top.v");
+        fs::write(&src, "module race_top; endmodule\n").unwrap();
+        let tool = sha256_hex(b"r03_race_tool");
+        let rounds = 12usize; // >= 10 rounds required by M3-A-R03
+        // Each entry is ~3.3 KB; budget 10,500 B fits ~2 entries + metadata, guaranteeing heavy eviction!
+        let max_total: u64 = 10_500;
+        let exe = std::env::current_exe().expect("current_exe");
+
+        let workers = [("writer", "w0"), ("writer", "w1"), ("reader", "r0"), ("reader", "r1")];
+        let mut children = Vec::new();
+        for (role, wid) in workers {
+            let child = std::process::Command::new(&exe)
+                .args(["--exact", "tests::m3_a_r03_race_worker", "--ignored", "--nocapture"])
+                .env("FPGA_M3AR03_ROLE", role)
+                .env("FPGA_M3AR03_WORKER_ID", wid)
+                .env("FPGA_M3AR03_CACHE_DIR", &cache_dir)
+                .env("FPGA_M3AR03_BARRIER_DIR", &barrier_dir)
+                .env("FPGA_M3AR03_SRC_PATH", &src)
+                .env("FPGA_M3AR03_LOG_PATH", logs_dir.join(format!("{}.jsonl", wid)))
+                .env("FPGA_M3AR03_ROUNDS", rounds.to_string())
+                .env("FPGA_M3AR03_MAX_TOTAL", max_total.to_string())
+                .env("FPGA_M3AR03_TOOL", &tool)
+                .spawn()
+                .expect("spawn race worker");
+            children.push((wid, child));
+        }
+
+        // Release each synchronized round barrier once all 4 OS processes arrive!
+        for r in 0..rounds {
+            for (_, wid) in workers {
+                let ready = barrier_dir.join(format!("r{:02}_ready_{}", r, wid));
+                assert!(
+                    wait_for_file_exists(&ready, 30_000),
+                    "worker {} failed to reach round {} barrier",
+                    wid,
+                    r
+                );
+            }
+            fs::write(barrier_dir.join(format!("r{:02}_go", r)), "go").unwrap();
+        }
+
+        for (wid, mut child) in children {
+            let st = child.wait().expect("wait race worker");
+            assert!(st.success(), "race worker {} exited with failure: {:?}", wid, st);
+        }
+
+        // Collect all valid (key, version, sha256) written by writers, and verify every reader hit!
+        let mut known_valid: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+        let mut total_commits = 0u64;
+        let mut total_evictions = 0u64;
+        let mut total_reads = 0u64;
+        let mut total_hits = 0u64;
+        let mut total_misses_or_contended = 0u64;
+        let mut invalid_hits = 0u64;
+        let mut round_summary: Vec<serde_json::Value> = Vec::new();
+
+        for (_, wid) in workers {
+            let text = fs::read_to_string(logs_dir.join(format!("{}.jsonl", wid))).unwrap();
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let rec: serde_json::Value = serde_json::from_str(line).unwrap();
+                if rec["role"] == "writer" {
+                    let key = rec["key"].as_str().unwrap().to_string();
+                    let ver = rec["version"].as_str().unwrap().to_string();
+                    let sha = rec["payload_sha256"].as_str().unwrap().to_string();
+                    known_valid.entry(key).or_default().insert((ver, sha));
+                    if rec["status"] == "committed" {
+                        total_commits += 1;
+                    }
+                    total_evictions += rec["evicted_entries"].as_u64().unwrap_or(0);
+                }
+            }
+        }
+
+        for (_, wid) in workers {
+            let text = fs::read_to_string(logs_dir.join(format!("{}.jsonl", wid))).unwrap();
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let rec: serde_json::Value = serde_json::from_str(line).unwrap();
+                if rec["role"] == "reader" {
+                    total_reads += 1;
+                    if rec["status"] == "hit" {
+                        total_hits += 1;
+                        let key = rec["key"].as_str().unwrap();
+                        let ver = rec["version_seen"].as_str().unwrap();
+                        let sha = rec["payload_sha256"].as_str().unwrap();
+                        let valid_json = rec["payload_valid_json"].as_bool().unwrap_or(false);
+                        let self_ok = rec["sha_self_consistent"].as_bool().unwrap_or(false);
+                        let known = known_valid
+                            .get(key)
+                            .map(|s| s.contains(&(ver.to_string(), sha.to_string())))
+                            .unwrap_or(false);
+                        if !valid_json || !self_ok || !known {
+                            invalid_hits += 1;
+                        }
+                    } else {
+                        total_misses_or_contended += 1;
+                    }
+                }
+                round_summary.push(rec);
+            }
+        }
+
+        assert_eq!(invalid_hits, 0, "reader observed corrupt or mismatched payload on Hit!");
+        assert!(total_commits >= 20, "expected >=20 commits across 12 rounds, got {}", total_commits);
+        assert!(total_evictions >= 10, "expected >=10 tight-budget evictions, got {}", total_evictions);
+        assert!(total_reads == (rounds * 2 * 6) as u64);
+
+        let mut cfg = CacheConfig::new(&cache_dir);
+        cfg.max_total_bytes = max_total;
+        let final_usage = inspect_usage(&cfg, true).unwrap();
+        let ns_dir = cache_dir.join(fs_sec::NAMESPACE_DIR_NAME);
+        let disk_bytes = walk_real_disk_bytes(&ns_dir);
+        assert_eq!(final_usage.orphan_bytes, 0);
+        assert_eq!(final_usage.temp_bytes, 0);
+        assert!(
+            final_usage.total_managed_bytes <= max_total,
+            "final managed bytes {} > max_total {}",
+            final_usage.total_managed_bytes,
+            max_total
+        );
+        assert_eq!(final_usage.total_managed_bytes, disk_bytes);
+
+        if let Ok(ev_dir) = std::env::var("FPGA_M3AR03_EVIDENCE_DIR") {
+            let p = PathBuf::from(ev_dir);
+            let _ = fs::create_dir_all(&p);
+            let _ = fs::write(
+                p.join("m3_a_r03_read_write_evict_race_evidence.json"),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "platform": std::env::consts::OS,
+                    "rounds": rounds,
+                    "workers": ["w0", "w1", "r0", "r1"],
+                    "max_total_bytes": max_total,
+                    "total_commits": total_commits,
+                    "total_evictions": total_evictions,
+                    "total_reads": total_reads,
+                    "total_hits": total_hits,
+                    "total_misses_or_contended": total_misses_or_contended,
+                    "invalid_hits": invalid_hits,
+                    "final_usage": final_usage,
+                    "real_disk_bytes": disk_bytes,
+                    "events": round_summary,
+                }))
+                .unwrap(),
+            );
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }

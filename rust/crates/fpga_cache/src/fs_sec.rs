@@ -124,8 +124,32 @@ mod win_sys {
     pub const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
     pub const INVALID_FILE_ATTRIBUTES: DWORD = 0xFFFF_FFFF;
 
+    pub const GENERIC_ALL: DWORD = 0x1000_0000;
     pub const GENERIC_READ: DWORD = 0x8000_0000;
     pub const GENERIC_WRITE: DWORD = 0x4000_0000;
+
+    pub const DELETE: DWORD = 0x0001_0000;
+    pub const READ_CONTROL: DWORD = 0x0002_0000;
+    pub const WRITE_DAC: DWORD = 0x0004_0000;
+    pub const WRITE_OWNER: DWORD = 0x0008_0000;
+
+    pub const FILE_WRITE_DATA: DWORD = 0x0000_0002;
+    pub const FILE_APPEND_DATA: DWORD = 0x0000_0004;
+    pub const FILE_WRITE_EA: DWORD = 0x0000_0010;
+    pub const FILE_DELETE_CHILD: DWORD = 0x0000_0040;
+    pub const FILE_WRITE_ATTRIBUTES: DWORD = 0x0000_0100;
+
+    /// Any access bit that allows modifying, appending, deleting, or altering security on a cache object.
+    pub const UNTRUSTED_MODIFY_MASK: DWORD = FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_DELETE_CHILD
+        | FILE_WRITE_ATTRIBUTES
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | GENERIC_WRITE
+        | GENERIC_ALL;
 
     pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
     pub const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
@@ -153,12 +177,31 @@ mod win_sys {
     pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
     pub const STILL_ACTIVE: DWORD = 259;
 
+    pub const SE_FILE_OBJECT: DWORD = 1;
+    pub const OWNER_SECURITY_INFORMATION: DWORD = 0x0000_0001;
+    pub const DACL_SECURITY_INFORMATION: DWORD = 0x0000_0004;
+    pub const SDDL_REVISION_1: DWORD = 1;
+
+    pub const TOKEN_QUERY: DWORD = 0x0008;
+    pub const TOKEN_USER_CLASS: DWORD = 1;
+    pub const TOKEN_OWNER_CLASS: DWORD = 4;
+
+    pub const ACL_SIZE_INFORMATION_CLASS: DWORD = 2;
+    pub const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    pub const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 5;
+    pub const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
+    pub const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 11;
+    pub const INHERIT_ONLY_ACE: u8 = 0x08;
+    pub const INHERITED_ACE: u8 = 0x10;
+
+    pub const ERROR_SUCCESS: DWORD = 0;
     pub const ERROR_FILE_NOT_FOUND: DWORD = 2;
     pub const ERROR_PATH_NOT_FOUND: DWORD = 3;
     pub const ERROR_ACCESS_DENIED: DWORD = 5;
     pub const ERROR_SHARING_VIOLATION: DWORD = 32;
     pub const ERROR_LOCK_VIOLATION: DWORD = 33;
     pub const ERROR_INVALID_PARAMETER: DWORD = 87;
+    pub const ERROR_INSUFFICIENT_BUFFER: DWORD = 122;
     pub const ERROR_ALREADY_EXISTS: DWORD = 183;
     pub const ERROR_IO_PENDING: DWORD = 997;
 
@@ -206,6 +249,52 @@ mod win_sys {
         }
     }
 
+    #[repr(C)]
+    pub struct SECURITY_ATTRIBUTES {
+        pub n_length: DWORD,
+        pub lp_security_descriptor: *mut c_void,
+        pub b_inherit_handle: BOOL,
+    }
+
+    #[repr(C)]
+    pub struct SID_AND_ATTRIBUTES {
+        pub sid: *mut c_void,
+        pub attributes: DWORD,
+    }
+
+    #[repr(C)]
+    pub struct TOKEN_USER {
+        pub user: SID_AND_ATTRIBUTES,
+    }
+
+    #[repr(C)]
+    pub struct TOKEN_OWNER {
+        pub owner: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct ACL_SIZE_INFORMATION {
+        pub ace_count: DWORD,
+        pub acl_bytes_in_use: DWORD,
+        pub acl_bytes_free: DWORD,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct ACE_HEADER {
+        pub ace_type: u8,
+        pub ace_flags: u8,
+        pub ace_size: u16,
+    }
+
+    #[repr(C)]
+    pub struct ACCESS_ALLOWED_ACE {
+        pub header: ACE_HEADER,
+        pub mask: DWORD,
+        pub sid_start: DWORD,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         pub fn CreateFileW(
@@ -225,6 +314,17 @@ mod win_sys {
         pub fn GetFileInformationByHandle(
             h_file: HANDLE,
             lp_file_information: *mut BY_HANDLE_FILE_INFORMATION,
+        ) -> BOOL;
+        pub fn GetDriveTypeW(lp_root_path_name: *const u16) -> DWORD;
+        pub fn GetVolumeInformationW(
+            lp_root_path_name: *const u16,
+            lp_volume_name_buffer: *mut u16,
+            n_volume_name_size: DWORD,
+            lp_volume_serial_number: *mut DWORD,
+            lp_maximum_component_length: *mut DWORD,
+            lp_file_system_flags: *mut DWORD,
+            lp_file_system_name_buffer: *mut u16,
+            n_file_system_name_size: DWORD,
         ) -> BOOL;
         pub fn LockFileEx(
             h_file: HANDLE,
@@ -248,14 +348,183 @@ mod win_sys {
         ) -> BOOL;
         pub fn DeleteFileW(lp_file_name: *const u16) -> BOOL;
         pub fn CloseHandle(h_object: HANDLE) -> BOOL;
+        pub fn GetCurrentProcess() -> HANDLE;
         pub fn OpenProcess(
             dw_desired_access: DWORD,
             b_inherit_handle: BOOL,
             dw_process_id: DWORD,
         ) -> HANDLE;
         pub fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut DWORD) -> BOOL;
+        pub fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
         pub fn GetLastError() -> DWORD;
     }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn OpenProcessToken(
+            process_handle: HANDLE,
+            desired_access: DWORD,
+            token_handle: *mut HANDLE,
+        ) -> BOOL;
+        pub fn GetTokenInformation(
+            token_handle: HANDLE,
+            token_information_class: DWORD,
+            token_information: *mut c_void,
+            token_information_length: DWORD,
+            return_length: *mut DWORD,
+        ) -> BOOL;
+        pub fn GetSecurityInfo(
+            handle: HANDLE,
+            object_type: DWORD,
+            security_info: DWORD,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut c_void,
+            pp_sacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> DWORD;
+        pub fn EqualSid(p_sid1: *mut c_void, p_sid2: *mut c_void) -> BOOL;
+        pub fn IsValidSid(p_sid: *mut c_void) -> BOOL;
+        pub fn GetAclInformation(
+            p_acl: *mut c_void,
+            p_acl_information: *mut c_void,
+            n_acl_information_length: DWORD,
+            dw_acl_information_class: DWORD,
+        ) -> BOOL;
+        pub fn GetAce(
+            p_acl: *mut c_void,
+            dw_ace_index: DWORD,
+            p_ace: *mut *mut c_void,
+        ) -> BOOL;
+        pub fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> BOOL;
+        pub fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> BOOL;
+        pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: DWORD,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut DWORD,
+        ) -> BOOL;
+    }
+}
+
+/// Windows volume-type and filesystem policy constants (cross-platform so policy decision
+/// branches can be verified by deterministic unit tests on every host OS).
+pub const WIN_DRIVE_UNKNOWN: u32 = 0;
+pub const WIN_DRIVE_NO_ROOT_DIR: u32 = 1;
+pub const WIN_DRIVE_REMOVABLE: u32 = 2;
+pub const WIN_DRIVE_FIXED: u32 = 3;
+pub const WIN_DRIVE_REMOTE: u32 = 4;
+pub const WIN_DRIVE_CDROM: u32 = 5;
+pub const WIN_DRIVE_RAMDISK: u32 = 6;
+pub const WIN_FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsVolumeProbe {
+    pub drive_root: String,
+    pub drive_type: u32,
+    pub fs_name: Option<String>,
+    pub fs_flags: Option<u32>,
+    pub query_error: Option<String>,
+}
+
+/// Enforce M3-A-R02 Windows persistent cache volume boundary:
+/// only verifiable local fixed NTFS volumes with persistent ACLs are supported.
+/// Mapped network drives (`DRIVE_REMOTE`), non-NTFS volumes, and query failures fail closed.
+pub fn validate_windows_volume_policy(probe: &WindowsVolumeProbe) -> io::Result<()> {
+    match probe.drive_type {
+        WIN_DRIVE_FIXED => {}
+        WIN_DRIVE_REMOTE => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing mapped network drive '{}' (DRIVE_REMOTE) as persistent cache directory",
+                    probe.drive_root
+                ),
+            ));
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing non-fixed Windows drive '{}' (drive_type={}) as persistent cache directory",
+                    probe.drive_root, other
+                ),
+            ));
+        }
+    }
+    if let Some(ref err) = probe.query_error {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing cache directory on '{}': volume information query failed ({})",
+                probe.drive_root, err
+            ),
+        ));
+    }
+    let Some(ref fs_name) = probe.fs_name else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing cache directory on '{}': filesystem type could not be determined",
+                probe.drive_root
+            ),
+        ));
+    };
+    if !fs_name.eq_ignore_ascii_case("NTFS") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing unsupported filesystem '{}' on '{}' (local NTFS required for persistent cache)",
+                fs_name, probe.drive_root
+            ),
+        ));
+    }
+    let flags = probe.fs_flags.unwrap_or(0);
+    if (flags & WIN_FILE_PERSISTENT_ACLS) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing volume '{}' without FILE_PERSISTENT_ACLS support (flags=0x{:x})",
+                probe.drive_root, flags
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_MID_TMP_WRITE_HOOK: std::cell::RefCell<Option<Box<dyn Fn(&str)>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub fn set_test_mid_tmp_write_hook(hook: Option<Box<dyn Fn(&str)>>) {
+    TEST_MID_TMP_WRITE_HOOK.with(|slot| {
+        *slot.borrow_mut() = hook;
+    });
+}
+
+#[cfg(test)]
+fn invoke_test_mid_tmp_write_hook(tmp_name: &str) {
+    TEST_MID_TMP_WRITE_HOOK.with(|slot| {
+        if let Some(ref cb) = *slot.borrow() {
+            cb(tmp_name);
+        }
+    });
+}
+
+#[cfg(all(windows, test))]
+std::thread_local! {
+    static TEST_WIN_VOLUME_PROBE_OVERRIDE: std::cell::RefCell<Option<WindowsVolumeProbe>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(all(windows, test))]
+pub fn set_test_win_volume_probe_override(probe: Option<WindowsVolumeProbe>) {
+    TEST_WIN_VOLUME_PROBE_OVERRIDE.with(|slot| {
+        *slot.borrow_mut() = probe;
+    });
 }
 
 #[cfg(windows)]
@@ -301,12 +570,444 @@ pub fn file_dev_ino(file: &File) -> (u64, u64) {
 }
 
 #[cfg(windows)]
+fn to_wide_str_null(s: &str) -> io::Result<Vec<u16>> {
+    let mut wide: Vec<u16> = s.encode_utf16().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid empty or NUL-containing Windows string",
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+struct WinLocalMem(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for WinLocalMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = win_sys::LocalFree(self.0);
+            }
+            self.0 = core::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WinHandleGuard(win_sys::HANDLE);
+
+#[cfg(windows)]
+impl Drop for WinHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != win_sys::INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = win_sys::CloseHandle(self.0);
+            }
+            self.0 = core::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win_sid_to_string(sid: *mut core::ffi::c_void) -> io::Result<String> {
+    if sid.is_null() || unsafe { win_sys::IsValidSid(sid) } == 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid Windows SID"));
+    }
+    let mut wide_ptr: *mut u16 = core::ptr::null_mut();
+    let ok = unsafe { win_sys::ConvertSidToStringSidW(sid, &mut wide_ptr) };
+    if ok == 0 || wide_ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = WinLocalMem(wide_ptr as *mut core::ffi::c_void);
+    let mut len = 0usize;
+    unsafe {
+        while *wide_ptr.add(len) != 0 {
+            len += 1;
+            if len > 256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unterminated Windows SID string",
+                ));
+            }
+        }
+        Ok(String::from_utf16_lossy(core::slice::from_raw_parts(wide_ptr, len)))
+    }
+}
+
+#[cfg(windows)]
+fn win_string_to_sid(sddl_sid: &str) -> io::Result<WinLocalMem> {
+    let wide = to_wide_str_null(sddl_sid)?;
+    let mut sid: *mut core::ffi::c_void = core::ptr::null_mut();
+    let ok = unsafe { win_sys::ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+    if ok == 0 || sid.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(WinLocalMem(sid))
+}
+
+#[cfg(windows)]
+fn win_query_token_info_u64(token: win_sys::HANDLE, class: win_sys::DWORD) -> io::Result<Vec<u64>> {
+    let mut needed: win_sys::DWORD = 0;
+    let ok = unsafe {
+        win_sys::GetTokenInformation(token, class, core::ptr::null_mut(), 0, &mut needed)
+    };
+    if ok != 0 || needed == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unexpected GetTokenInformation size probe for class {}", class),
+        ));
+    }
+    let err = unsafe { win_sys::GetLastError() };
+    if err != win_sys::ERROR_INSUFFICIENT_BUFFER {
+        return Err(io::Error::from_raw_os_error(err as i32));
+    }
+    let words = ((needed as usize) + 7) / 8;
+    let mut buf = vec![0u64; words.max(1)];
+    let ok2 = unsafe {
+        win_sys::GetTokenInformation(
+            token,
+            class,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            (buf.len() * 8) as win_sys::DWORD,
+            &mut needed,
+        )
+    };
+    if ok2 == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(buf)
+}
+
+#[cfg(windows)]
+struct WinTrustedSids {
+    token_user_buf: Vec<u64>,
+    token_owner_buf: Vec<u64>,
+    user_sid_str: String,
+    owner_sid_str: String,
+    system_sid: WinLocalMem,
+    admins_sid: WinLocalMem,
+    creator_owner_sid: WinLocalMem,
+}
+
+#[cfg(windows)]
+impl WinTrustedSids {
+    fn current() -> io::Result<Self> {
+        let mut token_raw: win_sys::HANDLE = core::ptr::null_mut();
+        let ok = unsafe {
+            win_sys::OpenProcessToken(
+                win_sys::GetCurrentProcess(),
+                win_sys::TOKEN_QUERY,
+                &mut token_raw,
+            )
+        };
+        if ok == 0 || token_raw.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("OpenProcessToken failed: {}", io::Error::last_os_error()),
+            ));
+        }
+        let _token_guard = WinHandleGuard(token_raw);
+        let token_user_buf = win_query_token_info_u64(token_raw, win_sys::TOKEN_USER_CLASS)?;
+        let token_owner_buf = win_query_token_info_u64(token_raw, win_sys::TOKEN_OWNER_CLASS)?;
+
+        let user_sid_ptr =
+            unsafe { (*(token_user_buf.as_ptr() as *const win_sys::TOKEN_USER)).user.sid };
+        let owner_sid_ptr =
+            unsafe { (*(token_owner_buf.as_ptr() as *const win_sys::TOKEN_OWNER)).owner };
+        let user_sid_str = win_sid_to_string(user_sid_ptr)?;
+        let owner_sid_str = win_sid_to_string(owner_sid_ptr)?;
+
+        let system_sid = win_string_to_sid("S-1-5-18")?;
+        let admins_sid = win_string_to_sid("S-1-5-32-544")?;
+        let creator_owner_sid = win_string_to_sid("S-1-3-0")?;
+
+        Ok(Self {
+            token_user_buf,
+            token_owner_buf,
+            user_sid_str,
+            owner_sid_str,
+            system_sid,
+            admins_sid,
+            creator_owner_sid,
+        })
+    }
+
+    fn user_sid(&self) -> *mut core::ffi::c_void {
+        unsafe { (*(self.token_user_buf.as_ptr() as *const win_sys::TOKEN_USER)).user.sid }
+    }
+
+    fn owner_sid(&self) -> *mut core::ffi::c_void {
+        unsafe { (*(self.token_owner_buf.as_ptr() as *const win_sys::TOKEN_OWNER)).owner }
+    }
+
+    fn is_trusted_owner(&self, sid: *mut core::ffi::c_void) -> bool {
+        if sid.is_null() || unsafe { win_sys::IsValidSid(sid) } == 0 {
+            return false;
+        }
+        unsafe {
+            win_sys::EqualSid(sid, self.user_sid()) != 0
+                || win_sys::EqualSid(sid, self.owner_sid()) != 0
+        }
+    }
+
+    fn is_trusted_writer(&self, sid: *mut core::ffi::c_void, ace_flags: u8) -> bool {
+        if sid.is_null() || unsafe { win_sys::IsValidSid(sid) } == 0 {
+            return false;
+        }
+        unsafe {
+            if win_sys::EqualSid(sid, self.user_sid()) != 0
+                || win_sys::EqualSid(sid, self.owner_sid()) != 0
+                || win_sys::EqualSid(sid, self.system_sid.0) != 0
+                || win_sys::EqualSid(sid, self.admins_sid.0) != 0
+            {
+                return true;
+            }
+            // CREATOR OWNER (S-1-3-0) with INHERIT_ONLY_ACE grants no write access to existing
+            // objects for other principals; it only assigns rights to newly created child owners.
+            if (ace_flags & win_sys::INHERIT_ONLY_ACE) != 0
+                && win_sys::EqualSid(sid, self.creator_owner_sid.0) != 0
+            {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win_make_private_sd(for_dir: bool) -> io::Result<WinLocalMem> {
+    let sids = WinTrustedSids::current()?;
+    let flags = if for_dir { "OICI" } else { "" };
+    let mut sddl = format!(
+        "D:P(A;{flags};FA;;;{user})(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)",
+        flags = flags,
+        user = sids.user_sid_str
+    );
+    if sids.owner_sid_str != sids.user_sid_str
+        && sids.owner_sid_str != "S-1-5-18"
+        && sids.owner_sid_str != "S-1-5-32-544"
+    {
+        sddl.push_str(&format!("(A;{};FA;;;{})", flags, sids.owner_sid_str));
+    }
+    let wide = to_wide_str_null(&sddl)?;
+    let mut sd_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+    let ok = unsafe {
+        win_sys::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            win_sys::SDDL_REVISION_1,
+            &mut sd_ptr,
+            core::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd_ptr.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
+                io::Error::last_os_error()
+            ),
+        ));
+    }
+    Ok(WinLocalMem(sd_ptr))
+}
+
+#[cfg(windows)]
+fn win_verify_handle_security(handle: win_sys::HANDLE, label: &str) -> io::Result<()> {
+    let sids = WinTrustedSids::current()?;
+    let mut owner_sid: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut dacl: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut sd_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+
+    let rc = unsafe {
+        win_sys::GetSecurityInfo(
+            handle,
+            win_sys::SE_FILE_OBJECT,
+            win_sys::OWNER_SECURITY_INFORMATION | win_sys::DACL_SECURITY_INFORMATION,
+            &mut owner_sid,
+            core::ptr::null_mut(),
+            &mut dacl,
+            core::ptr::null_mut(),
+            &mut sd_ptr,
+        )
+    };
+    if rc != win_sys::ERROR_SUCCESS {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("GetSecurityInfo failed on {} (win32 error {})", label, rc),
+        ));
+    }
+    let _sd_guard = WinLocalMem(sd_ptr);
+
+    if !sids.is_trusted_owner(owner_sid) {
+        let actual = win_sid_to_string(owner_sid).unwrap_or_else(|_| "<invalid>".to_string());
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "untrusted owner SID '{}' on {} (expected user '{}' or owner '{}')",
+                actual, label, sids.user_sid_str, sids.owner_sid_str
+            ),
+        ));
+    }
+
+    if dacl.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing NULL DACL (world-writable) on {}", label),
+        ));
+    }
+
+    let mut acl_info = win_sys::ACL_SIZE_INFORMATION::default();
+    let ok = unsafe {
+        win_sys::GetAclInformation(
+            dacl,
+            &mut acl_info as *mut win_sys::ACL_SIZE_INFORMATION as *mut core::ffi::c_void,
+            core::mem::size_of::<win_sys::ACL_SIZE_INFORMATION>() as win_sys::DWORD,
+            win_sys::ACL_SIZE_INFORMATION_CLASS,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "GetAclInformation failed on {}: {}",
+                label,
+                io::Error::last_os_error()
+            ),
+        ));
+    }
+
+    for idx in 0..acl_info.ace_count {
+        let mut ace_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        let got = unsafe { win_sys::GetAce(dacl, idx, &mut ace_ptr) };
+        if got == 0 || ace_ptr.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("GetAce({}) failed on {}", idx, label),
+            ));
+        }
+        let header = unsafe { *(ace_ptr as *const win_sys::ACE_HEADER) };
+        match header.ace_type {
+            win_sys::ACCESS_ALLOWED_ACE_TYPE => {
+                if (header.ace_size as usize) < core::mem::size_of::<win_sys::ACCESS_ALLOWED_ACE>() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("malformed ACE({}) on {}", idx, label),
+                    ));
+                }
+                let ace = unsafe { &*(ace_ptr as *const win_sys::ACCESS_ALLOWED_ACE) };
+                if (ace.mask & win_sys::UNTRUSTED_MODIFY_MASK) != 0 {
+                    let sid = (&ace.sid_start as *const win_sys::DWORD) as *mut core::ffi::c_void;
+                    if !sids.is_trusted_writer(sid, header.ace_flags) {
+                        let sid_str =
+                            win_sid_to_string(sid).unwrap_or_else(|_| "<invalid>".to_string());
+                        let inherited = (header.ace_flags & win_sys::INHERITED_ACE) != 0;
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "untrusted writable DACL ACE on {}: sid={} mask=0x{:08x} inherited={}",
+                                label, sid_str, ace.mask, inherited
+                            ),
+                        ));
+                    }
+                }
+            }
+            win_sys::ACCESS_ALLOWED_OBJECT_ACE_TYPE
+            | win_sys::ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+            | win_sys::ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
+                if (header.ace_size as usize) >= 8 {
+                    let mask = unsafe { *((ace_ptr as *const u8).add(4) as *const win_sys::DWORD) };
+                    if (mask & win_sys::UNTRUSTED_MODIFY_MASK) != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "untrusted extended allow ACE (type={}, mask=0x{:08x}) on {}",
+                                header.ace_type, mask, label
+                            ),
+                        ));
+                    }
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("malformed extended ACE({}) on {}", idx, label),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn query_and_verify_windows_volume(drive_root: &str) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let overridden = TEST_WIN_VOLUME_PROBE_OVERRIDE.with(|slot| slot.borrow().clone());
+        if let Some(probe) = overridden {
+            return validate_windows_volume_policy(&probe);
+        }
+    }
+
+    let wide = to_wide_str_null(drive_root)?;
+    let drive_type = unsafe { win_sys::GetDriveTypeW(wide.as_ptr()) };
+    if drive_type != WIN_DRIVE_FIXED {
+        let probe = WindowsVolumeProbe {
+            drive_root: drive_root.to_string(),
+            drive_type,
+            fs_name: None,
+            fs_flags: None,
+            query_error: None,
+        };
+        return validate_windows_volume_policy(&probe);
+    }
+
+    let mut fs_name_buf = [0u16; 64];
+    let mut fs_flags: win_sys::DWORD = 0;
+    let ok = unsafe {
+        win_sys::GetVolumeInformationW(
+            wide.as_ptr(),
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &mut fs_flags,
+            fs_name_buf.as_mut_ptr(),
+            fs_name_buf.len() as win_sys::DWORD,
+        )
+    };
+    let probe = if ok == 0 {
+        WindowsVolumeProbe {
+            drive_root: drive_root.to_string(),
+            drive_type,
+            fs_name: None,
+            fs_flags: None,
+            query_error: Some(io::Error::last_os_error().to_string()),
+        }
+    } else {
+        let nul_pos = fs_name_buf.iter().position(|&c| c == 0).unwrap_or(fs_name_buf.len());
+        let fs_name = String::from_utf16_lossy(&fs_name_buf[..nul_pos]);
+        WindowsVolumeProbe {
+            drive_root: drive_root.to_string(),
+            drive_type,
+            fs_name: Some(fs_name),
+            fs_flags: Some(fs_flags),
+            query_error: None,
+        }
+    };
+    validate_windows_volume_policy(&probe)
+}
+
+#[cfg(windows)]
 fn win_dir_identity_nofollow(path: &Path, label: &str) -> io::Result<WinDirId> {
     let wide = to_wide_null(path)?;
     let handle = unsafe {
         win_sys::CreateFileW(
             wide.as_ptr(),
-            0,
+            win_sys::READ_CONTROL,
             win_sys::FILE_SHARE_ALL,
             core::ptr::null_mut(),
             win_sys::OPEN_EXISTING,
@@ -317,11 +1018,8 @@ fn win_dir_identity_nofollow(path: &Path, label: &str) -> io::Result<WinDirId> {
     if handle == win_sys::INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    let info_res = win_file_info_for_handle(handle);
-    unsafe {
-        let _ = win_sys::CloseHandle(handle);
-    }
-    let info = info_res?;
+    let _handle_guard = WinHandleGuard(handle);
+    let info = win_file_info_for_handle(handle)?;
     if (info.dw_file_attributes & win_sys::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -334,6 +1032,7 @@ fn win_dir_identity_nofollow(path: &Path, label: &str) -> io::Result<WinDirId> {
             format!("{} is not a directory", label),
         ));
     }
+    win_verify_handle_security(handle, label)?;
     Ok(WinDirId {
         vol_serial: info.dw_volume_serial_number,
         file_index: ((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64),
@@ -350,7 +1049,18 @@ fn win_open_or_create_dir_nofollow(path: &Path, create_missing: bool, label: &st
             if !create_missing {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
-            let ok = unsafe { win_sys::CreateDirectoryW(wide.as_ptr(), core::ptr::null_mut()) };
+            let sd = win_make_private_sd(true)?;
+            let mut sa = win_sys::SECURITY_ATTRIBUTES {
+                n_length: core::mem::size_of::<win_sys::SECURITY_ATTRIBUTES>() as win_sys::DWORD,
+                lp_security_descriptor: sd.0,
+                b_inherit_handle: 0,
+            };
+            let ok = unsafe {
+                win_sys::CreateDirectoryW(
+                    wide.as_ptr(),
+                    &mut sa as *mut win_sys::SECURITY_ATTRIBUTES as *mut core::ffi::c_void,
+                )
+            };
             if ok == 0 {
                 let cerr = unsafe { win_sys::GetLastError() };
                 if cerr != win_sys::ERROR_ALREADY_EXISTS {
@@ -389,15 +1099,15 @@ fn walk_and_verify_root_windows(cache_root: &Path, create_missing: bool) -> io::
 
     let mut cur = PathBuf::new();
     let mut normal_comps: Vec<std::ffi::OsString> = Vec::new();
-    let mut saw_disk_prefix = false;
+    let mut drive_root: Option<String> = None;
     let mut saw_root = false;
 
     for comp in abs.components() {
         match comp {
             Component::Prefix(p) => {
                 match p.kind() {
-                    Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
-                        saw_disk_prefix = true;
+                    Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                        drive_root = Some(format!("{}:\\", (letter as char).to_ascii_uppercase()));
                         cur.push(p.as_os_str());
                     }
                     Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => {
@@ -431,12 +1141,21 @@ fn walk_and_verify_root_windows(cache_root: &Path, create_missing: bool) -> io::
         }
     }
 
-    if !saw_disk_prefix || !saw_root || normal_comps.is_empty() {
+    let Some(drive_root_str) = drive_root else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing non-rooted or filesystem root path as cache directory",
+        ));
+    };
+    if !saw_root || normal_comps.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refusing non-rooted or filesystem root path as cache directory",
         ));
     }
+
+    // M3-A-R02: Enforce verifiable local fixed NTFS volume with persistent ACLs BEFORE touching disk.
+    query_and_verify_windows_volume(&drive_root_str)?;
 
     let mut creating = false;
     let total = normal_comps.len();
@@ -514,7 +1233,7 @@ fn win_stat_private_file(path: &Path, label: &str) -> io::Result<win_sys::BY_HAN
     let handle = unsafe {
         win_sys::CreateFileW(
             wide.as_ptr(),
-            0,
+            win_sys::READ_CONTROL,
             win_sys::FILE_SHARE_ALL,
             core::ptr::null_mut(),
             win_sys::OPEN_EXISTING,
@@ -525,12 +1244,10 @@ fn win_stat_private_file(path: &Path, label: &str) -> io::Result<win_sys::BY_HAN
     if handle == win_sys::INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    let info_res = win_file_info_for_handle(handle);
-    unsafe {
-        let _ = win_sys::CloseHandle(handle);
-    }
-    let info = info_res?;
+    let _handle_guard = WinHandleGuard(handle);
+    let info = win_file_info_for_handle(handle)?;
     win_verify_regular_file_info(&info, label)?;
+    win_verify_handle_security(handle, label)?;
     Ok(info)
 }
 
@@ -1169,7 +1886,7 @@ impl VerifiedNamespace {
         let handle = unsafe {
             win_sys::CreateFileW(
                 wide.as_ptr(),
-                win_sys::GENERIC_READ,
+                win_sys::GENERIC_READ | win_sys::READ_CONTROL,
                 win_sys::FILE_SHARE_ALL,
                 core::ptr::null_mut(),
                 win_sys::OPEN_EXISTING,
@@ -1181,8 +1898,10 @@ impl VerifiedNamespace {
             return Err(io::Error::last_os_error());
         }
         let mut f = unsafe { File::from_raw_handle(handle as RawHandle) };
-        let info = win_file_info_for_handle(f.as_raw_handle() as win_sys::HANDLE)?;
+        let raw_h = f.as_raw_handle() as win_sys::HANDLE;
+        let info = win_file_info_for_handle(raw_h)?;
         win_verify_regular_file_info(&info, filename)?;
+        win_verify_handle_security(raw_h, filename)?;
         let len = ((info.n_file_size_high as u64) << 32) | (info.n_file_size_low as u64);
         if len > max_bytes {
             return Err(io::Error::new(
@@ -1265,7 +1984,20 @@ impl VerifiedNamespace {
             ));
         }
 
-        if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
+        #[cfg(test)]
+        let write_res = if tmp_tag.starts_with("entry_") && bytes.len() >= 2 {
+            let split = bytes.len() / 2;
+            f.write_all(&bytes[..split]).and_then(|()| f.flush()).and_then(|()| {
+                invoke_test_mid_tmp_write_hook(&tmp_name);
+                f.write_all(&bytes[split..]).and_then(|()| f.flush())
+            })
+        } else {
+            f.write_all(bytes).and_then(|()| f.flush())
+        };
+        #[cfg(not(test))]
+        let write_res = f.write_all(bytes).and_then(|()| f.flush());
+
+        if let Err(e) = write_res {
             drop(f);
             let _ = unsafe { unix_sys::unlinkat(self.tmp_dir.as_raw_fd(), ctmp.as_ptr() as *const u8, 0) };
             return Err(e);
@@ -1326,12 +2058,18 @@ impl VerifiedNamespace {
         let tmp_wide = to_wide_null(&tmp_path)?;
         let dest_wide = to_wide_null(&dest_path)?;
 
+        let sd = win_make_private_sd(false)?;
+        let mut sa = win_sys::SECURITY_ATTRIBUTES {
+            n_length: core::mem::size_of::<win_sys::SECURITY_ATTRIBUTES>() as win_sys::DWORD,
+            lp_security_descriptor: sd.0,
+            b_inherit_handle: 0,
+        };
         let handle = unsafe {
             win_sys::CreateFileW(
                 tmp_wide.as_ptr(),
-                win_sys::GENERIC_WRITE,
+                win_sys::GENERIC_WRITE | win_sys::READ_CONTROL,
                 win_sys::FILE_SHARE_ALL,
-                core::ptr::null_mut(),
+                &mut sa as *mut win_sys::SECURITY_ATTRIBUTES as *mut core::ffi::c_void,
                 win_sys::CREATE_NEW,
                 win_sys::FILE_ATTRIBUTE_NORMAL | win_sys::FILE_FLAG_OPEN_REPARSE_POINT,
                 core::ptr::null_mut(),
@@ -1341,7 +2079,8 @@ impl VerifiedNamespace {
             return Err(io::Error::last_os_error());
         }
         let mut f = unsafe { File::from_raw_handle(handle as RawHandle) };
-        let tmp_info = match win_file_info_for_handle(f.as_raw_handle() as win_sys::HANDLE) {
+        let raw_h = f.as_raw_handle() as win_sys::HANDLE;
+        let tmp_info = match win_file_info_for_handle(raw_h) {
             Ok(i) => i,
             Err(e) => {
                 drop(f);
@@ -1351,14 +2090,29 @@ impl VerifiedNamespace {
                 return Err(e);
             }
         };
-        if let Err(e) = win_verify_regular_file_info(&tmp_info, &tmp_name) {
+        if let Err(e) = win_verify_regular_file_info(&tmp_info, &tmp_name)
+            .and_then(|()| win_verify_handle_security(raw_h, &tmp_name))
+        {
             drop(f);
             unsafe {
                 let _ = win_sys::DeleteFileW(tmp_wide.as_ptr());
             }
             return Err(e);
         }
-        if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
+        #[cfg(test)]
+        let write_res = if tmp_tag.starts_with("entry_") && bytes.len() >= 2 {
+            let split = bytes.len() / 2;
+            f.write_all(&bytes[..split]).and_then(|()| f.flush()).and_then(|()| {
+                invoke_test_mid_tmp_write_hook(&tmp_name);
+                f.write_all(&bytes[split..]).and_then(|()| f.flush())
+            })
+        } else {
+            f.write_all(bytes).and_then(|()| f.flush())
+        };
+        #[cfg(not(test))]
+        let write_res = f.write_all(bytes).and_then(|()| f.flush());
+
+        if let Err(e) = write_res {
             drop(f);
             unsafe {
                 let _ = win_sys::DeleteFileW(tmp_wide.as_ptr());
@@ -1635,14 +2389,20 @@ impl FileLock {
         let lock_path = ns.resolve_subdir_path("locks", lock_name)?;
         let wide = to_wide_null(&lock_path)?;
 
+        let sd = win_make_private_sd(false)?;
+        let mut sa = win_sys::SECURITY_ATTRIBUTES {
+            n_length: core::mem::size_of::<win_sys::SECURITY_ATTRIBUTES>() as win_sys::DWORD,
+            lp_security_descriptor: sd.0,
+            b_inherit_handle: 0,
+        };
         let mut handle = win_sys::INVALID_HANDLE_VALUE;
         for attempt in 0..8 {
             handle = unsafe {
                 win_sys::CreateFileW(
                     wide.as_ptr(),
-                    win_sys::GENERIC_READ | win_sys::GENERIC_WRITE,
+                    win_sys::GENERIC_READ | win_sys::GENERIC_WRITE | win_sys::READ_CONTROL,
                     win_sys::FILE_SHARE_ALL,
-                    core::ptr::null_mut(),
+                    &mut sa as *mut win_sys::SECURITY_ATTRIBUTES as *mut core::ffi::c_void,
                     win_sys::OPEN_ALWAYS,
                     win_sys::FILE_ATTRIBUTE_NORMAL | win_sys::FILE_FLAG_OPEN_REPARSE_POINT,
                     core::ptr::null_mut(),
@@ -1660,8 +2420,10 @@ impl FileLock {
         }
 
         let file = unsafe { File::from_raw_handle(handle as RawHandle) };
-        let info = win_file_info_for_handle(file.as_raw_handle() as win_sys::HANDLE)?;
+        let raw_h = file.as_raw_handle() as win_sys::HANDLE;
+        let info = win_file_info_for_handle(raw_h)?;
         win_verify_regular_file_info(&info, lock_name)?;
+        win_verify_handle_security(raw_h, lock_name)?;
 
         let deadline = t0 + Duration::from_millis(timeout_ms);
         loop {

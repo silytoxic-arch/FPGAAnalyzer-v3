@@ -166,10 +166,22 @@ jobs:
           $ErrorActionPreference = "Stop"
           $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
           $BuildDir = "build/m3a-win-rust-ON"
+          $R03Dir = Join-Path $EvDir "rust_r03_evidence"
+          New-Item -ItemType Directory -Force -Path $R03Dir | Out-Null
+          $env:FPGA_M3AR03_EVIDENCE_DIR = $R03Dir
+
+          # Read-only host identity & TEMP ACL snapshot (never modifies any user directory)
+          @(
+            "=== whoami /user ==="
+            (whoami /user 2>&1)
+            "=== icacls TEMP ($env:TEMP) ==="
+            (icacls $env:TEMP 2>&1)
+          ) | Out-File -FilePath (Join-Path $EvDir "windows_identity_and_temp_acl.txt") -Encoding utf8
+
           cargo test --locked --manifest-path rust/Cargo.toml --target-dir "$BuildDir/rust-target" -- --nocapture 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cargo_test.log")
           if ($LASTEXITCODE -ne 0) { throw "Cargo test failed" }
 
-      - name: Run Full CTest Suite & M3-A Cross-Platform Matrix
+      - name: Run Full CTest Suite, M3-A Cross-Platform Matrix & Strict Gate
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -179,10 +191,25 @@ jobs:
             $env:PATH = "$(Join-Path $env:QT_ROOT_DIR 'bin');$env:PATH"
           }
 
-          # Run M3-A cross-platform unit test verbosely first to capture all WID/WLK/WFS/JSON statuses
+          # Run M3-A cross-platform unit test verbosely & emit machine-readable JSON (M3-A-R05)
           $M3aExe = Join-Path $BuildDir "tests\Release\fpga_m3_a_cross_platform_tests.exe"
-          & $M3aExe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_a_cross_platform_unit.log")
+          $M3aJson = Join-Path $EvDir "m3_a_matrix_results.json"
+          & $M3aExe --json-out $M3aJson 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_a_cross_platform_unit.log")
           $M3aRc = $LASTEXITCODE
+
+          # Enforce strict M3-A-R05 required-matrix gate
+          python scripts/bench/check_m3a_matrix_gate.py `
+            --json-in $M3aJson `
+            --platform windows `
+            --rust-mode "${{ matrix.rust }}" `
+            --child-exit-code $M3aRc `
+            --report-out (Join-Path $EvDir "m3_a_matrix_gate_report.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_a_matrix_gate.log")
+          $GateRc = $LASTEXITCODE
+
+          # Verify all negative controls for Spy (R04), Matrix Gate (R05), and Full-JSON Diff (R06)
+          python scripts/bench/test_m3ar_gates_and_diff.py `
+            --out (Join-Path $EvDir "m3ar_negative_controls_windows.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3ar_negative_controls.log")
+          $NegRc = $LASTEXITCODE
 
           # Run v3_rust_kernel_tests verbosely to confirm ISSUE-012 fixed in Rust OFF too
           $KernelExe = Join-Path $BuildDir "tests\Release\fpga_v3_rust_kernel_tests.exe"
@@ -193,15 +220,16 @@ jobs:
           ctest --test-dir $BuildDir -C Release --output-on-failure --parallel 4 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "ctest_full.log")
           $CtestRc = $LASTEXITCODE
 
-          if ($M3aRc -ne 0 -or $KernelRc -ne 0 -or $CtestRc -ne 0) {
-            throw "Tests failed: M3A=$M3aRc Kernel=$KernelRc CTest=$CtestRc"
+          if ($M3aRc -ne 0 -or $GateRc -ne 0 -or $NegRc -ne 0 -or $KernelRc -ne 0 -or $CtestRc -ne 0) {
+            throw "Tests failed: M3A=$M3aRc Gate=$GateRc NegCtrl=$NegRc Kernel=$KernelRc CTest=$CtestRc"
           }
 
-      - name: Run Windows Synthetic Benchmarks, Spy Verification & Business Diff Export
+      - name: Run Windows Synthetic Benchmarks, Strict Spy Verification & Chinese Path Probe
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence\bench"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
+          $BenchEvDir = Join-Path $EvDir "bench"
           $WorkDir = Join-Path $env:RUNNER_TEMP "m3a_bench_work_${{ matrix.rust }}"
           $BuildDir = "build/m3a-win-rust-${{ matrix.rust }}"
           $CliExe = Join-Path $BuildDir "Release\fpga_analyzer_cli.exe"
@@ -210,11 +238,19 @@ jobs:
             --cli $CliExe `
             --yosys $env:FPGA_TEST_YOSYS_PATH `
             --spy $SpyExe `
-            --out-dir $EvDir `
+            --out-dir $BenchEvDir `
             --work-dir $WorkDir `
             --platform-label "windows-x64-msvc2022" `
             --rust-mode "${{ matrix.rust }}"
           if ($LASTEXITCODE -ne 0) { throw "Synthetic verification failed" }
+
+          if ("${{ matrix.rust }}" -eq "ON") {
+            python scripts/bench/run_m3ar_chinese_path_probe.py `
+              --cli $CliExe `
+              --yosys $env:FPGA_TEST_YOSYS_PATH `
+              --out (Join-Path $EvDir "chinese_path_probe_windows.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "chinese_path_probe.log")
+            if ($LASTEXITCODE -ne 0) { throw "Chinese path probe failed" }
+          }
 
       - name: Upload M3-A Non-Release Verification Evidence
         if: always()

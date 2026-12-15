@@ -37,9 +37,17 @@ using namespace fpga;
 
 namespace {
 
+struct CaseRecord {
+    std::string id;
+    std::string status;
+    std::string detail;
+};
+
 int gFailures = 0;
+std::vector<CaseRecord> gRecords;
 
 void reportStatus(std::string_view id, std::string_view status, std::string_view detail) {
+    gRecords.push_back(CaseRecord{std::string(id), std::string(status), std::string(detail)});
     std::cout << "[M3A_STATUS] " << id << " | " << status << " | " << detail << "\n";
     if (status == "FAIL") {
         ++gFailures;
@@ -558,8 +566,88 @@ std::uint64_t extractJsonU64(std::string_view js, std::string_view key) {
     return val;
 }
 
-void runWfsMatrix() {
-    std::cout << "\n=== M3-A05 Cache Filesystem & Security Matrix (WFS-01..12) ===\n";
+struct SpawnedChild {
+#ifdef _WIN32
+    HANDLE hProcess{nullptr};
+    HANDLE hThread{nullptr};
+    DWORD pid{0};
+#else
+    pid_t pid{-1};
+#endif
+};
+
+bool spawnSelfWorker(const fs::path& selfExe, const std::vector<std::string>& args, SpawnedChild& out) {
+#ifdef _WIN32
+    std::string cmd = quoteWinArg(core::pathToUtf8(selfExe));
+    for (const auto& a : args) {
+        cmd.push_back(' ');
+        cmd += quoteWinArg(a);
+    }
+    std::wstring wcmd = core::utf8ToWide(cmd);
+    std::vector<wchar_t> buf(wcmd.begin(), wcmd.end());
+    buf.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(selfExe.wstring().c_str(), buf.data(), nullptr, nullptr, FALSE,
+                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (!ok) return false;
+    out.hProcess = pi.hProcess;
+    out.hThread = pi.hThread;
+    out.pid = pi.dwProcessId;
+    return true;
+#else
+    const pid_t pid = ::fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        std::vector<std::string> storage;
+        storage.push_back(core::pathToUtf8(selfExe));
+        for (const auto& a : args) storage.push_back(a);
+        std::vector<char*> argvPtrs;
+        for (auto& s : storage) argvPtrs.push_back(s.data());
+        argvPtrs.push_back(nullptr);
+        ::execv(storage[0].c_str(), argvPtrs.data());
+        _exit(127);
+    }
+    out.pid = pid;
+    return true;
+#endif
+}
+
+int waitChild(SpawnedChild& c) {
+#ifdef _WIN32
+    WaitForSingleObject(c.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(c.hProcess, &code);
+    CloseHandle(c.hThread);
+    CloseHandle(c.hProcess);
+    c.hThread = nullptr;
+    c.hProcess = nullptr;
+    return static_cast<int>(code);
+#else
+    int st = 0;
+    ::waitpid(c.pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+#endif
+}
+
+void killChildHard(SpawnedChild& c) {
+#ifdef _WIN32
+    TerminateProcess(c.hProcess, 99);
+    WaitForSingleObject(c.hProcess, INFINITE);
+    CloseHandle(c.hThread);
+    CloseHandle(c.hProcess);
+    c.hThread = nullptr;
+    c.hProcess = nullptr;
+#else
+    ::kill(c.pid, SIGKILL);
+    int st = 0;
+    ::waitpid(c.pid, &st, 0);
+#endif
+}
+
+void runWfsMatrix(const fs::path& selfExe) {
+    std::cout << "\n=== M3-A05 Cache Filesystem & Security Matrix (WFS-01..13) ===\n";
     TempGuard tg("wfs");
     const fs::path sentinel = tg.root / "external_sentinel";
     fs::create_directories(sentinel);
@@ -691,14 +779,35 @@ void runWfsMatrix() {
         }
     }
 
-    // WFS-08: File held open for reading by another handle does not break concurrent lookup
+    // WFS-08: Real cross-process concurrent read while writer/evictor overwrites & evicts across 10 rounds
     {
+        const fs::path rwCache = tg.root / "rw_overlap_cache";
+        const fs::path goFile = tg.root / "go_wfs08.flag";
+        const fs::path outReader = tg.root / "wfs08_reader.txt";
+        constexpr std::uint64_t kRwBudget = 9500;
+        SpawnedChild writer, reader;
+        const bool sw = spawnSelfWorker(
+            selfExe,
+            {"--lock-worker", "budget", core::pathToUtf8(rwCache), core::pathToUtf8(src),
+             "wfs08_key", core::pathToUtf8(goFile), std::to_string(kRwBudget), "10"},
+            writer);
+        const bool sr = spawnSelfWorker(
+            selfExe,
+            {"--lock-worker", "reader", core::pathToUtf8(rwCache), "wfs08_key",
+             core::pathToUtf8(goFile), core::pathToUtf8(outReader), "10"},
+            reader);
+        writeFile(goFile, "GO");
+        const int rcW = sw ? waitChild(writer) : -1;
+        const int rcR = sr ? waitChild(reader) : -1;
+        // Also confirm open payload read handle does not break concurrent lookup on okCache
         std::ifstream holder(pp, std::ios::binary);
         const bool held = holder.is_open();
         const auto stWhileHeld = lookupAt(okCache);
         holder.close();
-        checkCase("WFS-08", held && stWhileHeld == FPGA_CACHE_STATUS_OK,
-                  "Concurrent read while payload handle is open succeeds cleanly");
+        checkCase("WFS-08",
+                  sw && sr && rcW == 0 && rcR == 0 && held && stWhileHeld == FPGA_CACHE_STATUS_OK,
+                  "Real cross-process 10-round read vs write/evict overlap + open-handle lookup (" +
+                      readFile(outReader) + ")");
     }
 
     // WFS-07: Read-only manifest refuses overwrite cleanly (never silent success)
@@ -752,98 +861,43 @@ void runWfsMatrix() {
         checkCase("WFS-12", stUnc == FPGA_CACHE_STATUS_UNAVAILABLE,
                   "Windows UNC/network share cache path safely rejected as UNAVAILABLE");
     }
+    // WFS-13: M3-A-R01 Untrusted Everyone-writable NTFS DACL directory rejected via FFI without touching sentinel
+    {
+        const fs::path weakDir = tg.root / "untrusted_acl_cache";
+        fs::create_directories(weakDir);
+        const fs::path weakSentinel = weakDir / "acl_sentinel.txt";
+        writeFile(weakSentinel, "ACL_SENTINEL_INTACT");
+        const std::string icaclsCmd =
+            "icacls \"" + core::pathToUtf8(weakDir) + "\" /grant \"*S-1-1-0:(OI)(CI)(M)\" >NUL 2>&1";
+        const bool aclApplied = (std::system(icaclsCmd.c_str()) == 0);
+        const auto stWeakLookup = lookupAt(weakDir);
+        const std::string weakCfg = makeCacheCfgJson(weakDir);
+        const rust::CacheCommitResultPtr cWeak(fpga_rust_cache_entry_commit(
+            FPGA_RUST_CACHE_ABI_VERSION,
+            reinterpret_cast<const std::uint8_t*>(weakCfg.data()), weakCfg.size(),
+            reinterpret_cast<const std::uint8_t*>(manifest.data()), manifest.size(),
+            reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size()));
+        const bool noNsCreated = !fs::exists(weakDir / "fpga_analyzer_yosys_l2_v3");
+        const bool sentinelOk = (readFile(weakSentinel) == "ACL_SENTINEL_INTACT");
+        checkCase("WFS-13",
+                  aclApplied && stWeakLookup == FPGA_CACHE_STATUS_UNAVAILABLE &&
+                      cWeak && cWeak->status != FPGA_CACHE_STATUS_OK && noNsCreated && sentinelOk,
+                  "Windows Everyone-writable NTFS DACL directory rejected via FFI with sentinel untouched");
+    }
 #else
     reportStatus("WFS-12", "NOT_APPLICABLE", "UNC share rejection is Windows-only");
+    reportStatus("WFS-13", "NOT_APPLICABLE", "Windows NTFS DACL Everyone-writable check is Windows-only");
 #endif
 }
 
 // ============================================================================
 // M3-A04: Cross-process worker & WLK-01..10
 // ============================================================================
-struct SpawnedChild {
-#ifdef _WIN32
-    HANDLE hProcess{nullptr};
-    HANDLE hThread{nullptr};
-    DWORD pid{0};
-#else
-    pid_t pid{-1};
-#endif
-};
-
-bool spawnSelfWorker(const fs::path& selfExe, const std::vector<std::string>& args, SpawnedChild& out) {
-#ifdef _WIN32
-    std::string cmd = quoteWinArg(core::pathToUtf8(selfExe));
-    for (const auto& a : args) {
-        cmd.push_back(' ');
-        cmd += quoteWinArg(a);
-    }
-    std::wstring wcmd = core::utf8ToWide(cmd);
-    std::vector<wchar_t> buf(wcmd.begin(), wcmd.end());
-    buf.push_back(L'\0');
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    const BOOL ok = CreateProcessW(selfExe.wstring().c_str(), buf.data(), nullptr, nullptr, FALSE,
-                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    if (!ok) return false;
-    out.hProcess = pi.hProcess;
-    out.hThread = pi.hThread;
-    out.pid = pi.dwProcessId;
-    return true;
-#else
-    const pid_t pid = ::fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-        std::vector<std::string> storage;
-        storage.push_back(core::pathToUtf8(selfExe));
-        for (const auto& a : args) storage.push_back(a);
-        std::vector<char*> argvPtrs;
-        for (auto& s : storage) argvPtrs.push_back(s.data());
-        argvPtrs.push_back(nullptr);
-        ::execv(storage[0].c_str(), argvPtrs.data());
-        _exit(127);
-    }
-    out.pid = pid;
-    return true;
-#endif
-}
-
-int waitChild(SpawnedChild& c) {
-#ifdef _WIN32
-    WaitForSingleObject(c.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(c.hProcess, &code);
-    CloseHandle(c.hThread);
-    CloseHandle(c.hProcess);
-    c.hThread = nullptr;
-    c.hProcess = nullptr;
-    return static_cast<int>(code);
-#else
-    int st = 0;
-    ::waitpid(c.pid, &st, 0);
-    return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
-#endif
-}
-
-void killChildHard(SpawnedChild& c) {
-#ifdef _WIN32
-    TerminateProcess(c.hProcess, 99);
-    WaitForSingleObject(c.hProcess, INFINITE);
-    CloseHandle(c.hThread);
-    CloseHandle(c.hProcess);
-    c.hThread = nullptr;
-    c.hProcess = nullptr;
-#else
-    ::kill(c.pid, SIGKILL);
-    int st = 0;
-    ::waitpid(c.pid, &st, 0);
-#endif
-}
-
 // Worker modes:
 //   --lock-worker hold <cacheDir> <key> <readyFile>
 //   --lock-worker mutex <cacheDir> <key> <goFile> <counterFile> <rounds>
 //   --lock-worker budget <cacheDir> <srcFile> <key> <goFile> <maxTotal> <rounds>
+//   --lock-worker reader <cacheDir> <keyBase> <goFile> <outFile> <rounds>
 int runLockWorker(int argc, char** argv) {
     if (argc < 4) return 2;
     const std::string mode = argv[2];
@@ -940,6 +994,45 @@ int runLockWorker(int argc, char** argv) {
         }
         return 0;
     }
+    if (mode == "reader" && argc >= 8) {
+        const fs::path cacheDir = core::pathFromUtf8(argv[3]);
+        const std::string keyBase = argv[4];
+        const fs::path goFile = core::pathFromUtf8(argv[5]);
+        const fs::path outFile = core::pathFromUtf8(argv[6]);
+        const int rounds = std::atoi(argv[7]);
+        const std::string cfg = makeCacheCfgJson(cacheDir, 64ULL * 1024 * 1024, 16384, 5000);
+        const std::string tool = sha256Hex("budget_tool");
+        const std::string expectedPayload(3200, 'Z');
+
+        for (int w = 0; w < 500 && !fs::exists(goFile); ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        int hits = 0;
+        int misses = 0;
+        int badHits = 0;
+        for (int r = 0; r < rounds; ++r) {
+            for (int k = 0; k < rounds; ++k) {
+                const std::string key = sha256Hex(keyBase + "_" + std::to_string(k));
+                const rust::CacheLookupResultPtr lRes(fpga_rust_cache_entry_lookup(
+                    FPGA_RUST_CACHE_ABI_VERSION,
+                    reinterpret_cast<const std::uint8_t*>(cfg.data()), cfg.size(),
+                    reinterpret_cast<const std::uint8_t*>(key.data()), key.size(),
+                    reinterpret_cast<const std::uint8_t*>(tool.data()), tool.size()));
+                if (lRes && lRes->status == FPGA_CACHE_STATUS_OK) {
+                    ++hits;
+                    const bool match = lRes->payload_ptr &&
+                        std::string_view(reinterpret_cast<const char*>(lRes->payload_ptr), lRes->payload_len) == expectedPayload;
+                    if (!match) ++badHits;
+                } else {
+                    ++misses;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        writeFile(outFile, "hits=" + std::to_string(hits) + ",misses=" + std::to_string(misses) +
+                               ",bad_hits=" + std::to_string(badHits));
+        return badHits == 0 ? 0 : 41;
+    }
     return 3;
 }
 
@@ -1010,7 +1103,7 @@ void runLockMatrix(const fs::path& selfExe) {
                   "4-process same-key 10-round contention exact counter=" + std::to_string(finalCnt) + "/40");
     }
 
-    // WLK-04 & WLK-07: 4-process different-key concurrent writes under tight budget x 10 rounds
+    // WLK-04: 4-process different-key concurrent writes under tight budget x 10 rounds
     {
         const fs::path bCache = tg.root / "budget_cache";
         const fs::path src = tg.root / "budget_top.v";
@@ -1042,8 +1135,71 @@ void runLockMatrix(const fs::path& selfExe) {
         checkCase("WLK-04", okBudget,
                   "4-process diff-key 10-round concurrent commits obey tight budget (disk=" +
                       std::to_string(diskBytes) + " <= " + std::to_string(kBudgetMax) + ")");
-        checkCase("WLK-07", okBudget,
-                  "Namespace budget lock serialized cross-process eviction without over-budget drift");
+    }
+
+    // WLK-07: Independent cross-process active-locked-entry protection during tight-budget LRU eviction
+    {
+        const fs::path evCache = tg.root / "evict_active_cache";
+        const fs::path src = tg.root / "evict_top.v";
+        writeFile(src, "module ev; endmodule\n");
+        const std::string srcUtf8 = core::pathToUtf8(src);
+        const rust::CacheTextResultPtr depRes(fpga_rust_cache_snapshot_dep(
+            FPGA_RUST_CACHE_ABI_VERSION,
+            reinterpret_cast<const std::uint8_t*>(srcUtf8.data()), srcUtf8.size(),
+            reinterpret_cast<const std::uint8_t*>(srcUtf8.data()), srcUtf8.size()));
+        const std::string depJson = (depRes && depRes->json_text) ? std::string(depRes->json_text) : std::string();
+        const std::string tool = sha256Hex("wlk07_tool");
+        const std::string kA = sha256Hex("wlk07_key_a");
+        const std::string kB = sha256Hex("wlk07_key_b");
+        const std::string kC = sha256Hex("wlk07_key_c");
+        const std::string payload(2400, 'E');
+        constexpr std::uint64_t kEvBudget = 7200; // fits 2 entries (~2.9KB each), forces eviction of 1 on 3rd!
+        const std::string evCfg = makeCacheCfgJson(evCache, kEvBudget, 8192, 5000);
+
+        auto commitKey = [&](const std::string& key) -> std::int32_t {
+            const std::string man = makeManifestJson(key, tool, depJson, payload.size());
+            const rust::CacheCommitResultPtr c(fpga_rust_cache_entry_commit(
+                FPGA_RUST_CACHE_ABI_VERSION,
+                reinterpret_cast<const std::uint8_t*>(evCfg.data()), evCfg.size(),
+                reinterpret_cast<const std::uint8_t*>(man.data()), man.size(),
+                reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size()));
+            return c ? c->status : -1;
+        };
+        auto lookupKey = [&](const std::string& key) -> std::int32_t {
+            const rust::CacheLookupResultPtr l(fpga_rust_cache_entry_lookup(
+                FPGA_RUST_CACHE_ABI_VERSION,
+                reinterpret_cast<const std::uint8_t*>(evCfg.data()), evCfg.size(),
+                reinterpret_cast<const std::uint8_t*>(key.data()), key.size(),
+                reinterpret_cast<const std::uint8_t*>(tool.data()), tool.size()));
+            return l ? l->status : -1;
+        };
+
+        const auto cA = commitKey(kA);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        const auto cB = commitKey(kB);
+        // Spawn a separate OS process holding kA's key lock (oldest entry) while committing kC!
+        const fs::path holdReady = tg.root / "wlk07_hold.ready";
+        SpawnedChild holder;
+        const bool spawned = spawnSelfWorker(
+            selfExe, {"--lock-worker", "hold", core::pathToUtf8(evCache), kA, core::pathToUtf8(holdReady)}, holder);
+        for (int w = 0; w < 400 && !fs::exists(holdReady); ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const bool held = spawned && fs::exists(holdReady);
+        const auto cC = commitKey(kC);
+        if (spawned) killChildHard(holder);
+
+        const auto stA = lookupKey(kA);
+        const auto stB = lookupKey(kB);
+        const auto stC = lookupKey(kC);
+        const std::uint64_t diskAfter = walkRealDiskBytes(evCache / "fpga_analyzer_yosys_l2_v3");
+        checkCase("WLK-07",
+                  cA == FPGA_CACHE_STATUS_OK && cB == FPGA_CACHE_STATUS_OK && held &&
+                      cC == FPGA_CACHE_STATUS_OK && stA == FPGA_CACHE_STATUS_OK &&
+                      stB == FPGA_CACHE_STATUS_MISS && stC == FPGA_CACHE_STATUS_OK &&
+                      diskAfter <= kEvBudget,
+                  "Cross-process locked oldest entry kA preserved while unlocked kB evicted on kC commit (disk=" +
+                      std::to_string(diskAfter) + " <= " + std::to_string(kEvBudget) + ")");
     }
 
     // WLK-05 & WLK-06: Timeout while child holds lock + immediate crash recovery after hard kill!
@@ -1170,14 +1326,26 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    fs::path jsonOutPath;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--json-out" && i + 1 < argc) {
+            jsonOutPath = core::pathFromUtf8(argv[++i]);
+        }
+    }
+    if (jsonOutPath.empty()) {
+        if (const char* envOut = std::getenv("FPGA_M3A_JSON_OUT"); envOut && *envOut) {
+            jsonOutPath = core::pathFromUtf8(envOut);
+        }
+    }
+
     const fs::path selfExe = fs::absolute(core::pathFromUtf8(argc > 0 ? argv[0] : ""));
     runJsonMatrix();
     runFileIdentityMatrix();
 #if defined(FPGA_HAS_RUST_KERNEL)
-    runWfsMatrix();
+    runWfsMatrix(selfExe);
     runLockMatrix(selfExe);
 #else
-    for (int i = 1; i <= 12; ++i) {
+    for (int i = 1; i <= 13; ++i) {
         char id[16];
         std::snprintf(id, sizeof(id), "WFS-%02d", i);
         reportStatus(id, "NOT_APPLICABLE", "Rust OFF build disables persistent L2 cache");
@@ -1189,6 +1357,38 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    const int exitCode = gFailures == 0 ? 0 : 1;
+    if (!jsonOutPath.empty()) {
+        std::ostringstream js;
+#ifdef _WIN32
+        const char* platName = "windows";
+#elif defined(__APPLE__)
+        const char* platName = "macos";
+#else
+        const char* platName = "linux";
+#endif
+#if defined(FPGA_HAS_RUST_KERNEL)
+        const char* rustMode = "ON";
+#else
+        const char* rustMode = "OFF";
+#endif
+        js << "{\n"
+           << "  \"platform\": \"" << platName << "\",\n"
+           << "  \"rust_mode\": \"" << rustMode << "\",\n"
+           << "  \"exit_code\": " << exitCode << ",\n"
+           << "  \"failures\": " << gFailures << ",\n"
+           << "  \"total_cases\": " << gRecords.size() << ",\n"
+           << "  \"cases\": [\n";
+        for (std::size_t i = 0; i < gRecords.size(); ++i) {
+            js << "    {\"id\": \"" << jsonEscape(gRecords[i].id)
+               << "\", \"status\": \"" << jsonEscape(gRecords[i].status)
+               << "\", \"detail\": \"" << jsonEscape(gRecords[i].detail) << "\"}"
+               << (i + 1 < gRecords.size() ? "," : "") << "\n";
+        }
+        js << "  ]\n}\n";
+        writeFile(jsonOutPath, js.str());
+    }
+
     std::cout << "\nM3-A cross-platform unit suite completed with failures=" << gFailures << "\n";
-    return gFailures == 0 ? 0 : 1;
+    return exitCode;
 }
