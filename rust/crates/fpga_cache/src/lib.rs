@@ -2285,18 +2285,62 @@ mod tests {
         );
         assert!(!inh_child.join(fs_sec::NAMESPACE_DIR_NAME).exists());
 
-        // Case 4: READ_CONTROL denied (unable to obtain ownership/DACL) -> MUST reject cleanly!
-        let denied_dir = root.join("read_control_denied");
+        // Case 4: Access-denied directory (`Everyone:(OI)(CI)(F)` denied) -> MUST reject cleanly!
+        // Note: Per Windows NT SeAccessCheck, an object's owner implicitly retains READ_CONTROL/WRITE_DAC
+        // even when (RC) is explicitly denied; denying (OI)(CI)(F) denies directory traversal/creation/read/write.
+        let denied_dir = root.join("access_denied_cache");
         fs::create_dir_all(&denied_dir).unwrap();
-        run_icacls(&[&denied_dir.to_string_lossy(), "/deny", "*S-1-1-0:(RC)"]);
+        let denied_sentinel = denied_dir.join("keep.txt");
+        fs::write(&denied_sentinel, "DENIED_KEEP").unwrap();
+        run_icacls(&[&denied_dir.to_string_lossy(), "/deny", "*S-1-1-0:(OI)(CI)(F)"]);
         let lk_denied = entry_lookup(&CacheConfig::new(&denied_dir), &k, &t);
         assert_eq!(lk_denied.status, LookupStatus::CacheUnavailable);
         assert_eq!(
             entry_commit(&CacheConfig::new(&denied_dir), manifest.clone(), payload).status,
             CommitStatus::IoError
         );
-        // Restore READ_CONTROL so cleanup succeeds cleanly.
+        // Restore permissions (owner retains implicit WRITE_DAC) and verify sentinel untouched.
         run_icacls(&[&denied_dir.to_string_lossy(), "/remove:d", "*S-1-1-0"]);
+        assert!(!denied_dir.join(fs_sec::NAMESPACE_DIR_NAME).exists());
+        assert_eq!(fs::read_to_string(&denied_sentinel).unwrap(), "DENIED_KEEP");
+
+        // Case 4b: Untrusted owner SID (NT AUTHORITY\SYSTEM, S-1-5-18 != TokenUser/TokenOwner)
+        // plus non-owner READ_CONTROL denial when host privilege allows `/setowner`.
+        let owner_dir = root.join("other_owner_cache");
+        fs::create_dir_all(&owner_dir).unwrap();
+        let setowner_out = std::process::Command::new("icacls")
+            .args([&owner_dir.to_string_lossy(), "/setowner", "*S-1-5-18"])
+            .output()
+            .expect("spawn icacls /setowner");
+        if setowner_out.status.success() {
+            let lk_owner = entry_lookup(&CacheConfig::new(&owner_dir), &k, &t);
+            assert_eq!(lk_owner.status, LookupStatus::CacheUnavailable);
+            assert!(
+                lk_owner.reason.contains("untrusted owner SID"),
+                "expected untrusted owner SID reason, got: {}",
+                lk_owner.reason
+            );
+            assert_eq!(
+                entry_commit(&CacheConfig::new(&owner_dir), manifest.clone(), payload).status,
+                CommitStatus::IoError
+            );
+            // Now that current user is NOT owner, denying READ_CONTROL blocks GetSecurityInfo/open!
+            run_icacls(&[&owner_dir.to_string_lossy(), "/deny", "*S-1-1-0:(RC)"]);
+            let lk_rc = entry_lookup(&CacheConfig::new(&owner_dir), &k, &t);
+            assert_eq!(lk_rc.status, LookupStatus::CacheUnavailable);
+            // Restore ownership to Administrators and remove deny ACE before cleanup.
+            let _ = std::process::Command::new("icacls")
+                .args([&owner_dir.to_string_lossy(), "/setowner", "*S-1-5-32-544"])
+                .output();
+            let _ = std::process::Command::new("icacls")
+                .args([&owner_dir.to_string_lossy(), "/remove:d", "*S-1-1-0"])
+                .output();
+        } else {
+            eprintln!(
+                "[M3-A-R01] icacls /setowner unavailable in current privilege context: {}",
+                String::from_utf8_lossy(&setowner_out.stderr)
+            );
+        }
 
         // Case 5: Post-open ACL weakening between open_or_create and commit -> verify_still_bound() MUST catch!
         let weaken_dir = root.join("post_open_weaken");
@@ -2340,6 +2384,10 @@ mod tests {
         let cm_file_weak = entry_commit(&cfg_priv, manifest.clone(), payload);
         assert_eq!(cm_file_weak.status, CommitStatus::IoError);
         run_icacls(&[&mp.to_string_lossy(), "/remove:g", "*S-1-1-0"]);
+        assert_eq!(
+            entry_commit(&cfg_priv, manifest.clone(), payload).status,
+            CommitStatus::Committed
+        );
         assert_eq!(entry_lookup(&cfg_priv, &k, &t).status, LookupStatus::Hit);
 
         // Case 7: M3-A-R02 injectable volume probe overrides via full open_or_create/lookup/commit path!
