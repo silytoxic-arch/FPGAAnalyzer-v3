@@ -855,7 +855,7 @@ void testM3B03B04B05B11GateCacheReportsSafeWrite(const fs::path& root) {
         const int rcContra = runCli({"--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                                      "--compare-report", core::pathToUtf8(contraPrev),
                                      "--require-complete-analysis", core::pathToUtf8(cleanFile)}, o, e);
-        check(rcContra == 3, "B04 contradictory status vs complete bool returns 3 in strict mode");
+        check(rcContra == 2, "B04/R03 contradictory status vs complete bool returns 2 as invalid input");
 
         const auto errConflictPrev = dir / "error_conflict.json";
         writeTextFile(errConflictPrev,
@@ -864,7 +864,7 @@ void testM3B03B04B05B11GateCacheReportsSafeWrite(const fs::path& root) {
         const int rcErrConf = runCli({"--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                                       "--compare-report", core::pathToUtf8(errConflictPrev),
                                       "--require-complete-analysis", core::pathToUtf8(cleanFile)}, o, e);
-        check(rcErrConf == 3, "B04 status=complete with non-empty errors returns 3 in strict mode");
+        check(rcErrConf == 2, "B04/R03 status=complete with non-empty errors returns 2 as invalid input");
 
         const auto badTypePrev = dir / "bad_type.json";
         writeTextFile(badTypePrev,

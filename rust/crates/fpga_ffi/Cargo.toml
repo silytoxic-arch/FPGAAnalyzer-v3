@@ -7,6 +7,10 @@ edition.workspace = true
 name = "fpga_ffi"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = []
+test-panic-injection = []
+
 [dependencies]
 fpga_bits = { path = "../fpga_bits" }
 fpga_json = { path = "../fpga_json" }

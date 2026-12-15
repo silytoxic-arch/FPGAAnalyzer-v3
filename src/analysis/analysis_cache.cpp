@@ -1,4 +1,5 @@
 #include "analysis/analysis_cache.h"
+#include "analysis/yosys_backend.h"
 #include "core/application_info.h"
 #include "core/platform_path.h"
 #include "core/safe_file_io.h"
@@ -606,6 +607,7 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     hashU64(h, static_cast<std::uint64_t>(files.size()));
     std::set<std::string> visitedIncludes;
     std::vector<std::filesystem::path> resolvedIncludes;
+    std::vector<std::filesystem::path> depScanVerilogFiles;
     for (const auto& f : files) {
         std::string content;
         if (!readWholeFile(f, content)) return std::nullopt;
@@ -614,6 +616,9 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
         hashU64(h, fastChecksum64(content));
         const auto lang = Analyzer::languageFromPath(f);
         if (lang == core::HdlLanguage::Verilog || lang == core::HdlLanguage::SystemVerilog) {
+            if (content.find("$readmem") != std::string::npos || content.find("`include") != std::string::npos) {
+                depScanVerilogFiles.push_back(f);
+            }
             if (!collectRecursiveIncludeDepsFromContent(f, content, options.includeDirectories,
                                                         visitedIncludes, resolvedIncludes, h, 0)) {
                 // Dynamic/macro-computed include or unreadable include: safe cache miss
@@ -625,6 +630,15 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     hashU64(h, static_cast<std::uint64_t>(resolvedIncludes.size()));
     for (const auto& dep : resolvedIncludes) {
         if (!hashFileContents(h, dep)) return std::nullopt;
+    }
+    // M3-B-R01: Also discover & hash macro-expanded includes and $readmemh/$readmemb ROM/init files!
+    if (!depScanVerilogFiles.empty()) {
+        const auto vDisc = discoverVerilogDependencies(depScanVerilogFiles, options.includeDirectories, options.defines);
+        if (vDisc.incomplete) return std::nullopt;
+        hashU64(h, static_cast<std::uint64_t>(vDisc.dependencies.size()));
+        for (const auto& dep : vDisc.dependencies) {
+            if (!hashFileContents(h, dep)) return std::nullopt;
+        }
     }
 
     // Hash headers in include directories so -I header additions/edits/permission errors always invalidate cache
@@ -766,6 +780,124 @@ void saveDiskReportCache(
     buf.write(entry.payload.data(), static_cast<std::streamsize>(entry.payload.size()));
     std::string writeErr;
     (void)core::atomicWriteFile(targetPath, buf.str(), writeErr);
+}
+
+ProtectedDependencyDiscovery discoverProtectedInputsAndDependencies(
+    const std::vector<std::filesystem::path>& inputs,
+    const AnalysisOptions& options) {
+    ProtectedDependencyDiscovery out;
+    std::set<std::string> seenProt;
+    std::set<std::string> seenDep;
+    auto addProt = [&](const std::filesystem::path& p) {
+        if (p.empty()) return;
+        const std::string key = core::pathToGenericUtf8(p);
+        if (seenProt.insert(key).second) out.protectedFiles.push_back(p);
+    };
+    auto addDep = [&](const std::filesystem::path& p) {
+        if (p.empty()) return;
+        const std::string key = core::pathToGenericUtf8(p);
+        if (seenDep.insert(key).second) out.resolvedDependencies.push_back(p);
+        addProt(p);
+    };
+
+    std::vector<std::filesystem::path> verilogFiles;
+    std::set<std::string> seenVerilog;
+    auto maybeAddVerilog = [&](const std::filesystem::path& p) {
+        const auto lang = Analyzer::languageFromPath(p);
+        if (lang == core::HdlLanguage::Verilog || lang == core::HdlLanguage::SystemVerilog) {
+            const std::string key = core::pathToGenericUtf8(p);
+            if (seenVerilog.insert(key).second) verilogFiles.push_back(p);
+        }
+    };
+
+    for (const auto& in : inputs) {
+        std::error_code ec;
+        const auto st = std::filesystem::status(in, ec);
+        if (ec) {
+            addProt(in);
+            continue;
+        }
+        if (std::filesystem::is_directory(st)) {
+            // M3-B-R04: For directory inputs, protect discovered HDL files (NOT arbitrary report files
+            // such as result.json). Config/waiver/compare/baseline/dependency files are protected explicitly!
+            std::vector<std::filesystem::path> stack{in};
+            while (!stack.empty()) {
+                const auto cur = std::move(stack.back());
+                stack.pop_back();
+                std::error_code openEc;
+                std::filesystem::directory_iterator it(cur, openEc);
+                if (openEc) {
+                    out.incomplete = true;
+                    out.incompleteReason = "directory_scan_failed";
+                    continue;
+                }
+                const std::filesystem::directory_iterator end;
+                while (it != end) {
+                    const auto p = it->path();
+                    std::error_code symEc;
+                    const auto symSt = it->symlink_status(symEc);
+                    if (symEc) {
+                        out.incomplete = true;
+                        out.incompleteReason = "directory_scan_failed";
+                    } else if (std::filesystem::is_directory(symSt)) {
+                        stack.push_back(p);
+                    } else {
+                        std::error_code stEc;
+                        const auto entrySt = it->status(stEc);
+                        if (!stEc && std::filesystem::is_regular_file(entrySt) &&
+                            Analyzer::languageFromPath(p) != core::HdlLanguage::Unknown) {
+                            addProt(p);
+                            maybeAddVerilog(p);
+                        }
+                    }
+                    std::error_code incEc;
+                    it.increment(incEc);
+                    if (incEc) {
+                        out.incomplete = true;
+                        out.incompleteReason = "directory_scan_failed";
+                        break;
+                    }
+                }
+            }
+        } else {
+            addProt(in);
+            maybeAddVerilog(in);
+        }
+    }
+
+    for (const auto& cf : options.constraintFiles) addProt(cf);
+
+    if (!verilogFiles.empty()) {
+        std::error_code cwdEc;
+        const auto cwd = std::filesystem::current_path(cwdEc);
+        const auto vDisc = discoverVerilogDependencies(
+            verilogFiles, options.includeDirectories, options.defines, cwd);
+        if (vDisc.incomplete) {
+            out.incomplete = true;
+            out.incompleteReason = vDisc.incompleteReason;
+        }
+        for (const auto& dep : vDisc.dependencies) {
+            addDep(dep);
+        }
+        // Also resolve $readmemh/$readmemb relative to each Verilog file's parent directory
+        // in case CLI is invoked from outside the source directory.
+        if (vDisc.sawReadmem) {
+            std::set<std::string> seenParentCwds;
+            seenParentCwds.insert(core::pathToGenericUtf8(cwd));
+            for (const auto& vf : verilogFiles) {
+                const auto parent = vf.parent_path();
+                if (parent.empty()) continue;
+                const std::string pKey = core::pathToGenericUtf8(parent);
+                if (!seenParentCwds.insert(pKey).second) continue;
+                const auto pDisc = discoverVerilogDependencies(
+                    {vf}, options.includeDirectories, options.defines, parent);
+                for (const auto& dep : pDisc.dependencies) {
+                    addDep(dep);
+                }
+            }
+        }
+    }
+    return out;
 }
 
 } // namespace fpga::analysis

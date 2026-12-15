@@ -3,6 +3,7 @@
 #include "gui/v2_dialogs.h"
 #include "gui/win32_window_theme.h"
 
+#include "analysis/analysis_cache.h"
 #include "analysis/auto_fixer.h"
 #include "analysis/baseline.h"
 #include "analysis/report_diff.h"
@@ -3781,6 +3782,70 @@ void MainWindow::showExportResultDialog(bool success, const QString& format,
     applyNativeWindowTheme(dlg, dark);
 }
 
+std::vector<std::filesystem::path> MainWindow::collectProtectedExportPaths() const {
+    std::vector<std::filesystem::path> inputs;
+    if (!sourcePaths_.isEmpty()) {
+        for (const auto& sp : sourcePaths_) inputs.push_back(filesystemPath(sp));
+    } else if (!projectPath_.isEmpty()) {
+        inputs.push_back(filesystemPath(projectPath_));
+    }
+    analysis::AnalysisOptions opt;
+    for (const auto& token : projectOverrides_.includeDirs.split(QRegularExpression(QStringLiteral("[,;\\s]+")), Qt::SkipEmptyParts)) {
+        opt.includeDirectories.push_back(filesystemPath(token));
+    }
+    for (const auto& token : projectOverrides_.defines.split(QRegularExpression(QStringLiteral("[,;\\s]+")), Qt::SkipEmptyParts)) {
+        opt.defines.push_back(token.toUtf8().toStdString());
+    }
+    for (const auto& token : projectOverrides_.constraintFiles.split(QRegularExpression(QStringLiteral("[,;]+")), Qt::SkipEmptyParts)) {
+        const auto trimmed = token.trimmed();
+        if (!trimmed.isEmpty()) opt.constraintFiles.push_back(filesystemPath(trimmed));
+    }
+    auto disc = analysis::discoverProtectedInputsAndDependencies(inputs, opt);
+    std::vector<std::filesystem::path> protectedInputs = std::move(disc.protectedFiles);
+    if (!projectOverrides_.waiversPath.trimmed().isEmpty()) {
+        protectedInputs.push_back(filesystemPath(projectOverrides_.waiversPath.trimmed()));
+    }
+    if (!projectPath_.isEmpty()) {
+        const auto projFs = filesystemPath(projectPath_);
+        std::error_code ec;
+        const auto confDir = std::filesystem::is_directory(projFs, ec) ? projFs : projFs.parent_path();
+        if (!confDir.empty()) {
+            const auto autoConf = confDir / ".fpga-lint.conf";
+            if (std::filesystem::is_regular_file(autoConf, ec)) protectedInputs.push_back(autoConf);
+            const auto autoWaiv = confDir / ".fpga-waivers.json";
+            if (std::filesystem::is_regular_file(autoWaiv, ec)) protectedInputs.push_back(autoWaiv);
+        }
+    }
+    if (lastResult_) {
+        for (const auto& s : lastResult_->sourceSnapshots) protectedInputs.push_back(s.path());
+        for (const auto& inc : lastResult_->resolvedIncludes) protectedInputs.push_back(inc);
+        for (const auto& asset : lastResult_->resolvedAssetFiles) protectedInputs.push_back(asset);
+    }
+    return protectedInputs;
+}
+
+bool MainWindow::exportReportBytesToPath(const QString& target, const QByteArray& bytes, QString& errorOut) const {
+    errorOut.clear();
+    if (!canExportCurrentResult()) {
+        errorOut = tr("当前分析结果不允许导出最终报告（分析未就绪、已取消或失败）。");
+        return false;
+    }
+    const auto targetPath = filesystemPath(target);
+    const auto protectedInputs = collectProtectedExportPaths();
+    if (const auto hit = core::findProtectedPathCollision(targetPath, protectedInputs)) {
+        errorOut = tr("拒绝覆盖受保护输入或依赖文件：%1").arg(displayPath(*hit));
+        return false;
+    }
+    std::string writeErr;
+    if (!core::atomicWriteFile(targetPath, std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())), writeErr)) {
+        errorOut = writeErr.empty()
+            ? tr("目标文件无法打开或写入失败")
+            : QString::fromUtf8(writeErr.data(), static_cast<int>(writeErr.size()));
+        return false;
+    }
+    return true;
+}
+
 void MainWindow::exportReport(const QString& format) {
     if (!canExportCurrentResult()) {
         if (lastResult_) {
@@ -3836,24 +3901,9 @@ void MainWindow::exportReport(const QString& format) {
         const auto targets = dialog->selectedFiles();
         if (targets.isEmpty()) return;
         const auto target = targets.front();
-        const auto targetPath = filesystemPath(target);
-        std::vector<std::filesystem::path> protectedInputs;
-        for (const auto& sp : sourcePaths_) protectedInputs.push_back(filesystemPath(sp));
-        if (lastResult_) {
-            for (const auto& s : lastResult_->sourceSnapshots) protectedInputs.push_back(s.path());
-        }
-        if (const auto hit = core::findProtectedPathCollision(targetPath, protectedInputs)) {
-            const QString errReason = tr("拒绝覆盖受保护源文件：%1").arg(displayPath(*hit));
+        QString errReason;
+        if (!exportReportBytesToPath(target, bytes, errReason)) {
             statusBar()->showMessage(errReason, 6000);
-            showExportResultDialog(false, format, target, exportedCount, 0, errReason);
-            return;
-        }
-        QSaveFile file(target);
-        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
-            const QString errReason = file.errorString().isEmpty()
-                ? tr("目标文件无法打开或写入失败")
-                : file.errorString();
-            statusBar()->showMessage(tr("导出失败：%1").arg(target), 6000);
             showExportResultDialog(false, format, target, exportedCount, 0, errReason);
             return;
         }

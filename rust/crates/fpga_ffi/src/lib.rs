@@ -911,6 +911,16 @@ pub unsafe extern "C" fn fpga_rust_find_graph_cycles(
     edge_to: *const u32,
     edge_count: usize,
 ) -> *mut FpgaGraphCyclesResultC {
+    #[cfg(feature = "test-panic-injection")]
+    if std::env::var_os("FPGA_TEST_INJECT_GRAPH_CYCLES_PANIC").is_some() {
+        return find_graph_cycles_impl(
+            node_count,
+            edge_from,
+            edge_to,
+            edge_count,
+            |_, _| panic!("m3_b_r05_test_only_injected_graph_cycles_panic"),
+        );
+    }
     find_graph_cycles_impl(
         node_count,
         edge_from,

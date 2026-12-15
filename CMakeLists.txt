@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(FPGA_ANALYZER_BUILD_GUI "Build the Qt desktop application" ON)
 option(FPGA_ENABLE_RUST "Build and link the Rust static analysis kernel (fpga_ffi)" ON)
+option(FPGA_ENABLE_TEST_FFI_PANIC_INJECTION "Test-only Rust FFI panic injection (MUST remain OFF for formal Release builds)" OFF)
 option(FPGA_BUILD_BENCHMARKS "Build optional M0 benchmark and spy test targets (excluded from release packages)" OFF)
 include(CTest)
 include(GNUInstallDirs)
@@ -89,12 +90,17 @@ if(FPGA_ENABLE_RUST)
         "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.lock"
         "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/*.toml"
         "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/*.rs")
+    set(FPGA_RUST_EXTRA_FEATURES "")
+    if(FPGA_ENABLE_TEST_FFI_PANIC_INJECTION)
+        set(FPGA_RUST_EXTRA_FEATURES --features test-panic-injection)
+    endif()
     add_custom_command(
         OUTPUT "${FPGA_RUST_LIB_PATH}"
         COMMAND "${CARGO_EXECUTABLE}" build --release --locked
                 --manifest-path "${FPGA_RUST_MANIFEST}"
                 --target-dir "${FPGA_RUST_TARGET_DIR}"
                 --package fpga_ffi
+                ${FPGA_RUST_EXTRA_FEATURES}
         DEPENDS ${FPGA_RUST_SOURCES}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
         COMMENT "Building Rust static analysis kernel (fpga_ffi --release)"

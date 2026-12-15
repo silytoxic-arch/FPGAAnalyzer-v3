@@ -665,7 +665,18 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
     }
     output << "},\"configuration\":{\"projectRoot\":";
     jsonString(output, core::pathToGenericUtf8(result.projectRoot));
-    output << ",\"powerOnPolicy\":{\"technology\":";
+    output << ",\"mandatoryOnly\":" << (result.mandatoryOnly ? "true" : "false")
+           << ",\"disabledRules\":[";
+    {
+        std::vector<std::string> sortedDisabled = result.disabledRules;
+        std::sort(sortedDisabled.begin(), sortedDisabled.end());
+        sortedDisabled.erase(std::unique(sortedDisabled.begin(), sortedDisabled.end()), sortedDisabled.end());
+        for (std::size_t i = 0; i < sortedDisabled.size(); ++i) {
+            if (i) output << ',';
+            jsonString(output, sortedDisabled[i]);
+        }
+    }
+    output << "],\"powerOnPolicy\":{\"technology\":";
     jsonString(output, analysis::fpgaTechnologyName(result.powerOnPolicy.technology));
     output << ",\"acceptInitialBlocks\":" <<
         (!result.powerOnPolicy.acceptInitialBlocks ? "null" :
@@ -1036,6 +1047,19 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
         if (i) output << ',';
         jsonString(output, result.completeness.requestedStages[i]);
     }
+    output << "],\"incompleteStages\":[";
+    {
+        bool firstInc = true;
+        for (const auto& st : result.completeness.stages) {
+            if (st.state == analysis::StageCompletenessState::Partial ||
+                st.state == analysis::StageCompletenessState::Failed ||
+                st.state == analysis::StageCompletenessState::Cancelled) {
+                if (!firstInc) output << ',';
+                firstInc = false;
+                jsonString(output, st.stage);
+            }
+        }
+    }
     output << "],\"stages\":[";
     for (std::size_t i = 0; i < result.completeness.stages.size(); ++i) {
         if (i) output << ',';
@@ -1074,7 +1098,14 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
         jsonString(output, core::pathToGenericUtf8(cmp.baselineReportPath));
         output << ",\"previousCompletenessStatus\":";
         jsonString(output, cmp.previousCompletenessStatus);
-        output << ",\"identityAmbiguous\":" << (cmp.identityAmbiguous ? "true" : "false")
+        if (!cmp.previousScope.empty()) {
+            output << ",\"previousScope\":";
+            jsonString(output, cmp.previousScope);
+        }
+        output << ",\"previousScopeNotComparable\":" << (cmp.previousScopeNotComparable ? "true" : "false")
+               << ",\"previousNotGateEligible\":" << (cmp.previousNotGateEligible ? "true" : "false")
+               << ",\"previousRuleScopeIncompatible\":" << (cmp.previousRuleScopeIncompatible ? "true" : "false")
+               << ",\"identityAmbiguous\":" << (cmp.identityAmbiguous ? "true" : "false")
                << ",\"addedCount\":" << cmp.added.size()
                << ",\"fixedCount\":" << cmp.fixed.size()
                << ",\"unchangedCount\":" << cmp.unchangedCount << ",\"added\":[";

@@ -1917,6 +1917,8 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
     combined.verilogKeywordPolicy = options_.verilogKeywordPolicy;
     combined.powerOnPolicy = options_.powerOnPolicy;
     combined.standardId = options_.standardId;
+    combined.mandatoryOnly = options_.mandatoryOnly;
+    combined.disabledRules = options_.disabledRules;
     combined.countOnlyScope = options_.countOnly;
     combined.projectRoot = computeEffectiveProjectRoot(options_, {}, sources);
     if (options_.isCancelled()) {
@@ -1937,10 +1939,10 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
             frontendViews.push_back(input ? &*input : nullptr);
             if (input) {
                 for (const auto& incSrc : input->includedSources) {
-                    const auto norm = incSrc.path().lexically_normal();
-                    const auto key = core::pathToGenericUtf8(norm);
+                    const auto& rawInc = incSrc.path();
+                    const auto key = core::pathToGenericUtf8(rawInc);
                     if (!key.empty() && seenIncludes.insert(key).second) {
-                        combined.resolvedIncludes.push_back(norm);
+                        combined.resolvedIncludes.push_back(rawInc);
                     }
                 }
             }
@@ -2190,6 +2192,46 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         combined.yosysParseStatus = yosysReport.parseStatus;
         combined.yosysAnalysisStatus = yosysReport.analysisStatus;
         combined.yosysCache = yosysReport.cacheTelemetry;
+        if (!yosysReport.resolvedDependencies.empty()) {
+            std::set<std::string> seenAsset;
+            for (const auto& existing : combined.resolvedAssetFiles) {
+                seenAsset.insert(core::pathToGenericUtf8(existing));
+            }
+            for (const auto& dep : yosysReport.resolvedDependencies) {
+                const auto key = core::pathToGenericUtf8(dep);
+                if (!key.empty() && seenAsset.insert(key).second) {
+                    combined.resolvedAssetFiles.push_back(dep);
+                }
+            }
+        }
+    }
+    // M3-B-R01: Also discover direct/nested/macro-expanded Verilog includes & $readmemh/$readmemb ROM/init files
+    // even when Yosys is disabled, so write protection & FPGACACHE5 always know real dependencies.
+    {
+        std::vector<std::filesystem::path> verilogPaths;
+        for (const auto& src : sources) {
+            if ((src.language() == core::HdlLanguage::Verilog ||
+                 src.language() == core::HdlLanguage::SystemVerilog) &&
+                (src.content().find('`') != std::string::npos ||
+                 src.content().find("$readmem") != std::string::npos)) {
+                verilogPaths.push_back(src.path());
+            }
+        }
+        if (!verilogPaths.empty()) {
+            const auto disc = discoverVerilogDependencies(
+                verilogPaths, options_.includeDirectories, options_.defines);
+            if (disc.incomplete) combined.dependencyDiscoveryIncomplete = true;
+            std::set<std::string> seenAsset;
+            for (const auto& existing : combined.resolvedAssetFiles) {
+                seenAsset.insert(core::pathToGenericUtf8(existing));
+            }
+            for (const auto& dep : disc.dependencies) {
+                const auto key = core::pathToGenericUtf8(dep);
+                if (!key.empty() && seenAsset.insert(key).second) {
+                    combined.resolvedAssetFiles.push_back(dep);
+                }
+            }
+        }
     }
     if (options_.isCancelled()) {
         combined.cancelled = true;

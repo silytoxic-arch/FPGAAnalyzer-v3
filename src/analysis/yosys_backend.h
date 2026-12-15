@@ -38,8 +38,25 @@ struct YosysBackendReport {
     bool srcIdentityUnverified{false};
     std::vector<std::string> unverifiedSrcPaths;
     std::string failureCode;
+    // M3-B-R01: All resolved dependencies (headers, ROM/init files) from fresh synthesis or L2 cache hit.
+    std::vector<std::filesystem::path> resolvedDependencies;
     YosysCacheTelemetry cacheTelemetry;
 };
+
+struct VerilogDependencyDiscovery {
+    std::vector<std::filesystem::path> dependencies;
+    bool incomplete{false};
+    std::string incompleteReason;
+    bool sawReadmem{false};
+};
+
+// Macro- and conditional-aware dependency discovery (direct/nested/macro `include + $readmemh/$readmemb)
+// preserving symlink+`..` kernel semantics. Available in both Rust ON and Rust OFF builds.
+[[nodiscard]] VerilogDependencyDiscovery discoverVerilogDependencies(
+    const std::vector<std::filesystem::path>& verilogFiles,
+    const std::vector<std::filesystem::path>& includeDirs,
+    const std::vector<std::string>& defines,
+    const std::filesystem::path& cwd = {});
 
 // Locate a native `yosys` or `yowasp-yosys` executable (optional user hint checked first).
 [[nodiscard]] std::optional<std::filesystem::path>

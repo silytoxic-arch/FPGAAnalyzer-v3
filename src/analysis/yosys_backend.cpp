@@ -2189,6 +2189,7 @@ bool hasUntrustedToolRuntimeEnv(std::string& reasonOut) {
     }
     return false;
 }
+#endif // FPGA_HAS_RUST_KERNEL
 
 std::string stripVerilogCommentsPreservingStrings(std::string_view src) {
     std::string out;
@@ -2246,6 +2247,7 @@ struct PreDiscoveryResult {
     bool uncertainDynamicDep{false};
     std::string uncertainReason;
     std::size_t macroExpandedIncludesResolved{0};
+    bool sawReadmem{false};
 };
 
 // M1-R-F01: Syntactically clean ONLY redundant `.` segments and separators WITHOUT EVER
@@ -2452,7 +2454,12 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         if (!ifs) return;
         std::ostringstream ss;
         ss << ifs.rdbuf();
-        const std::string stripped = stripVerilogCommentsPreservingStrings(ss.str());
+        const std::string rawText = ss.str();
+        // Fast path: without backtick (`) or $readmem, no `define/`include/`ifdef/$readmem can exist.
+        if (rawText.find('`') == std::string::npos && rawText.find("$readmem") == std::string::npos) {
+            return;
+        }
+        const std::string stripped = stripVerilogCommentsPreservingStrings(rawText);
         const auto curDir = curFile.parent_path();
 
         std::vector<PreprocCondFrame> condStack;
@@ -2731,6 +2738,7 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                 if (tokLen > 0 &&
                     !(i + tokLen < stripped.size() &&
                       (std::isalnum(static_cast<unsigned char>(stripped[i + tokLen])) || stripped[i + tokLen] == '_'))) {
+                    res.sawReadmem = true;
                     std::size_t j = i + tokLen;
                     while (j < stripped.size() && std::isspace(static_cast<unsigned char>(stripped[j]))) ++j;
                     if (j < stripped.size() && stripped[j] == '(') {
@@ -2920,6 +2928,7 @@ bool parseYosysMakefileDeps(const std::filesystem::path& depFile,
     return true;
 }
 
+#if defined(FPGA_HAS_RUST_KERNEL)
 [[maybe_unused]] std::vector<std::string> parseStringArrayFieldFromJson(std::string_view jsonText, std::string_view key) {
     // Simple targeted extractor for `"discovered_paths":[...]` produced by Rust serde_json.
     std::vector<std::string> out;
@@ -3207,6 +3216,7 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
             return std::nullopt;
         }
         analyzed.executablePath = report.executablePath;
+        analyzed.resolvedDependencies = knownFiles;
         analyzed.cacheHit = true;
         analyzed.netlistSource = "l2_cache";
         analyzed.processSpawned = false;
@@ -3705,14 +3715,32 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         return report;
     }
 
-    // M0.5-04 / M05-R04 / M1-03 / M3-B00: Validate-before-commit with strict physical source attribution!
+    // M0.5-04 / M05-R04 / M1-03 / M3-B00 / M3-B-R01: Validate-before-commit with strict physical source attribution
+    // and collect ALL resolved dependencies (headers + ROM/init files) on both Rust ON and Rust OFF!
     std::vector<std::filesystem::path> knownFiles = verilogFiles;
 #if defined(FPGA_HAS_RUST_KERNEL)
-    for (const auto& [_, openP] : preDisc.depEntries) knownFiles.push_back(openP);
-    for (const auto& ed : eDeps) knownFiles.push_back(ed);
+    if (!preDisc.depEntries.empty() || !eDeps.empty()) {
+        for (const auto& [_, openP] : preDisc.depEntries) knownFiles.push_back(openP);
+        for (const auto& ed : eDeps) knownFiles.push_back(ed);
+    } else {
+        std::error_code cwdEc;
+        const auto curCwd = std::filesystem::current_path(cwdEc);
+        const auto offDisc = discoverPreSynthesisDependencies(
+            verilogFiles, options.includeDirectories, options.defines, curCwd);
+        for (const auto& [_, openP] : offDisc.depEntries) knownFiles.push_back(openP);
+    }
+#else
+    {
+        std::error_code cwdEc;
+        const auto curCwd = std::filesystem::current_path(cwdEc);
+        const auto offDisc = discoverPreSynthesisDependencies(
+            verilogFiles, options.includeDirectories, options.defines, curCwd);
+        for (const auto& [_, openP] : offDisc.depEntries) knownFiles.push_back(openP);
+    }
 #endif
     auto analyzed = analyzeRtlilJsonImpl(jsonText, options, result, knownFiles, true);
     analyzed.executablePath = report.executablePath;
+    analyzed.resolvedDependencies = knownFiles;
     analyzed.prepareMs = prepareMs;
     analyzed.processMs = processMs;
     analyzed.readJsonMs = readJsonMs;
@@ -3914,6 +3942,29 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
 
     analyzed.cacheTelemetry = cacheTel;
     return analyzed;
+}
+
+VerilogDependencyDiscovery discoverVerilogDependencies(
+    const std::vector<std::filesystem::path>& verilogFiles,
+    const std::vector<std::filesystem::path>& includeDirs,
+    const std::vector<std::string>& defines,
+    const std::filesystem::path& cwd) {
+    VerilogDependencyDiscovery out;
+    if (verilogFiles.empty()) return out;
+    std::filesystem::path effCwd = cwd;
+    if (effCwd.empty()) {
+        std::error_code ec;
+        effCwd = std::filesystem::current_path(ec);
+    }
+    const auto disc = discoverPreSynthesisDependencies(verilogFiles, includeDirs, defines, effCwd);
+    out.incomplete = disc.uncertainDynamicDep;
+    out.incompleteReason = disc.uncertainReason;
+    out.sawReadmem = disc.sawReadmem;
+    out.dependencies.reserve(disc.depEntries.size());
+    for (const auto& [_, openP] : disc.depEntries) {
+        out.dependencies.push_back(openP);
+    }
+    return out;
 }
 
 } // namespace fpga::analysis

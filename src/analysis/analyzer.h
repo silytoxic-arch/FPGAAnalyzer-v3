@@ -190,6 +190,13 @@ struct AnalysisTimingStats {
 struct AnalysisResult {
     std::vector<core::SourceFile> sourceSnapshots;
     std::vector<std::filesystem::path> resolvedIncludes;
+    // M3-B-R01: Resolved ROM/init files ($readmemh/$readmemb) and Yosys real dependencies
+    // (populated from live analysis, preprocessor, AND Yosys L2 cache hits).
+    std::vector<std::filesystem::path> resolvedAssetFiles;
+    bool dependencyDiscoveryIncomplete{false};
+    // M3-B-R02: Rule selection configuration recorded for historical report comparability.
+    bool mandatoryOnly{false};
+    std::vector<std::string> disabledRules;
     LineStatistics lineStatistics;
     AnalysisTimingStats timings;
     std::size_t filesAnalyzed{0};

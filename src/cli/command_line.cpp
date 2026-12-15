@@ -302,7 +302,10 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
     bool explicitBaseline = false;
     std::optional<std::filesystem::path> outputPath;
     std::vector<std::filesystem::path> inputs;
+    std::vector<std::filesystem::path> loadedFileListPaths;
+    std::vector<std::filesystem::path> loadedEdaProjectPaths;
     const auto appendFileList = [&](const std::filesystem::path& path) {
+        loadedFileListPaths.push_back(path);
         auto loaded = project::loadFileList(path);
         if (!loaded.errors.empty()) {
             for (const auto& error : loaded.errors) err << error << '\n';
@@ -444,7 +447,9 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             diffBaseRef = std::string(arguments[i]);
         } else if (arguments[i] == "--eda-project") {
             if (++i == arguments.size()) { err << "--eda-project 缺少工程文件路径。\n"; return 2; }
-            auto imported = project::importEdaProject(core::pathFromUtf8(arguments[i]));
+            const auto edaProjPath = core::pathFromUtf8(arguments[i]);
+            loadedEdaProjectPaths.push_back(edaProjPath);
+            auto imported = project::importEdaProject(edaProjPath);
             if (!imported.errors.empty()) {
                 for (const auto& e : imported.errors) err << e << '\n';
                 return 2;
@@ -607,6 +612,17 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         }
     }
     if (exportRulesetPath && inputs.empty()) {
+        std::vector<std::filesystem::path> standaloneProt;
+        if (configPath) standaloneProt.push_back(*configPath);
+        if (rulesetPath) standaloneProt.push_back(*rulesetPath);
+        if (waiversPath) standaloneProt.push_back(*waiversPath);
+        if (baselinePath) standaloneProt.push_back(*baselinePath);
+        if (compareReportPath) standaloneProt.push_back(*compareReportPath);
+        if (const auto hit = core::findProtectedPathCollision(*exportRulesetPath, standaloneProt)) {
+            err << "拒绝覆盖受保护文件：--export-ruleset 目标（" << core::pathToUtf8(*exportRulesetPath)
+                << "）与受保护文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
+            return 2;
+        }
         auto prof = analysis::buildRulesetFromOptions(analysisOptions, analysisOptions.standardId);
         if (rulesetPath) {
             std::string rsErr;
@@ -679,55 +695,36 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         return 2;
     }
 
-    // M3-B11: Collect all protected paths (inputs + files inside input dirs + config/baseline/compare/waivers/ruleset/constraints)
-    // and verify NO output target collides via path, symlink, hardlink, or alias BEFORE ANY disk write!
-    auto buildProtectedPaths = [&](const std::vector<std::filesystem::path>& curInputs) {
-        std::vector<std::filesystem::path> prot;
-        for (const auto& in : curInputs) {
-            prot.push_back(in);
-            std::error_code ec;
-            if (std::filesystem::is_directory(in, ec) && !ec) {
-                std::vector<std::filesystem::path> stack{in};
-                while (!stack.empty()) {
-                    const auto cur = std::move(stack.back());
-                    stack.pop_back();
-                    std::error_code oec;
-                    std::filesystem::directory_iterator it(cur, oec);
-                    if (oec) continue;
-                    const std::filesystem::directory_iterator end;
-                    while (it != end) {
-                        const auto p = it->path();
-                        std::error_code sec;
-                        const auto sst = it->symlink_status(sec);
-                        if (!sec && std::filesystem::is_directory(sst)) {
-                            stack.push_back(p);
-                        } else if (!sec) {
-                            prot.push_back(p);
-                        }
-                        std::error_code iec;
-                        it.increment(iec);
-                        if (iec) break;
-                    }
-                }
-            }
-        }
+    // M3-B-R01 & M3-B-R04: Unified input + dependency write guard.
+    // Protects explicit inputs, HDL files in input directories (NOT arbitrary report files like result.json),
+    // direct/nested/macro-expanded `include headers, external -I headers, $readmemh/$readmemb ROM/init files,
+    // configs, waivers, rulesets, baselines, compare reports, filelists, EDA project files, and constraints.
+    auto buildProtectedPaths = [&](const std::vector<std::filesystem::path>& curInputs,
+                                   const std::vector<std::filesystem::path>& extraResolvedDeps,
+                                   bool* discoveryIncompleteOut = nullptr) {
+        const auto disc = analysis::discoverProtectedInputsAndDependencies(curInputs, analysisOptions);
+        if (discoveryIncompleteOut) *discoveryIncompleteOut = disc.incomplete;
+        std::vector<std::filesystem::path> prot = disc.protectedFiles;
+        for (const auto& d : extraResolvedDeps) prot.push_back(d);
         if (configPath) prot.push_back(*configPath);
         if (baselinePath) prot.push_back(*baselinePath);
         if (compareReportPath) prot.push_back(*compareReportPath);
         if (waiversPath) prot.push_back(*waiversPath);
         if (rulesetPath) prot.push_back(*rulesetPath);
+        for (const auto& fl : loadedFileListPaths) prot.push_back(fl);
+        for (const auto& ep : loadedEdaProjectPaths) prot.push_back(ep);
         for (const auto& cf : analysisOptions.constraintFiles) prot.push_back(cf);
         return prot;
     };
 
-    auto validateAllOutputTargets = [&](const std::vector<std::filesystem::path>& curInputs) -> bool {
-        const auto prot = buildProtectedPaths(curInputs);
+    auto checkNamedOutputsAgainstProtected = [&](const std::vector<std::filesystem::path>& prot) -> bool {
         struct NamedOut { const char* flag; std::filesystem::path path; };
         std::vector<NamedOut> outs;
         if (outputPath) outs.push_back({"--output", *outputPath});
         if (writeBaselinePath) outs.push_back({"--write-baseline", *writeBaselinePath});
         if (exportHierarchyXmlPath) outs.push_back({"--export-hierarchy-xml", *exportHierarchyXmlPath});
         if (exportRulesetPath) outs.push_back({"--export-ruleset", *exportRulesetPath});
+        if (outs.empty()) return true;
 
         // Pairwise output alias / physical collision check
         for (std::size_t i = 0; i < outs.size(); ++i) {
@@ -739,28 +736,46 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
                 }
             }
         }
-        // Output vs protected input/config/baseline/compare collision check
+        // Output vs protected input/dependency/config/baseline/compare collision check (OS physical identity)
         for (const auto& o : outs) {
             if (const auto hit = core::findProtectedPathCollision(o.path, prot)) {
                 err << "拒绝覆盖受保护文件：" << o.flag << " 目标（" << core::pathToUtf8(o.path)
-                    << "）与输入或受保护文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
+                    << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
                 return false;
             }
         }
         return true;
     };
 
-    if (!validateAllOutputTargets(inputs)) {
-        return 2;
-    }
+    const bool hasAnyOutputTarget =
+        outputPath.has_value() || writeBaselinePath.has_value() ||
+        exportHierarchyXmlPath.has_value() || exportRulesetPath.has_value();
 
-    if (exportRulesetPath) {
-        const auto prof = analysis::buildRulesetFromOptions(analysisOptions, analysisOptions.standardId);
-        std::string saveErr;
-        if (!analysis::saveRulesetFile(*exportRulesetPath, prof, &saveErr)) {
-            err << saveErr << '\n';
-            return 2;
+    auto validateAllOutputTargets = [&](const std::vector<std::filesystem::path>& curInputs,
+                                        const std::vector<std::filesystem::path>& extraResolvedDeps,
+                                        std::vector<std::filesystem::path>* activeProtectedOut = nullptr,
+                                        bool* discoveryIncompleteOut = nullptr) -> bool {
+        if (!hasAnyOutputTarget) {
+            if (discoveryIncompleteOut) *discoveryIncompleteOut = false;
+            return true;
         }
+        const auto prot = buildProtectedPaths(curInputs, extraResolvedDeps, discoveryIncompleteOut);
+        if (activeProtectedOut) *activeProtectedOut = prot;
+        return checkNamedOutputsAgainstProtected(prot);
+    };
+
+    std::vector<std::filesystem::path> activeProtectedPaths;
+    bool preDiscoveryIncomplete = false;
+    auto revalidateOutputsWithExtraDeps = [&](const std::vector<std::filesystem::path>& extraResolvedDeps) -> bool {
+        if (!hasAnyOutputTarget) return true;
+        if (!extraResolvedDeps.empty()) {
+            activeProtectedPaths.insert(
+                activeProtectedPaths.end(), extraResolvedDeps.begin(), extraResolvedDeps.end());
+        }
+        return checkNamedOutputsAgainstProtected(activeProtectedPaths);
+    };
+    if (!validateAllOutputTargets(inputs, {}, &activeProtectedPaths, &preDiscoveryIncomplete)) {
+        return 2;
     }
 
     if (waiversPath) {
@@ -809,6 +824,12 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
 
     auto emitRenderedPayload = [&](std::string_view payload) -> bool {
         if (outputPath) {
+            // M3-B-R01: Re-verify OS physical file identity right before atomic replacement!
+            if (const auto hit = core::findProtectedPathCollision(*outputPath, activeProtectedPaths)) {
+                err << "拒绝覆盖受保护文件（写前复核）：--output 目标（" << core::pathToUtf8(*outputPath)
+                    << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
+                return false;
+            }
             std::string writeErr;
             if (!core::atomicWriteFile(*outputPath, payload, writeErr)) {
                 err << "无法写入报告文件：" << writeErr << '\n';
@@ -824,6 +845,19 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         }
         return true;
     };
+
+    // M3-B-R03: Pre-validate --compare-report BEFORE --diff-base / disk cache hit / analysis so an
+    // invalid/contradictory previous report ALWAYS returns exit code 2 to stderr without polluting
+    // JSON stdout or touching outputs/cache!
+    std::optional<analysis::PreviousReportLoadResult> preloadedPreviousReport;
+    if (compareReportPath) {
+        auto prev = analysis::loadPreviousJsonReport(*compareReportPath);
+        if (!prev.errors.empty()) {
+            for (const auto& error : prev.errors) err << error << '\n';
+            return 2;
+        }
+        preloadedPreviousReport = std::move(prev);
+    }
 
     if (diffBaseRef) {
         std::filesystem::path gitProbeDir = std::filesystem::current_path();
@@ -890,7 +924,8 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
     // M0.5-03 / M3-B04: Pure-static FPGACACHE5 disk cache (bypassed when Yosys enabled or writing derived artifacts).
     // Never blindly inherit old exit code on hit; recompute exit code against current gate policy!
     const bool useDiskCache = cacheDirPath.has_value() && !analysisOptions.enableYosysBackend &&
-                              !writeBaselinePath && !fixDryRun && !fixApply && !exportHierarchyXmlPath;
+                              !writeBaselinePath && !fixDryRun && !fixApply &&
+                              !exportHierarchyXmlPath && !exportRulesetPath && !preDiscoveryIncomplete;
     if (useDiskCache) {
         diskCacheFingerprint = analysis::computeProjectDiskFingerprint(
             inputs, analysisOptions, format, failOn, failOnRegression, baselinePath, compareReportPath,
@@ -898,6 +933,17 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         if (diskCacheFingerprint) {
             if (const auto hit = analysis::tryLoadDiskReportCache(*cacheDirPath, *diskCacheFingerprint, format)) {
                 if (hit->completenessStatus == "complete") {
+                    // M3-B-R01: Re-validate ALL outputs against cached resolved dependencies BEFORE writing!
+                    std::vector<std::filesystem::path> cachedDepPaths;
+                    cachedDepPaths.reserve(hit->dependencies.size());
+                    for (const auto& dep : hit->dependencies) {
+                        if (!dep.normalizedPath.empty()) {
+                            cachedDepPaths.push_back(core::pathFromUtf8(dep.normalizedPath));
+                        }
+                    }
+                    if (!revalidateOutputsWithExtraDeps(cachedDepPaths)) {
+                        return 2;
+                    }
                     if (!emitRenderedPayload(hit->payload)) return 2;
                     // Recompute exit code per M3-B03 / M3-B04 priority (2 > 3 > 1 > 0)
                     if (requireCompleteAnalysis && hit->completenessStatus != "complete") return 3;
@@ -918,23 +964,52 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         analysis::applyBaseline(result, baseline.entries);
     }
     if (compareReportPath) {
-        auto prev = analysis::loadPreviousJsonReport(*compareReportPath);
-        if (!prev.errors.empty()) {
-            for (const auto& error : prev.errors) err << error << '\n';
-            return 2;
+        if (!preloadedPreviousReport) {
+            auto prev = analysis::loadPreviousJsonReport(*compareReportPath);
+            if (!prev.errors.empty()) {
+                for (const auto& error : prev.errors) err << error << '\n';
+                return 2;
+            }
+            preloadedPreviousReport = std::move(prev);
         }
         result.comparison = analysis::compareWithPreviousReport(
-            result, prev.violations, *compareReportPath,
-            prev.projectRoot, prev.completenessStatus, prev.reportContradictory);
+            result, *preloadedPreviousReport, *compareReportPath);
     }
     // M3-B01: Authoritative completeness re-reduction AFTER comparison/baseline attachment,
     // BEFORE quality-gate grading, report rendering, or ANY protected write!
     result.completeness = analysis::reduceAnalysisCompleteness(result, optionsSnapshot);
 
+    // M3-B-R01: Merge ALL real dependencies discovered during analysis (preprocessor includes,
+    // macro-expanded includes, ROM/init files, and Yosys live/L2-hit dependencies) and re-validate
+    // ALL output targets BEFORE ANY disk write!
+    {
+        std::vector<std::filesystem::path> allResolvedDeps;
+        allResolvedDeps.reserve(result.resolvedIncludes.size() + result.resolvedAssetFiles.size());
+        for (const auto& p : result.resolvedIncludes) allResolvedDeps.push_back(p);
+        for (const auto& p : result.resolvedAssetFiles) allResolvedDeps.push_back(p);
+        if (!revalidateOutputsWithExtraDeps(allResolvedDeps)) {
+            return 2;
+        }
+    }
+
     // M3-B03 & M3-B11: Compute strict gate verdict BEFORE any derived/source write!
     const bool hasOperationalError =
         !result.errors.empty() || (!result.noWorkScope && !result.cancelled && result.filesAnalyzed == 0);
     const bool strictIncomplete = requireCompleteAnalysis && !result.completeness.complete;
+
+    if (exportRulesetPath) {
+        if (const auto hit = core::findProtectedPathCollision(*exportRulesetPath, activeProtectedPaths)) {
+            err << "拒绝覆盖受保护文件（写前复核）：--export-ruleset 目标（" << core::pathToUtf8(*exportRulesetPath)
+                << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
+            return 2;
+        }
+        const auto prof = analysis::buildRulesetFromOptions(optionsSnapshot, optionsSnapshot.standardId);
+        std::string saveErr;
+        if (!analysis::saveRulesetFile(*exportRulesetPath, prof, &saveErr)) {
+            err << saveErr << '\n';
+            return 2;
+        }
+    }
 
     if (fixDryRun || fixApply) {
         if (fixApply && (!result.completeness.complete || hasOperationalError)) {
@@ -985,6 +1060,11 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             }
             return hasOperationalError ? 2 : (requireCompleteAnalysis ? 3 : 2);
         }
+        if (const auto hit = core::findProtectedPathCollision(*writeBaselinePath, activeProtectedPaths)) {
+            err << "拒绝覆盖受保护文件（写前复核）：--write-baseline 目标（" << core::pathToUtf8(*writeBaselinePath)
+                << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
+            return 2;
+        }
         std::string baselineError;
         if (!analysis::writeBaseline(result, *writeBaselinePath, baselineError)) {
             err << baselineError << '\n';
@@ -1002,6 +1082,11 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
                 (void)emitRenderedPayload(diagPayload);
             }
             return hasOperationalError ? 2 : 3;
+        }
+        if (const auto hit = core::findProtectedPathCollision(*exportHierarchyXmlPath, activeProtectedPaths)) {
+            err << "拒绝覆盖受保护文件（写前复核）：--export-hierarchy-xml 目标（" << core::pathToUtf8(*exportHierarchyXmlPath)
+                << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
+            return 2;
         }
         std::string hxmlErr;
         if (!core::atomicWriteFile(*exportHierarchyXmlPath, report::renderHierarchyXml(result), hxmlErr)) {
@@ -1067,7 +1152,9 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         entry.eligibleForProjectGate = result.completeness.eligibleForProjectGate;
         entry.hasGateViolation = hasGateViolation;
         entry.payload = std::move(renderedPayload);
-        entry.dependencies = analysis::buildDiskCacheDependencies(result.resolvedIncludes);
+        std::vector<std::filesystem::path> cacheDeps = result.resolvedIncludes;
+        for (const auto& asset : result.resolvedAssetFiles) cacheDeps.push_back(asset);
+        entry.dependencies = analysis::buildDiskCacheDependencies(cacheDeps);
         analysis::saveDiskReportCache(*cacheDirPath, *diskCacheFingerprint, format, entry);
     }
     return exitCode;

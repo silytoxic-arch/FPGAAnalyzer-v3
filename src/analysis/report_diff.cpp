@@ -177,10 +177,120 @@ void extractPreviousReportMetadata(std::string_view jsonText, PreviousReportLoad
     }
     const auto& root = *parsed.value;
 
-    // 1. Extract configuration.projectRoot if present
-    if (const auto* cfg = root.field("configuration"); cfg && cfg->isObject()) {
-        if (const auto* pr = cfg->field("projectRoot"); pr && pr->asString() && !pr->asString()->empty()) {
-            out.projectRoot = core::pathFromUtf8(*pr->asString());
+    auto failContradiction = [&](const std::string& msg) {
+        out.reportContradictory = true;
+        if (!out.contradictionDetail.empty()) out.contradictionDetail += "；";
+        out.contradictionDetail += msg;
+        out.errors.push_back("对比报告存在结构非法或内部矛盾：" + msg);
+    };
+
+    // 1. Extract configuration (projectRoot, mandatoryOnly, disabledRules)
+    if (const auto* cfg = root.field("configuration")) {
+        if (!cfg->isObject()) {
+            failContradiction("configuration 字段类型错误（应为对象）");
+            return;
+        }
+        if (const auto* pr = cfg->field("projectRoot")) {
+            if (const auto* s = pr->asString()) {
+                if (!s->empty()) out.projectRoot = core::pathFromUtf8(*s);
+            } else {
+                failContradiction("configuration.projectRoot 类型错误（应为字符串）");
+                return;
+            }
+        }
+        if (const auto* mo = cfg->field("mandatoryOnly")) {
+            if (const auto* b = mo->asBool()) {
+                out.mandatoryOnly = *b;
+            } else {
+                failContradiction("configuration.mandatoryOnly 类型错误（应为布尔值）");
+                return;
+            }
+        }
+        if (const auto* dr = cfg->field("disabledRules")) {
+            const auto* arr = dr->asArray();
+            if (!arr) {
+                failContradiction("configuration.disabledRules 类型错误（应为数组）");
+                return;
+            }
+            std::vector<std::string> rules;
+            for (const auto& item : *arr) {
+                if (const auto* s = item.asString()) rules.push_back(*s);
+                else {
+                    failContradiction("configuration.disabledRules 元素类型错误（应为字符串）");
+                    return;
+                }
+            }
+            std::sort(rules.begin(), rules.end());
+            rules.erase(std::unique(rules.begin(), rules.end()), rules.end());
+            out.disabledRules = std::move(rules);
+        }
+    }
+
+    // 1b. Extract standard.id if present
+    if (const auto* stdObj = root.field("standard")) {
+        if (!stdObj->isObject()) {
+            failContradiction("standard 字段类型错误（应为对象）");
+            return;
+        }
+        if (const auto* sid = stdObj->field("id")) {
+            if (const auto* s = sid->asString()) {
+                out.standardId = *s;
+            } else {
+                failContradiction("standard.id 类型错误（应为字符串）");
+                return;
+            }
+        }
+    }
+
+    // 1c. Extract yosysBackend metadata if present
+    bool hasYosysObj = false;
+    bool yosysReq = false;
+    bool yosysExec = false;
+    std::string yosysState;
+    std::string yosysParseStatus;
+    std::string yosysAnalysisStatus;
+    if (const auto* yb = root.field("yosysBackend")) {
+        if (!yb->isObject()) {
+            failContradiction("yosysBackend 字段类型错误（应为对象）");
+            return;
+        }
+        hasYosysObj = true;
+        if (const auto* v = yb->field("requested")) {
+            if (const auto* b = v->asBool()) { yosysReq = *b; out.yosysRequested = *b; }
+            else { failContradiction("yosysBackend.requested 类型错误（应为布尔值）"); return; }
+        }
+        if (const auto* v = yb->field("executed")) {
+            if (const auto* b = v->asBool()) yosysExec = *b;
+            else { failContradiction("yosysBackend.executed 类型错误（应为布尔值）"); return; }
+        }
+        if (const auto* v = yb->field("state")) {
+            if (const auto* s = v->asString()) yosysState = *s;
+            else { failContradiction("yosysBackend.state 类型错误（应为字符串）"); return; }
+        }
+        if (const auto* v = yb->field("parseStatus")) {
+            if (const auto* s = v->asString()) yosysParseStatus = *s;
+            else { failContradiction("yosysBackend.parseStatus 类型错误（应为字符串）"); return; }
+        }
+        if (const auto* v = yb->field("analysisStatus")) {
+            if (const auto* s = v->asString()) yosysAnalysisStatus = *s;
+            else { failContradiction("yosysBackend.analysisStatus 类型错误（应为字符串）"); return; }
+        }
+    }
+
+    // 1d. Extract qualityGate metadata if present
+    std::optional<bool> qgProvisional;
+    if (const auto* qg = root.field("qualityGate")) {
+        if (!qg->isObject()) {
+            failContradiction("qualityGate 字段类型错误（应为对象）");
+            return;
+        }
+        if (const auto* v = qg->field("eligibleForGate")) {
+            if (const auto* b = v->asBool()) out.qualityGateEligibleForGate = *b;
+            else { failContradiction("qualityGate.eligibleForGate 类型错误（应为布尔值）"); return; }
+        }
+        if (const auto* v = qg->field("provisional")) {
+            if (const auto* b = v->asBool()) qgProvisional = *b;
+            else { failContradiction("qualityGate.provisional 类型错误（应为布尔值）"); return; }
         }
     }
 
@@ -191,60 +301,286 @@ void extractPreviousReportMetadata(std::string_view jsonText, PreviousReportLoad
                 if (const auto* s = item.asString()) {
                     out.reportErrors.push_back(*s);
                 } else {
-                    out.errors.push_back("对比报告 errors 数组元素类型错误（应为字符串）。");
+                    failContradiction("errors 数组元素类型错误（应为字符串）");
                     return;
                 }
             }
         } else {
-            out.errors.push_back("对比报告 errors 字段类型错误（应为数组）。");
+            failContradiction("errors 字段类型错误（应为数组）");
             return;
         }
     }
 
-    // 3. Extract and strictly validate analysisCompleteness (M3-B01 & M3-B04 #4)
+    // 3. Extract and strictly validate analysisCompleteness (M3-B01, M3-B-R02 & M3-B-R03)
     const auto* acVal = root.field("analysisCompleteness");
     if (!acVal) {
+        // Legacy report missing analysisCompleteness -> structurally valid, handled by R02 as "unknown".
         out.hasCompletenessField = false;
         out.completenessStatus = "unknown";
         return;
     }
     out.hasCompletenessField = true;
     if (!acVal->isObject()) {
-        out.errors.push_back("对比报告 analysisCompleteness 字段类型错误（应为对象）。");
+        failContradiction("analysisCompleteness 字段类型错误（应为对象）");
         return;
     }
     const auto* stVal = acVal->field("status");
     if (!stVal || !stVal->asString()) {
-        out.errors.push_back("对比报告 analysisCompleteness.status 缺失或类型错误（应为字符串）。");
+        failContradiction("analysisCompleteness.status 缺失或类型错误（应为字符串）");
         return;
     }
     CompletenessStatus parsedStatus = CompletenessStatus::Failed;
     if (!parseCompletenessStatus(*stVal->asString(), parsedStatus)) {
-        out.errors.push_back("对比报告 analysisCompleteness.status 取值非法：" + *stVal->asString());
+        failContradiction("analysisCompleteness.status 取值非法：" + *stVal->asString());
         return;
     }
     out.completenessStatus = std::string(completenessStatusName(parsedStatus));
+    const bool isComplete = (parsedStatus == CompletenessStatus::Complete);
 
     if (const auto* compVal = acVal->field("complete")) {
         const auto* b = compVal->asBool();
         if (!b) {
-            out.errors.push_back("对比报告 analysisCompleteness.complete 类型错误（应为布尔值）。");
+            failContradiction("analysisCompleteness.complete 类型错误（应为布尔值）");
             return;
         }
         out.completenessCompleteField = *b;
-        const bool expectedBool = (parsedStatus == CompletenessStatus::Complete);
-        if (*b != expectedBool) {
-            out.reportContradictory = true;
-            out.contradictionDetail = "analysisCompleteness.status(" + out.completenessStatus +
-                ") 与 analysisCompleteness.complete(" + (*b ? "true" : "false") + ") 相互矛盾";
+        if (*b != isComplete) {
+            failContradiction("analysisCompleteness.status(" + out.completenessStatus +
+                ") 与 analysisCompleteness.complete(" + (*b ? "true" : "false") + ") 相互矛盾");
         }
     }
 
-    if (parsedStatus == CompletenessStatus::Complete && !out.reportErrors.empty()) {
-        out.reportContradictory = true;
-        if (!out.contradictionDetail.empty()) out.contradictionDetail += "；";
-        out.contradictionDetail += "analysisCompleteness.status 为 complete，但顶层 errors 非空(" +
-            std::to_string(out.reportErrors.size()) + " 条)";
+    // Validate scope enum
+    std::string effectiveScope = "project";
+    if (const auto* scopeVal = acVal->field("scope")) {
+        const auto* s = scopeVal->asString();
+        if (!s || (*s != "project" && *s != "count_only" && *s != "no_work")) {
+            failContradiction("analysisCompleteness.scope 类型或枚举值非法");
+            return;
+        }
+        out.scope = *s;
+        effectiveScope = *s;
+    }
+
+    // Validate eligibleForProjectGate consistency
+    const bool expectedProjectEligible = isComplete && (effectiveScope == "project");
+    if (const auto* eligVal = acVal->field("eligibleForProjectGate")) {
+        const auto* b = eligVal->asBool();
+        if (!b) {
+            failContradiction("analysisCompleteness.eligibleForProjectGate 类型错误（应为布尔值）");
+            return;
+        }
+        out.eligibleForProjectGate = *b;
+        if (*b && !expectedProjectEligible) {
+            failContradiction("analysisCompleteness.eligibleForProjectGate=true 与 status=" +
+                out.completenessStatus + "/scope=" + effectiveScope + " 矛盾");
+        }
+    }
+
+    // Cross-check qualityGate against analysisCompleteness
+    if (out.qualityGateEligibleForGate.has_value()) {
+        if (*out.qualityGateEligibleForGate &&
+            (!expectedProjectEligible || (out.eligibleForProjectGate.has_value() && !*out.eligibleForProjectGate))) {
+            failContradiction("qualityGate.eligibleForGate=true 与 analysisCompleteness 门禁资格矛盾");
+        }
+    }
+    if (qgProvisional.has_value() && !*qgProvisional && !isComplete) {
+        failContradiction("qualityGate.provisional=false 与非完整状态(" + out.completenessStatus + ")矛盾");
+    }
+
+    // Cross-check top-level errors
+    if (isComplete && !out.reportErrors.empty()) {
+        failContradiction("analysisCompleteness.status 为 complete，但顶层 errors 非空(" +
+            std::to_string(out.reportErrors.size()) + " 条)");
+    }
+
+    // Validate requestedStages
+    std::set<std::string> requestedStageSet;
+    bool hasRequestedStages = false;
+    if (const auto* reqVal = acVal->field("requestedStages")) {
+        const auto* arr = reqVal->asArray();
+        if (!arr) {
+            failContradiction("analysisCompleteness.requestedStages 类型错误（应为数组）");
+            return;
+        }
+        hasRequestedStages = true;
+        for (const auto& item : *arr) {
+            const auto* s = item.asString();
+            if (!s || s->empty()) {
+                failContradiction("analysisCompleteness.requestedStages 元素非法（应为非空字符串）");
+                return;
+            }
+            if (!requestedStageSet.insert(*s).second) {
+                failContradiction("analysisCompleteness.requestedStages 存在重复阶段：" + *s);
+            }
+        }
+    }
+
+    // Validate incompleteStages
+    std::set<std::string> incompleteStageSet;
+    bool hasIncompleteStages = false;
+    if (const auto* incVal = acVal->field("incompleteStages")) {
+        const auto* arr = incVal->asArray();
+        if (!arr) {
+            failContradiction("analysisCompleteness.incompleteStages 类型错误（应为数组）");
+            return;
+        }
+        hasIncompleteStages = true;
+        for (const auto& item : *arr) {
+            const auto* s = item.asString();
+            if (!s || s->empty()) {
+                failContradiction("analysisCompleteness.incompleteStages 元素非法（应为非空字符串）");
+                return;
+            }
+            if (!incompleteStageSet.insert(*s).second) {
+                failContradiction("analysisCompleteness.incompleteStages 存在重复阶段：" + *s);
+            }
+        }
+        if (isComplete && !incompleteStageSet.empty()) {
+            failContradiction("analysisCompleteness.status 为 complete，但 incompleteStages 非空（含 " +
+                *incompleteStageSet.begin() + "）");
+        }
+    }
+
+    // Validate reasons array
+    std::size_t reasonCount = 0;
+    bool hasReasonsField = false;
+    if (const auto* reasonsVal = acVal->field("reasons")) {
+        const auto* arr = reasonsVal->asArray();
+        if (!arr) {
+            failContradiction("analysisCompleteness.reasons 类型错误（应为数组）");
+            return;
+        }
+        hasReasonsField = true;
+        reasonCount = arr->size();
+        for (const auto& item : *arr) {
+            if (!item.isObject()) {
+                failContradiction("analysisCompleteness.reasons 元素类型错误（应为对象）");
+                return;
+            }
+            const auto* code = item.field("code");
+            const auto* stg = item.field("stage");
+            if (!code || !code->asString() || code->asString()->empty() ||
+                !stg || !stg->asString() || stg->asString()->empty()) {
+                failContradiction("analysisCompleteness.reasons 元素缺少有效的 code 或 stage 字符串");
+                return;
+            }
+        }
+        if (isComplete && reasonCount > 0) {
+            failContradiction("analysisCompleteness.status 为 complete，但 reasons 非空(" +
+                std::to_string(reasonCount) + " 条)");
+        }
+    }
+
+    // Validate stages array: uniqueness, valid enums, evidenceSource, consistency with requested/incomplete/status
+    auto isValidStageState = [](std::string_view s) {
+        return s == "succeeded" || s == "reused_verified" || s == "partial" ||
+               s == "failed" || s == "cancelled" || s == "not_requested" || s == "not_applicable";
+    };
+    auto isValidEvidenceSource = [](std::string_view s) {
+        return s == "live_execution" || s == "disk_report_cache" || s == "l2_netlist_cache" ||
+               s == "incremental_file_cache" || s == "previous_report" || s == "none";
+    };
+    auto isBadStageState = [](std::string_view s) {
+        return s == "partial" || s == "failed" || s == "cancelled";
+    };
+
+    if (const auto* stagesVal = acVal->field("stages")) {
+        const auto* arr = stagesVal->asArray();
+        if (!arr) {
+            failContradiction("analysisCompleteness.stages 类型错误（应为数组）");
+            return;
+        }
+        std::map<std::string, std::pair<std::string, std::string>> stageMap;
+        bool anyBadStage = false;
+        for (const auto& item : *arr) {
+            if (!item.isObject()) {
+                failContradiction("analysisCompleteness.stages 元素类型错误（应为对象）");
+                return;
+            }
+            const auto* sName = item.field("stage");
+            const auto* sState = item.field("state");
+            if (!sName || !sName->asString() || sName->asString()->empty() ||
+                !sState || !sState->asString() || !isValidStageState(*sState->asString())) {
+                failContradiction("analysisCompleteness.stages 元素缺少有效 stage 或 state 枚举值非法");
+                return;
+            }
+            std::string evSrc = "none";
+            if (const auto* ev = item.field("evidenceSource")) {
+                if (!ev->asString() || !isValidEvidenceSource(*ev->asString())) {
+                    failContradiction("analysisCompleteness.stages[" + *sName->asString() + "].evidenceSource 非法");
+                    return;
+                }
+                evSrc = *ev->asString();
+            }
+            if (!stageMap.emplace(*sName->asString(), std::make_pair(*sState->asString(), evSrc)).second) {
+                failContradiction("analysisCompleteness.stages 存在重复阶段：" + *sName->asString());
+                continue;
+            }
+            if (*sState->asString() == "reused_verified" && evSrc == "none") {
+                failContradiction("analysisCompleteness.stages[" + *sName->asString() +
+                    "] 为 reused_verified 但 evidenceSource 为 none");
+            }
+            if (isBadStageState(*sState->asString())) {
+                anyBadStage = true;
+                if (isComplete) {
+                    failContradiction("analysisCompleteness.status 为 complete，但阶段 " +
+                        *sName->asString() + " 状态为 " + *sState->asString());
+                }
+                if (hasIncompleteStages && !incompleteStageSet.contains(*sName->asString())) {
+                    failContradiction("阶段 " + *sName->asString() + " 状态为 " + *sState->asString() +
+                        "，但未列入 incompleteStages");
+                }
+            } else if (hasIncompleteStages && incompleteStageSet.contains(*sName->asString())) {
+                failContradiction("阶段 " + *sName->asString() + " 状态为 " + *sState->asString() +
+                    "，但被错误列入 incompleteStages");
+            }
+        }
+        // Verify every requested stage exists and is not marked not_requested
+        for (const auto& reqStg : requestedStageSet) {
+            const auto it = stageMap.find(reqStg);
+            if (it == stageMap.end()) {
+                failContradiction("analysisCompleteness.requestedStages 包含阶段 " + reqStg +
+                    "，但 stages 列表中缺失该阶段");
+            } else if (it->second.first == "not_requested") {
+                failContradiction("阶段 " + reqStg + " 位于 requestedStages 但状态为 not_requested");
+            }
+        }
+        // Verify core required project stages are not omitted when scope == "project"
+        if (effectiveScope == "project") {
+            for (const char* coreStage : {"discovery", "preprocess", "parse", "semantic", "rules"}) {
+                const auto it = stageMap.find(coreStage);
+                if (it == stageMap.end()) {
+                    failContradiction("project 范围报告缺少必要核心阶段：" + std::string(coreStage));
+                } else if (hasRequestedStages && !requestedStageSet.contains(coreStage)) {
+                    failContradiction("project 范围报告 requestedStages 缺少必要核心阶段：" + std::string(coreStage));
+                }
+            }
+        }
+        // Every entry in incompleteStages must exist in stages
+        for (const auto& incStg : incompleteStageSet) {
+            if (!stageMap.contains(incStg)) {
+                failContradiction("analysisCompleteness.incompleteStages 引用了 stages 中不存在的阶段：" + incStg);
+            }
+        }
+        if ((anyBadStage || !incompleteStageSet.empty()) && hasReasonsField && reasonCount == 0) {
+            failContradiction("存在失败或未完整阶段，但 analysisCompleteness.reasons 为空");
+        }
+    } else if (hasIncompleteStages && !incompleteStageSet.empty() && hasReasonsField && reasonCount == 0) {
+        failContradiction("incompleteStages 非空但 analysisCompleteness.reasons 为空");
+    }
+
+    // Cross-check yosysBackend against complete status
+    if (hasYosysObj && yosysReq && effectiveScope == "project" && isComplete) {
+        const bool yosysSkipped = (yosysState == "skipped" || yosysState == "skipped-no-verilog" ||
+                                   yosysAnalysisStatus == "skipped");
+        const bool yosysSucceeded = yosysExec && yosysState == "succeeded" &&
+                                    yosysParseStatus == "ok" && yosysAnalysisStatus == "ok";
+        if (!yosysSkipped && !yosysSucceeded) {
+            failContradiction("yosysBackend.requested=true 但后端未成功完成（state=" + yosysState +
+                ", executed=" + (yosysExec ? "true" : "false") + ", parseStatus=" + yosysParseStatus +
+                ", analysisStatus=" + yosysAnalysisStatus + "），与 status=complete 矛盾");
+        }
     }
 }
 
@@ -433,6 +769,75 @@ ReportComparison compareWithPreviousReport(
             --it->second;
         } else {
             cmp.fixed.push_back(p);
+        }
+    }
+
+    return cmp;
+}
+
+ReportComparison compareWithPreviousReport(
+    const AnalysisResult& current,
+    const PreviousReportLoadResult& previousReport,
+    const std::filesystem::path& baselinePath) {
+    auto cmp = compareWithPreviousReport(
+        current,
+        previousReport.violations,
+        baselinePath,
+        previousReport.projectRoot,
+        previousReport.completenessStatus,
+        previousReport.reportContradictory);
+    cmp.previousScope = previousReport.scope;
+
+    // M3-B-R02: Independently validate scope comparability, project-gate eligibility, and rule-scope compatibility!
+    // Allowed differences (NOT flagged): projectRoot relocation, output format, timings, cache source, fail-on threshold.
+    auto appendDetail = [&](const std::string& msg) {
+        if (!cmp.comparabilityDetail.empty()) cmp.comparabilityDetail += "；";
+        cmp.comparabilityDetail += msg;
+    };
+
+    const std::string curScope = current.noWorkScope ? "no_work" : (current.countOnlyScope ? "count_only" : "project");
+    if (previousReport.hasCompletenessField) {
+        const std::string prevScope = previousReport.scope.empty() ? "project" : previousReport.scope;
+        if (curScope == "project" && prevScope != "project") {
+            cmp.previousScopeNotComparable = true;
+            appendDetail("历史报告分析范围为 " + prevScope + "（非完整工程分析 project），请使用完整工程分析报告重建对比基线");
+        }
+        const bool prevEligible =
+            previousReport.eligibleForProjectGate.value_or(prevScope == "project" && previousReport.completenessStatus == "complete") &&
+            previousReport.qualityGateEligibleForGate.value_or(true);
+        if (curScope == "project" && !prevEligible) {
+            cmp.previousNotGateEligible = true;
+            appendDetail("历史报告不具备工程级质量门禁资格（eligibleForProjectGate=false），请重新生成完整工程基线报告");
+        }
+    }
+
+    // Rule & standard comparability (only when current is a project analysis and previous recorded rule scope)
+    if (curScope == "project") {
+        if (!previousReport.standardId.empty() && !current.standardId.empty() &&
+            previousReport.standardId != current.standardId) {
+            cmp.previousRuleScopeIncompatible = true;
+            appendDetail("历史报告规则标准（" + previousReport.standardId + "）与当前标准（" +
+                current.standardId + "）不一致，请使用相同标准重建对比基线");
+        }
+        if (previousReport.mandatoryOnly.has_value() && *previousReport.mandatoryOnly != current.mandatoryOnly) {
+            cmp.previousRuleScopeIncompatible = true;
+            appendDetail(std::string("历史报告 mandatoryOnly=") + (*previousReport.mandatoryOnly ? "true" : "false") +
+                " 与当前 mandatoryOnly=" + (current.mandatoryOnly ? "true" : "false") + " 不一致，请使用相同规则范围重建基线");
+        }
+        if (previousReport.disabledRules.has_value()) {
+            std::vector<std::string> curDisabled = current.disabledRules;
+            std::sort(curDisabled.begin(), curDisabled.end());
+            curDisabled.erase(std::unique(curDisabled.begin(), curDisabled.end()), curDisabled.end());
+            if (*previousReport.disabledRules != curDisabled) {
+                cmp.previousRuleScopeIncompatible = true;
+                appendDetail("历史报告禁用规则集合（disabledRules）与当前配置不一致，请使用相同规则配置重建基线");
+            }
+        }
+        if (previousReport.yosysRequested.has_value() &&
+            *previousReport.yosysRequested != current.yosysBackendRequested) {
+            cmp.previousRuleScopeIncompatible = true;
+            appendDetail(std::string("历史报告 Yosys 启用状态（") + (*previousReport.yosysRequested ? "ON" : "OFF") +
+                "）与当前状态（" + (current.yosysBackendRequested ? "ON" : "OFF") + "）不一致，请使用相同分析范围重建基线");
         }
     }
 

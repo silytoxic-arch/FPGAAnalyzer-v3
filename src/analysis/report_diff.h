@@ -27,7 +27,12 @@ struct ReportComparison {
     std::vector<ReportViolationSnapshot> fixed;        // Resolved since previous report
     std::size_t unchangedCount{0};
     std::string previousCompletenessStatus{"unknown"}; // "complete", "partial", "failed", "cancelled", "unknown"
+    std::string previousScope;                         // "project", "count_only", "no_work", or ""
     bool previousReportContradictory{false};
+    bool previousScopeNotComparable{false};
+    bool previousNotGateEligible{false};
+    bool previousRuleScopeIncompatible{false};
+    std::string comparabilityDetail;
     bool identityAmbiguous{false};
     std::string identityAmbiguityDetail;
 };
@@ -45,10 +50,18 @@ struct QualityGateSummary {
 struct PreviousReportLoadResult {
     std::vector<ReportViolationSnapshot> violations;
     std::vector<std::string> errors;
-    // M3-B04 & M3-B09: Historical completeness & project root metadata.
+    // M3-B04, M3-B09, M3-B-R02 & M3-B-R03: Historical completeness, scope, gate eligibility,
+    // rule configuration, and contradiction diagnostics.
     std::string completenessStatus{"unknown"}; // "complete", "partial", "failed", "cancelled", "unknown"
     bool hasCompletenessField{false};
     std::optional<bool> completenessCompleteField;
+    std::string scope;                         // "project", "count_only", "no_work", or ""
+    std::optional<bool> eligibleForProjectGate;
+    std::optional<bool> qualityGateEligibleForGate;
+    std::string standardId;
+    std::optional<bool> mandatoryOnly;
+    std::optional<std::vector<std::string>> disabledRules;
+    std::optional<bool> yosysRequested;
     bool reportContradictory{false};
     std::string contradictionDetail;
     std::filesystem::path projectRoot;
@@ -71,6 +84,13 @@ struct PreviousReportLoadResult {
     const std::filesystem::path& previousProjectRoot = {},
     std::string_view previousCompletenessStatus = "unknown",
     bool previousReportContradictory = false);
+
+// M3-B-R02: Full metadata-aware comparison validating execution completeness, scope comparability,
+// project-gate eligibility, and rule/standard configuration compatibility.
+[[nodiscard]] ReportComparison compareWithPreviousReport(
+    const AnalysisResult& current,
+    const PreviousReportLoadResult& previousReport,
+    const std::filesystem::path& baselinePath);
 
 // Computes industrial quality gate grade (A/B/C/D), mandatory pass rate, and KLOC defect density.
 [[nodiscard]] QualityGateSummary computeQualityGateSummary(const AnalysisResult& result);

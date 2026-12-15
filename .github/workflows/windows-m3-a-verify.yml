@@ -1,4 +1,4 @@
-name: M3-A / M3-B Windows Verification (Non-Release)
+name: M3-A / M3-B / M3-B-R Windows Verification (Non-Release)
 
 on:
   push:
@@ -230,12 +230,17 @@ jobs:
             $M3bGuiRc = $LASTEXITCODE
           }
 
-          # Run full CTest (168 tests on Rust ON, 162 tests on Rust OFF)
+          # Run M3-B-R targeted remediation unit tests verbosely
+          $M3brExe = Join-Path $BuildDir "tests\Release\fpga_m3_b_r_targeted_tests.exe"
+          & $M3brExe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_b_r_targeted_unit.log")
+          $M3brRc = $LASTEXITCODE
+
+          # Run full CTest (169 tests on Rust ON, 163 tests on Rust OFF)
           ctest --test-dir $BuildDir -C Release --output-on-failure --parallel 4 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "ctest_full.log")
           $CtestRc = $LASTEXITCODE
 
-          if ($M3aRc -ne 0 -or $GateRc -ne 0 -or $NegRc -ne 0 -or $KernelRc -ne 0 -or $M3bRc -ne 0 -or $M3bGuiRc -ne 0 -or $CtestRc -ne 0) {
-            throw "Tests failed: M3A=$M3aRc Gate=$GateRc NegCtrl=$NegRc Kernel=$KernelRc M3B=$M3bRc M3BGui=$M3bGuiRc CTest=$CtestRc"
+          if ($M3aRc -ne 0 -or $GateRc -ne 0 -or $NegRc -ne 0 -or $KernelRc -ne 0 -or $M3bRc -ne 0 -or $M3bGuiRc -ne 0 -or $M3brRc -ne 0 -or $CtestRc -ne 0) {
+            throw "Tests failed: M3A=$M3aRc Gate=$GateRc NegCtrl=$NegRc Kernel=$KernelRc M3B=$M3bRc M3BGui=$M3bGuiRc M3BR=$M3brRc CTest=$CtestRc"
           }
 
       - name: Run Windows Synthetic Benchmarks, Strict Spy Verification & Chinese Path Probe
@@ -266,57 +271,95 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Chinese path probe failed" }
           }
 
-      - name: Build Frozen M3-A-R Baseline CLI (Same Runner) & Run M3-B Verification + Paired Benchmarks
+      - name: Build Frozen M3-B Baseline CLI & Test-Only FFI Panic CLI, Run M3-B + M3-B-R Verification & Paired Benchmarks
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
           $M3bEvDir = Join-Path $EvDir "m3b_verify"
+          $M3brEvDir = Join-Path $EvDir "m3br_verify"
           New-Item -ItemType Directory -Force -Path $M3bEvDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $M3brEvDir | Out-Null
 
-          $FrozenCommit = "e8bdc7f63aabe75381852b3982f8919732ce0150"
-          $FrozenSrc = Join-Path $env:RUNNER_TEMP "frozen_m3ar_src_${{ matrix.rust }}"
-          $FrozenBuild = Join-Path $env:RUNNER_TEMP "frozen_m3ar_build_${{ matrix.rust }}"
+          $FrozenCommit = "2398ecc9006c43f09e79a14aadeb470be9e2e0a9"
+          $FrozenSrc = Join-Path $env:RUNNER_TEMP "frozen_m3b_src_${{ matrix.rust }}"
+          $FrozenBuild = Join-Path $env:RUNNER_TEMP "frozen_m3b_build_${{ matrix.rust }}"
           if (Test-Path $FrozenSrc) { Remove-Item -Recurse -Force $FrozenSrc }
           New-Item -ItemType Directory -Force -Path $FrozenSrc | Out-Null
 
-          $FrozenTar = Join-Path $env:RUNNER_TEMP "frozen_m3ar_${{ matrix.rust }}.tar"
+          $FrozenTar = Join-Path $env:RUNNER_TEMP "frozen_m3b_${{ matrix.rust }}.tar"
           git archive --format=tar -o $FrozenTar $FrozenCommit
-          if ($LASTEXITCODE -ne 0) { throw "git archive failed for frozen M3-A-R commit $FrozenCommit" }
+          if ($LASTEXITCODE -ne 0) { throw "git archive failed for frozen M3-B commit $FrozenCommit" }
           tar.exe -xf $FrozenTar -C $FrozenSrc
-          if ($LASTEXITCODE -ne 0) { throw "tar extract failed for frozen M3-A-R commit" }
+          if ($LASTEXITCODE -ne 0) { throw "tar extract failed for frozen M3-B commit" }
 
           cmake -S $FrozenSrc -B $FrozenBuild -G "Visual Studio 17 2022" -A x64 `
             "-DFPGA_ENABLE_RUST=${{ matrix.rust }}" `
             -DFPGA_ANALYZER_BUILD_GUI=OFF `
             -DFPGA_BUILD_BENCHMARKS=OFF `
-            -DBUILD_TESTING=OFF 2>&1 | Tee-Object -FilePath (Join-Path $M3bEvDir "frozen_m3ar_configure.log")
-          if ($LASTEXITCODE -ne 0) { throw "Frozen M3-A-R configure failed" }
+            -DBUILD_TESTING=OFF 2>&1 | Tee-Object -FilePath (Join-Path $M3brEvDir "frozen_m3b_configure.log")
+          if ($LASTEXITCODE -ne 0) { throw "Frozen M3-B configure failed" }
 
-          cmake --build $FrozenBuild --config Release --target fpga_analyzer_cli --parallel 2>&1 | Tee-Object -FilePath (Join-Path $M3bEvDir "frozen_m3ar_build.log")
-          if ($LASTEXITCODE -ne 0) { throw "Frozen M3-A-R build failed" }
+          cmake --build $FrozenBuild --config Release --target fpga_analyzer_cli --parallel 2>&1 | Tee-Object -FilePath (Join-Path $M3brEvDir "frozen_m3b_build.log")
+          if ($LASTEXITCODE -ne 0) { throw "Frozen M3-B build failed" }
 
+          $PanicCli = ""
+          $FfiLib = ""
           $BuildDir = "build/m3a-win-rust-${{ matrix.rust }}"
+          if ("${{ matrix.rust }}" -eq "ON") {
+            $FfiLib = Join-Path $BuildDir "rust-target\release\fpga_ffi.lib"
+            $PanicBuild = Join-Path $env:RUNNER_TEMP "m3br_win_ffi_panic_test"
+            cmake -S . -B $PanicBuild -G "Visual Studio 17 2022" -A x64 `
+              -DFPGA_ENABLE_RUST=ON `
+              -DFPGA_ENABLE_TEST_FFI_PANIC_INJECTION=ON `
+              -DFPGA_ANALYZER_BUILD_GUI=OFF `
+              -DFPGA_BUILD_BENCHMARKS=OFF `
+              -DBUILD_TESTING=OFF 2>&1 | Tee-Object -FilePath (Join-Path $M3brEvDir "ffi_panic_test_configure.log")
+            if ($LASTEXITCODE -ne 0) { throw "Test-only FFI panic configure failed" }
+
+            cmake --build $PanicBuild --config Release --target fpga_analyzer_cli --parallel 2>&1 | Tee-Object -FilePath (Join-Path $M3brEvDir "ffi_panic_test_build.log")
+            if ($LASTEXITCODE -ne 0) { throw "Test-only FFI panic build failed" }
+            $PanicCli = Join-Path $PanicBuild "Release\fpga_analyzer_cli.exe"
+          }
+
           $NewCli = Join-Path $BuildDir "Release\fpga_analyzer_cli.exe"
           $OldCli = Join-Path $FrozenBuild "Release\fpga_analyzer_cli.exe"
           $SpyExe = Join-Path $BuildDir "tests\Release\fpga_yosys_spy.exe"
           $M3bWork = Join-Path $env:RUNNER_TEMP "m3b_win_verify_work_${{ matrix.rust }}"
+          $M3brWork = Join-Path $env:RUNNER_TEMP "m3br_win_verify_work_${{ matrix.rust }}"
 
+          # M3-B regressions (B00 Chinese path, B09 same-basename swap & move, --diff-base)
           python scripts/bench/run_m3b_windows_verify.py `
             --new-cli $NewCli `
-            --old-cli $OldCli `
             --yosys $env:FPGA_TEST_YOSYS_PATH `
             --spy $SpyExe `
             --rust-mode "${{ matrix.rust }}" `
             --rounds 5 `
             --out-dir $M3bEvDir `
             --work-dir $M3bWork 2>&1 | Tee-Object -FilePath (Join-Path $M3bEvDir "m3b_windows_verify.log")
-          if ($LASTEXITCODE -ne 0) { throw "M3-B Windows verification failed" }
+          if ($LASTEXITCODE -ne 0) { throw "M3-B Windows regression failed" }
 
-      - name: Upload M3-A / M3-B Non-Release Verification Evidence
+          # M3-B-R full verification (binary hygiene, real Windows FFI panic, R01..R04, 6 formats, paired bench vs frozen M3-B + Spy)
+          $M3brArgs = @(
+            "scripts/bench/run_m3br_windows_verify.py",
+            "--new-cli", $NewCli,
+            "--old-cli", $OldCli,
+            "--yosys", $env:FPGA_TEST_YOSYS_PATH,
+            "--spy", $SpyExe,
+            "--rust-mode", "${{ matrix.rust }}",
+            "--rounds", "5",
+            "--out-dir", $M3brEvDir,
+            "--work-dir", $M3brWork
+          )
+          if ($PanicCli -ne "") { $M3brArgs += @("--panic-cli", $PanicCli) }
+          if ($FfiLib -ne "") { $M3brArgs += @("--ffi-lib", $FfiLib) }
+          python @M3brArgs 2>&1 | Tee-Object -FilePath (Join-Path $M3brEvDir "m3br_windows_verify.log")
+          if ($LASTEXITCODE -ne 0) { throw "M3-B-R Windows verification failed" }
+
+      - name: Upload M3-A / M3-B / M3-B-R Non-Release Verification Evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: m3a-windows-x64-rust-${{ matrix.rust }}
+          name: m3br-windows-x64-rust-${{ matrix.rust }}
           path: m3a_ci_evidence/
           retention-days: 14

@@ -108,6 +108,27 @@ AnalysisCompleteness reduceAnalysisCompleteness(
                       core::pathToGenericUtf8(cmp.baselineReportPath),
                       "历史对比报告的完整性字段存在内部矛盾");
         }
+        if (cmp.previousScopeNotComparable) {
+            addReason("comparison_previous_scope_not_comparable", "comparison",
+                      core::pathToGenericUtf8(cmp.baselineReportPath),
+                      cmp.comparabilityDetail.empty()
+                          ? ("历史对比报告分析范围（" + cmp.previousScope + "）不可与完整工程分析对比，请重新生成完整工程报告作为基线")
+                          : cmp.comparabilityDetail);
+        }
+        if (cmp.previousNotGateEligible) {
+            addReason("comparison_previous_not_gate_eligible", "comparison",
+                      core::pathToGenericUtf8(cmp.baselineReportPath),
+                      cmp.comparabilityDetail.empty()
+                          ? "历史对比报告不具备工程级质量门禁资格，请使用完整工程分析报告重建基线"
+                          : cmp.comparabilityDetail);
+        }
+        if (cmp.previousRuleScopeIncompatible) {
+            addReason("comparison_previous_rule_scope_incompatible", "comparison",
+                      core::pathToGenericUtf8(cmp.baselineReportPath),
+                      cmp.comparabilityDetail.empty()
+                          ? "历史对比报告的规则标准或规则选择范围与当前配置不兼容，请使用相同配置重建基线"
+                          : cmp.comparabilityDetail);
+        }
         if (cmp.identityAmbiguous) {
             addReason("comparison_identity_ambiguous", "comparison",
                       core::pathToGenericUtf8(cmp.baselineReportPath),
