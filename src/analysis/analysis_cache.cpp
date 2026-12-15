@@ -35,10 +35,11 @@ namespace {
 
 constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
 constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
-// M3-B04: Bump disk report cache format/semantic schema magic (FPGACACHE4 -> FPGACACHE5)
-// and independent key namespace so pre-M3-B pure-static cached reports lacking analysisCompleteness
-// and gate metadata are strictly isolated read-only without modifying or deleting old files.
-constexpr std::string_view kDiskCacheMagic = "FPGACACHE5";
+// M3-B04 / M3-B-R-F02: Bump disk report cache format/semantic schema magic (FPGACACHE5 -> FPGACACHE6)
+// and independent key namespace so historical M3-B / M3-B-R cached reports (including any poisoned
+// FPGACACHE5 entries created under looser comparison/ROM validation) are strictly isolated read-only
+// without modifying or deleting user historical cache files.
+constexpr std::string_view kDiskCacheMagic = "FPGACACHE6";
 
 void hashBytes(std::uint64_t& h, std::string_view data) noexcept {
     for (const unsigned char c : data) {
@@ -499,7 +500,7 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     bool requireCompleteAnalysis) {
     std::uint64_t h = kFnvOffset;
     const auto info = application_info();
-    hashBytes(h, "disk-report-v5");
+    hashBytes(h, "disk-report-v6");
     hashBytes(h, kDiskCacheMagic);
     hashBytes(h, info.version);
     hashBytes(h, format);
@@ -607,7 +608,9 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     hashU64(h, static_cast<std::uint64_t>(files.size()));
     std::set<std::string> visitedIncludes;
     std::vector<std::filesystem::path> resolvedIncludes;
+    std::vector<std::filesystem::path> allVerilogFiles;
     std::vector<std::filesystem::path> depScanVerilogFiles;
+    bool anyVerilogHasReadmem = false;
     for (const auto& f : files) {
         std::string content;
         if (!readWholeFile(f, content)) return std::nullopt;
@@ -616,7 +619,10 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
         hashU64(h, fastChecksum64(content));
         const auto lang = Analyzer::languageFromPath(f);
         if (lang == core::HdlLanguage::Verilog || lang == core::HdlLanguage::SystemVerilog) {
-            if (content.find("$readmem") != std::string::npos || content.find("`include") != std::string::npos) {
+            allVerilogFiles.push_back(f);
+            const bool hasRm = (content.find("$readmem") != std::string::npos);
+            if (hasRm) anyVerilogHasReadmem = true;
+            if (hasRm || content.find("`include") != std::string::npos) {
                 depScanVerilogFiles.push_back(f);
             }
             if (!collectRecursiveIncludeDepsFromContent(f, content, options.includeDirectories,
@@ -631,9 +637,11 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     for (const auto& dep : resolvedIncludes) {
         if (!hashFileContents(h, dep)) return std::nullopt;
     }
-    // M3-B-R01: Also discover & hash macro-expanded includes and $readmemh/$readmemb ROM/init files!
-    if (!depScanVerilogFiles.empty()) {
-        const auto vDisc = discoverVerilogDependencies(depScanVerilogFiles, options.includeDirectories, options.defines);
+    // M3-B-R01 / M3-B-R-F01: Also discover & hash macro-expanded includes and
+    // literal/parameter/localparam/override/concat $readmemh/$readmemb ROM/init files!
+    const auto& scanSet = anyVerilogHasReadmem ? allVerilogFiles : depScanVerilogFiles;
+    if (!scanSet.empty()) {
+        const auto vDisc = discoverVerilogDependencies(scanSet, options.includeDirectories, options.defines);
         if (vDisc.incomplete) return std::nullopt;
         hashU64(h, static_cast<std::uint64_t>(vDisc.dependencies.size()));
         for (const auto& dep : vDisc.dependencies) {
@@ -693,6 +701,7 @@ std::optional<DiskReportCacheEntry> tryLoadDiskReportCache(
     if (commaPos == std::string::npos) return std::nullopt;
 
     DiskReportCacheEntry entry;
+    entry.cacheFilePath = core::pathToUtf8(path);
     entry.completenessStatus = compLine;
     entry.eligibleForProjectGate = (metaLine.substr(0, commaPos) == "1");
     entry.hasGateViolation = (metaLine.substr(commaPos + 1) == "1");
@@ -879,8 +888,9 @@ ProtectedDependencyDiscovery discoverProtectedInputsAndDependencies(
         for (const auto& dep : vDisc.dependencies) {
             addDep(dep);
         }
-        // Also resolve $readmemh/$readmemb relative to each Verilog file's parent directory
-        // in case CLI is invoked from outside the source directory.
+        // Also resolve $readmemh/$readmemb relative to each unique Verilog file's parent directory
+        // in case CLI is invoked from outside the source directory (passing all verilogFiles so
+        // cross-file instance parameter overrides are faithfully resolved).
         if (vDisc.sawReadmem) {
             std::set<std::string> seenParentCwds;
             seenParentCwds.insert(core::pathToGenericUtf8(cwd));
@@ -890,7 +900,7 @@ ProtectedDependencyDiscovery discoverProtectedInputsAndDependencies(
                 const std::string pKey = core::pathToGenericUtf8(parent);
                 if (!seenParentCwds.insert(pKey).second) continue;
                 const auto pDisc = discoverVerilogDependencies(
-                    {vf}, options.includeDirectories, options.defines, parent);
+                    verilogFiles, options.includeDirectories, options.defines, parent);
                 for (const auto& dep : pDisc.dependencies) {
                     addDep(dep);
                 }

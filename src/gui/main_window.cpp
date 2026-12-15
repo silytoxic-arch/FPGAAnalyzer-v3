@@ -3782,7 +3782,9 @@ void MainWindow::showExportResultDialog(bool success, const QString& format,
     applyNativeWindowTheme(dlg, dark);
 }
 
-std::vector<std::filesystem::path> MainWindow::collectProtectedExportPaths() const {
+std::vector<std::filesystem::path> MainWindow::collectProtectedExportPaths(
+    bool* discoveryIncompleteOut,
+    std::string* incompleteReasonOut) const {
     std::vector<std::filesystem::path> inputs;
     if (!sourcePaths_.isEmpty()) {
         for (const auto& sp : sourcePaths_) inputs.push_back(filesystemPath(sp));
@@ -3801,6 +3803,8 @@ std::vector<std::filesystem::path> MainWindow::collectProtectedExportPaths() con
         if (!trimmed.isEmpty()) opt.constraintFiles.push_back(filesystemPath(trimmed));
     }
     auto disc = analysis::discoverProtectedInputsAndDependencies(inputs, opt);
+    bool incomplete = disc.incomplete;
+    std::string incompleteReason = disc.incompleteReason;
     std::vector<std::filesystem::path> protectedInputs = std::move(disc.protectedFiles);
     if (!projectOverrides_.waiversPath.trimmed().isEmpty()) {
         protectedInputs.push_back(filesystemPath(projectOverrides_.waiversPath.trimmed()));
@@ -3817,10 +3821,16 @@ std::vector<std::filesystem::path> MainWindow::collectProtectedExportPaths() con
         }
     }
     if (lastResult_) {
+        if (lastResult_->dependencyDiscoveryIncomplete) {
+            incomplete = true;
+            if (incompleteReason.empty()) incompleteReason = lastResult_->dependencyDiscoveryIncompleteReason;
+        }
         for (const auto& s : lastResult_->sourceSnapshots) protectedInputs.push_back(s.path());
         for (const auto& inc : lastResult_->resolvedIncludes) protectedInputs.push_back(inc);
         for (const auto& asset : lastResult_->resolvedAssetFiles) protectedInputs.push_back(asset);
     }
+    if (discoveryIncompleteOut) *discoveryIncompleteOut = incomplete;
+    if (incompleteReasonOut) *incompleteReasonOut = incompleteReason;
     return protectedInputs;
 }
 
@@ -3831,10 +3841,24 @@ bool MainWindow::exportReportBytesToPath(const QString& target, const QByteArray
         return false;
     }
     const auto targetPath = filesystemPath(target);
-    const auto protectedInputs = collectProtectedExportPaths();
+    bool discoveryIncomplete = false;
+    std::string incompleteReason;
+    const auto protectedInputs = collectProtectedExportPaths(&discoveryIncomplete, &incompleteReason);
     if (const auto hit = core::findProtectedPathCollision(targetPath, protectedInputs)) {
         errorOut = tr("拒绝覆盖受保护输入或依赖文件：%1").arg(displayPath(*hit));
         return false;
+    }
+    if (discoveryIncomplete) {
+        std::error_code lsec;
+        const auto lst = std::filesystem::symlink_status(targetPath, lsec);
+        const bool existsOrLink =
+            (lsec && lsec != std::errc::no_such_file_or_directory) ||
+            (!lsec && lst.type() != std::filesystem::file_type::not_found);
+        if (existsOrLink) {
+            errorOut = tr("拒绝覆盖已存在文件（依赖发现不完整：%1），请另选尚不存在的新文件路径或工程外部目录导出。")
+                           .arg(QString::fromUtf8(incompleteReason.empty() ? "unresolved_dynamic_dependency" : incompleteReason.c_str()));
+            return false;
+        }
     }
     std::string writeErr;
     if (!core::atomicWriteFile(targetPath, std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())), writeErr)) {

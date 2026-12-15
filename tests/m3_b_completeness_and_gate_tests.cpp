@@ -757,7 +757,20 @@ void testM3B09SameBasenameIdentityAndWaivers(const fs::path& root) {
     {
         const auto ambigPrev = dir / "legacy_bare_prev.json";
         writeTextFile(ambigPrev,
-            "{\"schemaVersion\":5,\"analysisCompleteness\":{\"status\":\"complete\",\"complete\":true},"
+            "{\"schemaVersion\":5,\"summary\":{\"filesAnalyzed\":2},"
+            "\"analysisCompleteness\":{\"status\":\"complete\",\"complete\":true,"
+            "\"scope\":\"project\",\"eligibleForProjectGate\":true,"
+            "\"requestedStages\":[\"discovery\",\"preprocess\",\"parse\",\"semantic\",\"rules\"],"
+            "\"stages\":["
+            "{\"stage\":\"discovery\",\"state\":\"succeeded\",\"evidenceSource\":\"live_execution\"},"
+            "{\"stage\":\"preprocess\",\"state\":\"succeeded\",\"evidenceSource\":\"live_execution\"},"
+            "{\"stage\":\"parse\",\"state\":\"succeeded\",\"evidenceSource\":\"live_execution\"},"
+            "{\"stage\":\"semantic\",\"state\":\"succeeded\",\"evidenceSource\":\"live_execution\"},"
+            "{\"stage\":\"rules\",\"state\":\"succeeded\",\"evidenceSource\":\"live_execution\"},"
+            "{\"stage\":\"yosys\",\"state\":\"not_requested\",\"evidenceSource\":\"none\"},"
+            "{\"stage\":\"comparison\",\"state\":\"not_requested\",\"evidenceSource\":\"none\"}"
+            "],\"reasons\":[]},"
+            "\"qualityGate\":{\"eligibleForGate\":true,\"provisional\":false},"
             "\"violations\":[{\"ruleId\":\"R-7-1\",\"severity\":\"error\",\"file\":\"top.v\",\"line\":2,"
             "\"message\":\"Combinational process may retain the previous value of: q\"}],\"errors\":[]}\n");
         std::string outA, errA;

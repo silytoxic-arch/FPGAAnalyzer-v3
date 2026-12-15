@@ -61,7 +61,9 @@ public:
     void openSourceFiles(const QStringList& paths);
     void cancelAnalysis();
     void triggerAnalysis();
-    [[nodiscard]] std::vector<std::filesystem::path> collectProtectedExportPaths() const;
+    [[nodiscard]] std::vector<std::filesystem::path> collectProtectedExportPaths(
+        bool* discoveryIncompleteOut = nullptr,
+        std::string* incompleteReasonOut = nullptr) const;
     [[nodiscard]] bool exportReportBytesToPath(const QString& target, const QByteArray& bytes, QString& errorOut) const;
     [[nodiscard]] bool isAnalysisRunning() const noexcept { return analysisRunning_; }
     [[nodiscard]] std::uint64_t activeTaskId() const noexcept { return activeTaskId_; }

@@ -83,6 +83,8 @@ int main(int argc, char* argv[]) {
     const auto proj2 = tmpRoot / "proj2";
     const std::string kDefsContent = "`define N 8\n";
     writeFile(proj1 / "defs.vh", kDefsContent);
+    const std::string kRomContent = "01\n02\n";
+    writeFile(proj1 / "init.hex", kRomContent);
     const std::string kClean1Content =
         "// FILE_NAME   : clean1.v\n"
         "// AUTHOR      : tester\n"
@@ -90,7 +92,12 @@ int main(int argc, char* argv[]) {
         "// Description : clean\n"
         "// History     : v1\n"
         "`include \"defs.vh\"\n"
-        "module clean1(input wire [`N-1:0] a, output wire [`N-1:0] y); assign y = a; endmodule\n";
+        "module clean1(input wire a, output wire [`N-1:0] y);\n"
+        "  parameter FILE = \"init.hex\";\n"
+        "  reg [`N-1:0] mem [0:1];\n"
+        "  initial $readmemh(FILE, mem);\n"
+        "  assign y = mem[a];\n"
+        "endmodule\n";
     writeFile(proj1 / "clean1.v", kClean1Content);
     writeFile(proj2 / "clean2.v",
         "// FILE_NAME   : clean2.v\n"
@@ -135,6 +142,11 @@ int main(int argc, char* argv[]) {
                 QString::fromStdString(core::pathToUtf8(proj1 / "defs.vh")), dummyHtml, exportErr);
             check(!blockedHdr && readFile(proj1 / "defs.vh") == kDefsContent,
                   "GUI R01: refuses overwriting resolved included header defs.vh (content intact)");
+
+            const bool blockedRom = win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(proj1 / "init.hex")), dummyHtml, exportErr);
+            check(!blockedRom && readFile(proj1 / "init.hex") == kRomContent,
+                  "GUI F01: refuses overwriting parameterized ROM init.hex (content intact)");
 
             const auto safeReport = proj1 / "gui_report.html";
             const bool safeOk1 = win.exportReportBytesToPath(

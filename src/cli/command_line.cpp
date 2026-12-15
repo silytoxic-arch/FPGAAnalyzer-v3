@@ -695,15 +695,39 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         return 2;
     }
 
-    // M3-B-R01 & M3-B-R04: Unified input + dependency write guard.
+    // M3-B-R01 / M3-B-R04 / M3-B-R-F01: Unified input + dependency write guard.
     // Protects explicit inputs, HDL files in input directories (NOT arbitrary report files like result.json),
-    // direct/nested/macro-expanded `include headers, external -I headers, $readmemh/$readmemb ROM/init files,
-    // configs, waivers, rulesets, baselines, compare reports, filelists, EDA project files, and constraints.
+    // direct/nested/macro-expanded `include headers, external -I headers, literal/parameter/localparam/override/concat
+    // $readmemh/$readmemb ROM/init files, Yosys -E runtime deps, configs, waivers, rulesets, baselines, compare reports,
+    // filelists, EDA project files, and constraints.
+    // When dependency discovery is genuinely incomplete (e.g. unresolvable dynamic $readmem or unreadable dir),
+    // fail-closed refuses overwriting ANY existing file/symlink and guides the user to a safe non-existent path or stdout.
+    auto pathExistsOrSymlink = [](const std::filesystem::path& p) -> bool {
+        if (p.empty()) return false;
+        std::error_code lsec;
+        const auto lst = std::filesystem::symlink_status(p, lsec);
+        if (lsec) {
+            if (lsec != std::errc::no_such_file_or_directory) return true; // ambiguous/permission error -> fail closed
+        } else if (lst.type() != std::filesystem::file_type::not_found) {
+            return true;
+        }
+        std::error_code stec;
+        const auto st = std::filesystem::status(p, stec);
+        if (stec) {
+            if (stec != std::errc::no_such_file_or_directory) return true;
+        } else if (st.type() != std::filesystem::file_type::not_found) {
+            return true;
+        }
+        return false;
+    };
+
     auto buildProtectedPaths = [&](const std::vector<std::filesystem::path>& curInputs,
                                    const std::vector<std::filesystem::path>& extraResolvedDeps,
-                                   bool* discoveryIncompleteOut = nullptr) {
+                                   bool* discoveryIncompleteOut = nullptr,
+                                   std::string* incompleteReasonOut = nullptr) {
         const auto disc = analysis::discoverProtectedInputsAndDependencies(curInputs, analysisOptions);
         if (discoveryIncompleteOut) *discoveryIncompleteOut = disc.incomplete;
+        if (incompleteReasonOut) *incompleteReasonOut = disc.incompleteReason;
         std::vector<std::filesystem::path> prot = disc.protectedFiles;
         for (const auto& d : extraResolvedDeps) prot.push_back(d);
         if (configPath) prot.push_back(*configPath);
@@ -717,7 +741,11 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         return prot;
     };
 
-    auto checkNamedOutputsAgainstProtected = [&](const std::vector<std::filesystem::path>& prot) -> bool {
+    bool activeDiscoveryIncomplete = false;
+    std::string activeDiscoveryIncompleteReason;
+
+    auto checkNamedOutputsAgainstProtected = [&](const std::vector<std::filesystem::path>& prot,
+                                                 bool failClosedOnIncomplete) -> bool {
         struct NamedOut { const char* flag; std::filesystem::path path; };
         std::vector<NamedOut> outs;
         if (outputPath) outs.push_back({"--output", *outputPath});
@@ -744,6 +772,19 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
                 return false;
             }
         }
+        // M3-B-R-F01: Fail-closed protection when dependency discovery is incomplete (dynamic $readmem /
+        // unresolvable `include / unreadable dir): refuse overwriting ANY existing file/symlink!
+        if (failClosedOnIncomplete && activeDiscoveryIncomplete) {
+            for (const auto& o : outs) {
+                if (pathExistsOrSymlink(o.path)) {
+                    err << "拒绝覆盖已存在文件（依赖发现不完整，原因："
+                        << (activeDiscoveryIncompleteReason.empty() ? "unresolved_dynamic_dependency" : activeDiscoveryIncompleteReason)
+                        << "）：" << o.flag << " 目标（" << core::pathToUtf8(o.path)
+                        << "）可能为工程隐式依赖。请改用尚不存在的新文件路径、工程外部独立输出目录，或省略 -o 输出至标准输出。\n";
+                    return false;
+                }
+            }
+        }
         return true;
     };
 
@@ -759,20 +800,38 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             if (discoveryIncompleteOut) *discoveryIncompleteOut = false;
             return true;
         }
-        const auto prot = buildProtectedPaths(curInputs, extraResolvedDeps, discoveryIncompleteOut);
+        bool incFlag = false;
+        std::string incReason;
+        const auto prot = buildProtectedPaths(curInputs, extraResolvedDeps, &incFlag, &incReason);
+        activeDiscoveryIncomplete = activeDiscoveryIncomplete || incFlag;
+        if (activeDiscoveryIncompleteReason.empty() && !incReason.empty()) {
+            activeDiscoveryIncompleteReason = incReason;
+        }
         if (activeProtectedOut) *activeProtectedOut = prot;
-        return checkNamedOutputsAgainstProtected(prot);
+        if (discoveryIncompleteOut) *discoveryIncompleteOut = activeDiscoveryIncomplete;
+        // When Yosys is OFF, enforce fail-closed immediately at pre-check; when Yosys is ON, allow Yosys -E deps.d
+        // to first discover exact physical runtime dependencies (ZERO files are written before post-check!),
+        // and then enforce BOTH exact collision AND fail-closed before ANY disk write.
+        return checkNamedOutputsAgainstProtected(prot, !analysisOptions.enableYosysBackend);
     };
 
     std::vector<std::filesystem::path> activeProtectedPaths;
     bool preDiscoveryIncomplete = false;
-    auto revalidateOutputsWithExtraDeps = [&](const std::vector<std::filesystem::path>& extraResolvedDeps) -> bool {
+    auto revalidateOutputsWithExtraDeps = [&](const std::vector<std::filesystem::path>& extraResolvedDeps,
+                                              bool extraIncomplete = false,
+                                              std::string_view extraIncompleteReason = {}) -> bool {
         if (!hasAnyOutputTarget) return true;
+        if (extraIncomplete) {
+            activeDiscoveryIncomplete = true;
+            if (activeDiscoveryIncompleteReason.empty() && !extraIncompleteReason.empty()) {
+                activeDiscoveryIncompleteReason = std::string(extraIncompleteReason);
+            }
+        }
         if (!extraResolvedDeps.empty()) {
             activeProtectedPaths.insert(
                 activeProtectedPaths.end(), extraResolvedDeps.begin(), extraResolvedDeps.end());
         }
-        return checkNamedOutputsAgainstProtected(activeProtectedPaths);
+        return checkNamedOutputsAgainstProtected(activeProtectedPaths, true);
     };
     if (!validateAllOutputTargets(inputs, {}, &activeProtectedPaths, &preDiscoveryIncomplete)) {
         return 2;
@@ -824,10 +883,18 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
 
     auto emitRenderedPayload = [&](std::string_view payload) -> bool {
         if (outputPath) {
-            // M3-B-R01: Re-verify OS physical file identity right before atomic replacement!
+            // M3-B-R01 / M3-B-R-F01: Re-verify OS physical file identity and incomplete-discovery
+            // fail-closed guard right before atomic replacement!
             if (const auto hit = core::findProtectedPathCollision(*outputPath, activeProtectedPaths)) {
                 err << "拒绝覆盖受保护文件（写前复核）：--output 目标（" << core::pathToUtf8(*outputPath)
                     << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
+                return false;
+            }
+            if (activeDiscoveryIncomplete && pathExistsOrSymlink(*outputPath)) {
+                err << "拒绝覆盖已存在文件（写前复核，依赖发现不完整，原因："
+                    << (activeDiscoveryIncompleteReason.empty() ? "unresolved_dynamic_dependency" : activeDiscoveryIncompleteReason)
+                    << "）：--output 目标（" << core::pathToUtf8(*outputPath)
+                    << "）可能为工程隐式依赖。请改用尚不存在的新文件路径、独立输出目录或标准输出。\n";
                 return false;
             }
             std::string writeErr;
@@ -979,15 +1046,18 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
     // BEFORE quality-gate grading, report rendering, or ANY protected write!
     result.completeness = analysis::reduceAnalysisCompleteness(result, optionsSnapshot);
 
-    // M3-B-R01: Merge ALL real dependencies discovered during analysis (preprocessor includes,
-    // macro-expanded includes, ROM/init files, and Yosys live/L2-hit dependencies) and re-validate
-    // ALL output targets BEFORE ANY disk write!
+    // M3-B-R01 / M3-B-R-F01: Merge ALL real dependencies discovered during analysis (preprocessor includes,
+    // macro/parameter/override/concat ROM/init files, and Yosys -E deps.d live/L2-hit dependencies) and
+    // re-validate ALL output targets (including fail-closed incomplete-discovery guard) BEFORE ANY disk write!
     {
         std::vector<std::filesystem::path> allResolvedDeps;
         allResolvedDeps.reserve(result.resolvedIncludes.size() + result.resolvedAssetFiles.size());
         for (const auto& p : result.resolvedIncludes) allResolvedDeps.push_back(p);
         for (const auto& p : result.resolvedAssetFiles) allResolvedDeps.push_back(p);
-        if (!revalidateOutputsWithExtraDeps(allResolvedDeps)) {
+        if (!revalidateOutputsWithExtraDeps(
+                allResolvedDeps,
+                result.dependencyDiscoveryIncomplete,
+                result.dependencyDiscoveryIncompleteReason)) {
             return 2;
         }
     }
@@ -1001,6 +1071,11 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         if (const auto hit = core::findProtectedPathCollision(*exportRulesetPath, activeProtectedPaths)) {
             err << "拒绝覆盖受保护文件（写前复核）：--export-ruleset 目标（" << core::pathToUtf8(*exportRulesetPath)
                 << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
+            return 2;
+        }
+        if (activeDiscoveryIncomplete && pathExistsOrSymlink(*exportRulesetPath)) {
+            err << "拒绝覆盖已存在文件（写前复核，依赖发现不完整）：--export-ruleset 目标（"
+                << core::pathToUtf8(*exportRulesetPath) << "）可能为工程隐式依赖。\n";
             return 2;
         }
         const auto prof = analysis::buildRulesetFromOptions(optionsSnapshot, optionsSnapshot.standardId);
@@ -1065,6 +1140,11 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
                 << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
             return 2;
         }
+        if (activeDiscoveryIncomplete && pathExistsOrSymlink(*writeBaselinePath)) {
+            err << "拒绝覆盖已存在文件（写前复核，依赖发现不完整）：--write-baseline 目标（"
+                << core::pathToUtf8(*writeBaselinePath) << "）可能为工程隐式依赖。\n";
+            return 2;
+        }
         std::string baselineError;
         if (!analysis::writeBaseline(result, *writeBaselinePath, baselineError)) {
             err << baselineError << '\n';
@@ -1086,6 +1166,11 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         if (const auto hit = core::findProtectedPathCollision(*exportHierarchyXmlPath, activeProtectedPaths)) {
             err << "拒绝覆盖受保护文件（写前复核）：--export-hierarchy-xml 目标（" << core::pathToUtf8(*exportHierarchyXmlPath)
                 << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
+            return 2;
+        }
+        if (activeDiscoveryIncomplete && pathExistsOrSymlink(*exportHierarchyXmlPath)) {
+            err << "拒绝覆盖已存在文件（写前复核，依赖发现不完整）：--export-hierarchy-xml 目标（"
+                << core::pathToUtf8(*exportHierarchyXmlPath) << "）可能为工程隐式依赖。\n";
             return 2;
         }
         std::string hxmlErr;

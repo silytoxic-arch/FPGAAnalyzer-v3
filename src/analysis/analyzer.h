@@ -194,6 +194,8 @@ struct AnalysisResult {
     // (populated from live analysis, preprocessor, AND Yosys L2 cache hits).
     std::vector<std::filesystem::path> resolvedAssetFiles;
     bool dependencyDiscoveryIncomplete{false};
+    std::string dependencyDiscoveryIncompleteReason;
+    bool yosysDepFileEvidenceComplete{false};
     // M3-B-R02: Rule selection configuration recorded for historical report comparability.
     bool mandatoryOnly{false};
     std::vector<std::string> disabledRules;

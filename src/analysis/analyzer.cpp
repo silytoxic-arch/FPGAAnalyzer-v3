@@ -2192,6 +2192,7 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         combined.yosysParseStatus = yosysReport.parseStatus;
         combined.yosysAnalysisStatus = yosysReport.analysisStatus;
         combined.yosysCache = yosysReport.cacheTelemetry;
+        combined.yosysDepFileEvidenceComplete = yosysReport.depFileEvidenceComplete;
         if (!yosysReport.resolvedDependencies.empty()) {
             std::set<std::string> seenAsset;
             for (const auto& existing : combined.resolvedAssetFiles) {
@@ -2205,22 +2206,33 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
             }
         }
     }
-    // M3-B-R01: Also discover direct/nested/macro-expanded Verilog includes & $readmemh/$readmemb ROM/init files
-    // even when Yosys is disabled, so write protection & FPGACACHE5 always know real dependencies.
+    // M3-B-R01 / M3-B-R-F01: Also discover direct/nested/macro-expanded Verilog includes &
+    // literal/parameter/localparam/override/concat $readmemh/$readmemb ROM/init files even when Yosys is disabled.
     {
-        std::vector<std::filesystem::path> verilogPaths;
+        bool anyReadmem = false;
+        std::vector<std::filesystem::path> allVerilogPaths;
+        std::vector<std::filesystem::path> directiveVerilogPaths;
         for (const auto& src : sources) {
-            if ((src.language() == core::HdlLanguage::Verilog ||
-                 src.language() == core::HdlLanguage::SystemVerilog) &&
-                (src.content().find('`') != std::string::npos ||
-                 src.content().find("$readmem") != std::string::npos)) {
-                verilogPaths.push_back(src.path());
+            if (src.language() == core::HdlLanguage::Verilog ||
+                src.language() == core::HdlLanguage::SystemVerilog) {
+                allVerilogPaths.push_back(src.path());
+                const bool hasRm = (src.content().find("$readmem") != std::string::npos);
+                if (hasRm) anyReadmem = true;
+                if (hasRm || src.content().find('`') != std::string::npos) {
+                    directiveVerilogPaths.push_back(src.path());
+                }
             }
         }
+        const auto& verilogPaths = anyReadmem ? allVerilogPaths : directiveVerilogPaths;
         if (!verilogPaths.empty()) {
             const auto disc = discoverVerilogDependencies(
                 verilogPaths, options_.includeDirectories, options_.defines);
-            if (disc.incomplete) combined.dependencyDiscoveryIncomplete = true;
+            if (disc.incomplete) {
+                combined.dependencyDiscoveryIncomplete = true;
+                if (combined.dependencyDiscoveryIncompleteReason.empty()) {
+                    combined.dependencyDiscoveryIncompleteReason = disc.incompleteReason;
+                }
+            }
             std::set<std::string> seenAsset;
             for (const auto& existing : combined.resolvedAssetFiles) {
                 seenAsset.insert(core::pathToGenericUtf8(existing));

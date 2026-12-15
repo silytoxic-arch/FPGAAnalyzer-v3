@@ -2248,6 +2248,7 @@ struct PreDiscoveryResult {
     std::string uncertainReason;
     std::size_t macroExpandedIncludesResolved{0};
     bool sawReadmem{false};
+    bool sawNonLiteralReadmem{false};
 };
 
 // M1-R-F01: Syntactically clean ONLY redundant `.` segments and separators WITHOUT EVER
@@ -2396,11 +2397,465 @@ bool expandObjectMacroToQuotedSpec(const std::unordered_map<std::string, Preproc
     return false;
 }
 
-// M1-R01: Macro- and conditional-aware depth-first dependency discovery.
-// Reconstructs exact Yosys 0.71+post include search order (`CWD -> includer dir -> -I dirs`)
-// for both literal AND reliably-resolved macro-expanded `` `include `` directives, recording
-// EVERY higher-priority missing candidate as a negative probe. Any unreconstructible macro
-// include or dynamic $readmem marks `uncertainDynamicDep = true` for safe conservative bypass.
+// M3-B-R-F01: General Verilog constant string expression & module parameter/override resolver
+// for `$readmemh`/`$readmemb` dependency discovery. Only invoked when a project actually contains
+// `$readmemh` or `$readmemb`, keeping zero overhead on pure-RTL workloads.
+struct PendingReadmemCall {
+    std::filesystem::path file;
+    std::string moduleName;
+    std::string argExpr;
+    std::unordered_map<std::string, PreprocMacroDef> macros;
+};
+
+struct ModuleParamSpec {
+    std::string name;
+    std::string defaultExpr;
+    bool isLocalparam{false};
+};
+
+struct ModuleInstOverride {
+    std::string parentModule;
+    std::string childModule;
+    std::string instName;
+    std::vector<std::pair<std::string, std::string>> namedOverrides;
+    std::vector<std::string> positionalOverrides;
+};
+
+struct DefparamOverride {
+    std::string parentModule;
+    std::string targetInst;
+    std::string paramName;
+    std::string expr;
+};
+
+struct ModuleParamGraph {
+    std::unordered_map<std::string, std::vector<ModuleParamSpec>> moduleParams;
+    std::vector<ModuleInstOverride> instantiations;
+    std::vector<DefparamOverride> defparams;
+    std::unordered_set<std::string> instantiatedModules;
+};
+
+std::string stripEnclosingParens(std::string_view sv) {
+    std::string cur = trimAsciiWhitespace(sv);
+    while (cur.size() >= 2 && cur.front() == '(' && cur.back() == ')') {
+        int depth = 0;
+        bool inStr = false;
+        bool wrapsWhole = true;
+        for (std::size_t k = 0; k < cur.size(); ++k) {
+            const char c = cur[k];
+            if (inStr) {
+                if (c == '\\' && k + 1 < cur.size()) { ++k; continue; }
+                if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '"') { inStr = true; continue; }
+            if (c == '(') ++depth;
+            else if (c == ')') {
+                --depth;
+                if (depth == 0 && k + 1 < cur.size()) {
+                    wrapsWhole = false;
+                    break;
+                }
+            }
+        }
+        if (!wrapsWhole) break;
+        cur = trimAsciiWhitespace(std::string_view(cur).substr(1, cur.size() - 2));
+    }
+    return cur;
+}
+
+std::vector<std::string> splitTopLevelCommas(std::string_view sv) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    int pDepth = 0, bDepth = 0, sDepth = 0;
+    bool inStr = false;
+    for (std::size_t i = 0; i < sv.size(); ++i) {
+        const char c = sv[i];
+        if (inStr) {
+            if (c == '\\' && i + 1 < sv.size()) { ++i; continue; }
+            if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') { inStr = true; continue; }
+        if (c == '(') ++pDepth;
+        else if (c == ')') { if (pDepth > 0) --pDepth; }
+        else if (c == '{') ++bDepth;
+        else if (c == '}') { if (bDepth > 0) --bDepth; }
+        else if (c == '[') ++sDepth;
+        else if (c == ']') { if (sDepth > 0) --sDepth; }
+        else if (c == ',' && pDepth == 0 && bDepth == 0 && sDepth == 0) {
+            parts.push_back(trimAsciiWhitespace(sv.substr(start, i - start)));
+            start = i + 1;
+        }
+    }
+    if (start <= sv.size()) {
+        auto tail = trimAsciiWhitespace(sv.substr(start));
+        if (!tail.empty()) parts.push_back(std::move(tail));
+    }
+    return parts;
+}
+
+std::optional<std::string> parseVerilogStringLiteral(std::string_view sv) {
+    const std::string t = trimAsciiWhitespace(sv);
+    if (t.size() < 2 || t.front() != '"' || t.back() != '"') return std::nullopt;
+    std::string out;
+    for (std::size_t i = 1; i + 1 < t.size(); ++i) {
+        if (t[i] == '\\' && i + 2 < t.size()) {
+            ++i;
+            out.push_back(t[i]);
+        } else if (t[i] == '"') {
+            return std::nullopt;
+        } else {
+            out.push_back(t[i]);
+        }
+    }
+    return out;
+}
+
+bool isPureVerilogIdent(std::string_view sv) {
+    if (sv.empty() || !isVerilogIdentStart(static_cast<unsigned char>(sv.front()))) return false;
+    for (std::size_t i = 1; i < sv.size(); ++i) {
+        if (!isVerilogIdentChar(static_cast<unsigned char>(sv[i]))) return false;
+    }
+    return true;
+}
+
+std::optional<std::string> evalVerilogStringExpr(
+    std::string_view rawExpr,
+    const std::unordered_map<std::string, std::string>& paramExprEnv,
+    const std::unordered_map<std::string, PreprocMacroDef>& macros,
+    std::unordered_set<std::string>& visiting,
+    int depth) {
+    if (depth > 16) return std::nullopt;
+    const std::string expr = stripEnclosingParens(rawExpr);
+    if (expr.empty()) return std::nullopt;
+
+    if (auto lit = parseVerilogStringLiteral(expr)) {
+        return lit;
+    }
+
+    if (expr.size() >= 2 && expr[0] == '`' && isVerilogIdentStart(static_cast<unsigned char>(expr[1]))) {
+        std::size_t k = 2;
+        while (k < expr.size() && isVerilogIdentChar(static_cast<unsigned char>(expr[k]))) ++k;
+        if (trimAsciiWhitespace(std::string_view(expr).substr(k)).empty()) {
+            const std::string mName = expr.substr(1, k - 1);
+            const std::string visitKey = "M:" + mName;
+            if (!visiting.insert(visitKey).second) return std::nullopt;
+            const auto mit = macros.find(mName);
+            std::optional<std::string> res;
+            if (mit != macros.end() && !mit->second.isFunctionLike &&
+                mit->second.body.find("``") == std::string::npos &&
+                mit->second.body.find("`\"") == std::string::npos) {
+                res = evalVerilogStringExpr(mit->second.body, paramExprEnv, macros, visiting, depth + 1);
+            }
+            visiting.erase(visitKey);
+            return res;
+        }
+    }
+
+    if (expr.size() >= 2 && expr.front() == '{' && expr.back() == '}') {
+        const std::string inner = trimAsciiWhitespace(std::string_view(expr).substr(1, expr.size() - 2));
+        if (inner.empty()) return std::nullopt;
+        const auto parts = splitTopLevelCommas(inner);
+        if (parts.empty()) return std::nullopt;
+        std::string combined;
+        for (const auto& part : parts) {
+            if (part.empty()) return std::nullopt;
+            auto val = evalVerilogStringExpr(part, paramExprEnv, macros, visiting, depth + 1);
+            if (!val) return std::nullopt;
+            combined += *val;
+        }
+        return combined;
+    }
+
+    if (isPureVerilogIdent(expr)) {
+        const auto pit = paramExprEnv.find(expr);
+        if (pit == paramExprEnv.end()) return std::nullopt;
+        const std::string visitKey = "P:" + expr;
+        if (!visiting.insert(visitKey).second) return std::nullopt;
+        auto res = evalVerilogStringExpr(pit->second, paramExprEnv, macros, visiting, depth + 1);
+        visiting.erase(visitKey);
+        return res;
+    }
+
+    return std::nullopt;
+}
+
+void parseParamDeclChunk(std::string_view declBody,
+                         bool isLocalparam,
+                         std::vector<ModuleParamSpec>& out) {
+    const auto items = splitTopLevelCommas(declBody);
+    for (const auto& item : items) {
+        int pDepth = 0, bDepth = 0, sDepth = 0;
+        bool inStr = false;
+        std::size_t eqPos = std::string::npos;
+        for (std::size_t k = 0; k < item.size(); ++k) {
+            const char c = item[k];
+            if (inStr) {
+                if (c == '\\' && k + 1 < item.size()) { ++k; continue; }
+                if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '"') { inStr = true; continue; }
+            if (c == '(') ++pDepth;
+            else if (c == ')') { if (pDepth > 0) --pDepth; }
+            else if (c == '{') ++bDepth;
+            else if (c == '}') { if (bDepth > 0) --bDepth; }
+            else if (c == '[') ++sDepth;
+            else if (c == ']') { if (sDepth > 0) --sDepth; }
+            else if (c == '=' && pDepth == 0 && bDepth == 0 && sDepth == 0) {
+                eqPos = k;
+                break;
+            }
+        }
+        if (eqPos == std::string::npos) continue;
+        const std::string lhs = trimAsciiWhitespace(std::string_view(item).substr(0, eqPos));
+        const std::string rhs = trimAsciiWhitespace(std::string_view(item).substr(eqPos + 1));
+        if (lhs.empty() || rhs.empty()) continue;
+        std::size_t end = lhs.size();
+        while (end > 0 && std::isspace(static_cast<unsigned char>(lhs[end - 1]))) --end;
+        std::size_t beg = end;
+        while (beg > 0 && isVerilogIdentChar(static_cast<unsigned char>(lhs[beg - 1]))) --beg;
+        const std::string pName = lhs.substr(beg, end - beg);
+        if (!isPureVerilogIdent(pName)) continue;
+        out.push_back(ModuleParamSpec{pName, rhs, isLocalparam});
+    }
+}
+
+void parseModuleGraphFromStripped(std::string_view text, ModuleParamGraph& graph) {
+    auto skipWs = [&](std::size_t& pos) {
+        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) ++pos;
+    };
+    auto readIdent = [&](std::size_t& pos) -> std::string {
+        skipWs(pos);
+        if (pos >= text.size() || !isVerilogIdentStart(static_cast<unsigned char>(text[pos]))) return {};
+        const std::size_t s = pos++;
+        while (pos < text.size() && isVerilogIdentChar(static_cast<unsigned char>(text[pos]))) ++pos;
+        return std::string(text.substr(s, pos - s));
+    };
+    auto readBalanced = [&](std::size_t& pos, char openC, char closeC) -> std::optional<std::string> {
+        skipWs(pos);
+        if (pos >= text.size() || text[pos] != openC) return std::nullopt;
+        const std::size_t contentStart = ++pos;
+        int depth = 1;
+        bool inStr = false;
+        while (pos < text.size() && depth > 0) {
+            const char c = text[pos];
+            if (inStr) {
+                if (c == '\\' && pos + 1 < text.size()) { pos += 2; continue; }
+                if (c == '"') inStr = false;
+                ++pos;
+                continue;
+            }
+            if (c == '"') { inStr = true; ++pos; continue; }
+            if (c == openC) ++depth;
+            else if (c == closeC) --depth;
+            ++pos;
+        }
+        if (depth != 0) return std::nullopt;
+        return std::string(text.substr(contentStart, (pos - 1) - contentStart));
+    };
+    auto readUntilSemicolon = [&](std::size_t& pos) -> std::string {
+        const std::size_t start = pos;
+        bool inStr = false;
+        while (pos < text.size()) {
+            const char c = text[pos];
+            if (inStr) {
+                if (c == '\\' && pos + 1 < text.size()) { pos += 2; continue; }
+                if (c == '"') inStr = false;
+                ++pos;
+                continue;
+            }
+            if (c == '"') { inStr = true; ++pos; continue; }
+            if (c == ';') {
+                const std::string res(text.substr(start, pos - start));
+                ++pos;
+                return res;
+            }
+            ++pos;
+        }
+        return std::string(text.substr(start));
+    };
+
+    static const std::unordered_set<std::string> kNonInstKeywords = {
+        "module", "endmodule", "parameter", "localparam", "defparam", "input", "output", "inout",
+        "wire", "reg", "logic", "integer", "real", "string", "bit", "byte", "int", "genvar",
+        "assign", "always", "always_ff", "always_comb", "always_latch", "initial", "final",
+        "if", "else", "for", "while", "repeat", "forever", "case", "casex", "casez", "endcase",
+        "begin", "end", "generate", "endgenerate", "function", "endfunction", "task", "endtask",
+        "typedef", "struct", "enum", "union", "package", "endpackage", "import", "export",
+        "interface", "endinterface", "program", "endprogram", "class", "endclass", "assert",
+        "property", "sequence", "cover", "assume", "fork", "join", "return", "break", "continue",
+        "specify", "endspecify", "primitive", "endprimitive", "and", "or", "xor", "nand", "nor",
+        "xnor", "not", "buf", "bufif0", "bufif1", "notif0", "notif1", "signed", "unsigned"
+    };
+
+    std::string curMod;
+    std::size_t i = 0;
+    bool inStr = false;
+    while (i < text.size()) {
+        const char c = text[i];
+        if (inStr) {
+            if (c == '\\' && i + 1 < text.size()) { i += 2; continue; }
+            if (c == '"') inStr = false;
+            ++i;
+            continue;
+        }
+        if (c == '"') { inStr = true; ++i; continue; }
+        if (c == '`') {
+            ++i;
+            while (i < text.size() && isVerilogIdentChar(static_cast<unsigned char>(text[i]))) ++i;
+            continue;
+        }
+        if (isVerilogIdentStart(static_cast<unsigned char>(c))) {
+            const std::size_t tokStart = i;
+            const std::string tok = readIdent(i);
+            if (tok == "module") {
+                const std::string modName = readIdent(i);
+                if (!modName.empty()) {
+                    curMod = modName;
+                    (void)graph.moduleParams[curMod];
+                    skipWs(i);
+                    if (i < text.size() && text[i] == '#') {
+                        ++i;
+                        if (auto hdr = readBalanced(i, '(', ')')) {
+                            const auto items = splitTopLevelCommas(*hdr);
+                            bool curLocal = false;
+                            for (const auto& item : items) {
+                                std::size_t p = 0;
+                                const std::string first = [&]() {
+                                    while (p < item.size() && std::isspace(static_cast<unsigned char>(item[p]))) ++p;
+                                    const std::size_t s = p;
+                                    while (p < item.size() && isVerilogIdentChar(static_cast<unsigned char>(item[p]))) ++p;
+                                    return item.substr(s, p - s);
+                                }();
+                                if (first == "localparam") curLocal = true;
+                                else if (first == "parameter") curLocal = false;
+                                parseParamDeclChunk(item, curLocal, graph.moduleParams[curMod]);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if (tok == "endmodule") {
+                curMod.clear();
+                continue;
+            }
+            if (!curMod.empty() && (tok == "parameter" || tok == "localparam")) {
+                const std::string decl = readUntilSemicolon(i);
+                parseParamDeclChunk(decl, tok == "localparam", graph.moduleParams[curMod]);
+                continue;
+            }
+            if (!curMod.empty() && tok == "defparam") {
+                const std::string decl = readUntilSemicolon(i);
+                const auto items = splitTopLevelCommas(decl);
+                for (const auto& item : items) {
+                    const auto eqPos = item.find('=');
+                    if (eqPos == std::string::npos) continue;
+                    const std::string lhs = trimAsciiWhitespace(std::string_view(item).substr(0, eqPos));
+                    const std::string rhs = trimAsciiWhitespace(std::string_view(item).substr(eqPos + 1));
+                    const auto dotPos = lhs.rfind('.');
+                    if (dotPos != std::string::npos && dotPos > 0 && dotPos + 1 < lhs.size()) {
+                        const std::string inst = trimAsciiWhitespace(std::string_view(lhs).substr(0, dotPos));
+                        const std::string pName = trimAsciiWhitespace(std::string_view(lhs).substr(dotPos + 1));
+                        if (!inst.empty() && isPureVerilogIdent(pName) && !rhs.empty()) {
+                            graph.defparams.push_back(DefparamOverride{curMod, inst, pName, rhs});
+                        }
+                    }
+                }
+                continue;
+            }
+            if (!curMod.empty() && !kNonInstKeywords.contains(tok)) {
+                bool precededByMemberOp = false;
+                if (tokStart > 0) {
+                    std::size_t back = tokStart;
+                    while (back > 0 && std::isspace(static_cast<unsigned char>(text[back - 1]))) --back;
+                    if (back > 0 && (text[back - 1] == '.' || text[back - 1] == ':' || text[back - 1] == '$')) {
+                        precededByMemberOp = true;
+                    }
+                }
+                if (!precededByMemberOp) {
+                    std::size_t probe = i;
+                    skipWs(probe);
+                    if (probe < text.size() && text[probe] == '#') {
+                        ++probe;
+                        if (auto paramArgs = readBalanced(probe, '(', ')')) {
+                            const std::string instName = readIdent(probe);
+                            skipWs(probe);
+                            if (!instName.empty() && !kNonInstKeywords.contains(instName) &&
+                                probe < text.size() && text[probe] == '(') {
+                                ModuleInstOverride ov;
+                                ov.parentModule = curMod;
+                                ov.childModule = tok;
+                                ov.instName = instName;
+                                for (const auto& arg : splitTopLevelCommas(*paramArgs)) {
+                                    if (arg.empty()) continue;
+                                    if (arg[0] == '.') {
+                                        std::size_t ap = 1;
+                                        while (ap < arg.size() && std::isspace(static_cast<unsigned char>(arg[ap]))) ++ap;
+                                        const std::size_t ns = ap;
+                                        while (ap < arg.size() && isVerilogIdentChar(static_cast<unsigned char>(arg[ap]))) ++ap;
+                                        const std::string pName = arg.substr(ns, ap - ns);
+                                        while (ap < arg.size() && std::isspace(static_cast<unsigned char>(arg[ap]))) ++ap;
+                                        if (!pName.empty() && ap < arg.size() && arg[ap] == '(') {
+                                            std::size_t vs = ++ap;
+                                            int pd = 1;
+                                            bool ins = false;
+                                            while (ap < arg.size() && pd > 0) {
+                                                if (ins) {
+                                                    if (arg[ap] == '\\' && ap + 1 < arg.size()) { ap += 2; continue; }
+                                                    if (arg[ap] == '"') ins = false;
+                                                    ++ap;
+                                                    continue;
+                                                }
+                                                if (arg[ap] == '"') { ins = true; ++ap; continue; }
+                                                if (arg[ap] == '(') ++pd;
+                                                else if (arg[ap] == ')') --pd;
+                                                ++ap;
+                                            }
+                                            if (pd == 0) {
+                                                ov.namedOverrides.emplace_back(
+                                                    pName, trimAsciiWhitespace(std::string_view(arg).substr(vs, (ap - 1) - vs)));
+                                            }
+                                        }
+                                    } else {
+                                        ov.positionalOverrides.push_back(arg);
+                                    }
+                                }
+                                graph.instantiatedModules.insert(tok);
+                                graph.instantiations.push_back(std::move(ov));
+                                i = probe;
+                                continue;
+                            }
+                        }
+                    } else if (probe < text.size() && isVerilogIdentStart(static_cast<unsigned char>(text[probe]))) {
+                        const std::string instName = readIdent(probe);
+                        skipWs(probe);
+                        if (!instName.empty() && !kNonInstKeywords.contains(instName) &&
+                            probe < text.size() && text[probe] == '(') {
+                            ModuleInstOverride ov;
+                            ov.parentModule = curMod;
+                            ov.childModule = tok;
+                            ov.instName = instName;
+                            graph.instantiatedModules.insert(tok);
+                            graph.instantiations.push_back(std::move(ov));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        ++i;
+    }
+}
+
+// M1-R01 / M3-B-R-F01: Macro-, conditional-, parameter-, override-, and concatenation-aware
+// depth-first dependency discovery. Reconstructs exact Yosys include search order
+// (`CWD -> includer dir -> -I dirs`) and resolves literal, macro, parameter, localparam,
+// instance-override, defparam, and string-concatenation `$readmemh`/`$readmemb` paths.
+// Never aborts scanning other files on one uncertain expression; marks `uncertainDynamicDep = true`
+// so both L2 cache bypass and fail-closed write protection engage reliably.
 PreDiscoveryResult discoverPreSynthesisDependencies(
     const std::vector<std::filesystem::path>& verilogFiles,
     const std::vector<std::filesystem::path>& includeDirs,
@@ -2413,9 +2868,11 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
     constexpr std::size_t kMaxScanFiles = 4096;
     constexpr std::size_t kMaxIncludeDepth = 64;
 
+    std::vector<PendingReadmemCall> pendingReadmems;
+    std::vector<std::string> scannedStrippedSources;
+
     auto initMacroTable = [&]() {
         std::unordered_map<std::string, PreprocMacroDef> macros;
-        // Built-in Yosys synthesis macros (verified in yosys_preproc.cpp & frontend_preprocessor.cpp)
         macros["YOSYS"] = PreprocMacroDef{false, "1"};
         macros["SYNTHESIS"] = PreprocMacroDef{false, "1"};
         for (const auto& def : defines) {
@@ -2429,6 +2886,34 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         return macros;
     };
 
+    auto recordResolvedRomPath = [&](const std::string& romSpec) {
+        if (romSpec.empty()) {
+            res.uncertainDynamicDep = true;
+            if (res.uncertainReason.empty()) res.uncertainReason = "empty_readmem_path";
+            return;
+        }
+        const auto romRel = core::pathFromUtf8(romSpec);
+        const auto romPath = joinPreservingSymlinkDotDot(cwd, romRel);
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(romPath, ec) && !ec) {
+            addUniqueDep(res, seenRaw, romPath);
+        } else {
+            std::error_code lsec;
+            const auto lst = std::filesystem::symlink_status(romPath, lsec);
+            const bool cleanlyAbsent =
+                (lst.type() == std::filesystem::file_type::not_found) &&
+                (!lsec || lsec == std::errc::no_such_file_or_directory);
+            if (!cleanlyAbsent) {
+                res.uncertainDynamicDep = true;
+                if (res.uncertainReason.empty()) {
+                    res.uncertainReason = "unverifiable_readmem_candidate:" + core::pathToUtf8(romPath);
+                }
+                return;
+            }
+            addUniqueNegProbe(res, seenNeg, romPath);
+        }
+    };
+
     std::function<void(const std::filesystem::path&,
                        std::unordered_map<std::string, PreprocMacroDef>&,
                        std::size_t)> scanFileDepthFirst;
@@ -2436,15 +2921,14 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
     scanFileDepthFirst = [&](const std::filesystem::path& curFile,
                              std::unordered_map<std::string, PreprocMacroDef>& macros,
                              std::size_t depth) {
-        if (res.uncertainDynamicDep) return;
         if (depth > kMaxIncludeDepth) {
             res.uncertainDynamicDep = true;
-            res.uncertainReason = "include_depth_limit_exceeded";
+            if (res.uncertainReason.empty()) res.uncertainReason = "include_depth_limit_exceeded";
             return;
         }
         if (scannedFilesCount >= kMaxScanFiles) {
             res.uncertainDynamicDep = true;
-            res.uncertainReason = "dep_scan_file_limit_exceeded";
+            if (res.uncertainReason.empty()) res.uncertainReason = "dep_scan_file_limit_exceeded";
             return;
         }
         ++scannedFilesCount;
@@ -2455,11 +2939,22 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         std::ostringstream ss;
         ss << ifs.rdbuf();
         const std::string rawText = ss.str();
-        // Fast path: without backtick (`) or $readmem, no `define/`include/`ifdef/$readmem can exist.
         if (rawText.find('`') == std::string::npos && rawText.find("$readmem") == std::string::npos) {
+            if (rawText.find("#(") != std::string::npos ||
+                rawText.find("defparam") != std::string::npos ||
+                rawText.find("parameter") != std::string::npos) {
+                scannedStrippedSources.push_back(stripVerilogCommentsPreservingStrings(rawText));
+            }
             return;
         }
         const std::string stripped = stripVerilogCommentsPreservingStrings(rawText);
+        if (stripped.find("$readmem") != std::string::npos ||
+            stripped.find("#(") != std::string::npos ||
+            stripped.find("defparam") != std::string::npos ||
+            stripped.find("parameter") != std::string::npos ||
+            stripped.find("localparam") != std::string::npos) {
+            scannedStrippedSources.push_back(stripped);
+        }
         const auto curDir = curFile.parent_path();
 
         std::vector<PreprocCondFrame> condStack;
@@ -2478,9 +2973,6 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
             if (incRel.is_absolute()) {
                 appendUniqueCand(cleanDotSegmentsOnly(incRel));
             } else {
-                // Verified Yosys 0.71+post search order: CWD -> includer dir -> -I dirs in order.
-                // M1-R-F01: NEVER call lexically_normal() here — collapsing `alias/..` lexically
-                // disagrees with real OS/Yosys symlink resolution!
                 appendUniqueCand(joinPreservingSymlinkDotDot(cwd, incRel));
                 if (!curDir.empty()) {
                     appendUniqueCand(joinPreservingSymlinkDotDot(curDir, incRel));
@@ -2491,13 +2983,11 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                 }
             }
 
-            bool found = false;
             for (const auto& cand : candidates) {
                 std::error_code ec;
                 const auto st = std::filesystem::status(cand, ec);
                 if (!ec && std::filesystem::is_regular_file(st)) {
                     scanFileDepthFirst(cand, macros, depth + 1);
-                    found = true;
                     break;
                 }
                 std::error_code lsec;
@@ -2507,18 +2997,19 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                     (!lsec || lsec == std::errc::no_such_file_or_directory);
                 if (!cleanlyAbsent) {
                     res.uncertainDynamicDep = true;
-                    res.uncertainReason = "unverifiable_include_candidate:" + core::pathToUtf8(cand);
+                    if (res.uncertainReason.empty()) {
+                        res.uncertainReason = "unverifiable_include_candidate:" + core::pathToUtf8(cand);
+                    }
                     break;
                 }
                 addUniqueNegProbe(res, seenNeg, cand);
             }
-            (void)found;
         };
 
-        // Scan stripped source in exact order, tracking string literals, preprocessor directives, and $readmem
+        std::string curModuleName;
         bool inStr = false;
         std::size_t i = 0;
-        while (i < stripped.size() && !res.uncertainDynamicDep) {
+        while (i < stripped.size()) {
             const char c = stripped[i];
             if (inStr) {
                 if (c == '\\' && i + 1 < stripped.size()) {
@@ -2533,6 +3024,27 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                 inStr = true;
                 ++i;
                 continue;
+            }
+
+            if (isActive() && isVerilogIdentStart(static_cast<unsigned char>(c)) &&
+                (i == 0 || !isVerilogIdentChar(static_cast<unsigned char>(stripped[i - 1])))) {
+                if (stripped.compare(i, 6, "module") == 0 &&
+                    (i + 6 >= stripped.size() || !isVerilogIdentChar(static_cast<unsigned char>(stripped[i + 6])))) {
+                    std::size_t p = i + 6;
+                    while (p < stripped.size() && std::isspace(static_cast<unsigned char>(stripped[p]))) ++p;
+                    if (p < stripped.size() && isVerilogIdentStart(static_cast<unsigned char>(stripped[p]))) {
+                        const std::size_t ms = p++;
+                        while (p < stripped.size() && isVerilogIdentChar(static_cast<unsigned char>(stripped[p]))) ++p;
+                        curModuleName = stripped.substr(ms, p - ms);
+                        i = p;
+                        continue;
+                    }
+                } else if (stripped.compare(i, 9, "endmodule") == 0 &&
+                           (i + 9 >= stripped.size() || !isVerilogIdentChar(static_cast<unsigned char>(stripped[i + 9])))) {
+                    curModuleName.clear();
+                    i += 9;
+                    continue;
+                }
             }
 
             if (c == '`' && i + 1 < stripped.size() && isVerilogIdentStart(static_cast<unsigned char>(stripped[i + 1]))) {
@@ -2570,16 +3082,16 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                     const std::string sym = readNextIdent(p);
                     if (condStack.empty() || condStack.back().sawElse) {
                         res.uncertainDynamicDep = true;
-                        res.uncertainReason = "unbalanced_elsif_directive";
-                        break;
-                    }
-                    auto& top = condStack.back();
-                    const bool defined = !sym.empty() && (macros.find(sym) != macros.end());
-                    if (top.parentActive && !top.branchTaken && defined) {
-                        top.thisActive = true;
-                        top.branchTaken = true;
+                        if (res.uncertainReason.empty()) res.uncertainReason = "unbalanced_elsif_directive";
                     } else {
-                        top.thisActive = false;
+                        auto& top = condStack.back();
+                        const bool defined = !sym.empty() && (macros.find(sym) != macros.end());
+                        if (top.parentActive && !top.branchTaken && defined) {
+                            top.thisActive = true;
+                            top.branchTaken = true;
+                        } else {
+                            top.thisActive = false;
+                        }
                     }
                     i = p;
                     continue;
@@ -2587,23 +3099,23 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                 if (dirName == "else") {
                     if (condStack.empty() || condStack.back().sawElse) {
                         res.uncertainDynamicDep = true;
-                        res.uncertainReason = "unbalanced_else_directive";
-                        break;
+                        if (res.uncertainReason.empty()) res.uncertainReason = "unbalanced_else_directive";
+                    } else {
+                        auto& top = condStack.back();
+                        top.sawElse = true;
+                        top.thisActive = top.parentActive && !top.branchTaken;
+                        top.branchTaken = true;
                     }
-                    auto& top = condStack.back();
-                    top.sawElse = true;
-                    top.thisActive = top.parentActive && !top.branchTaken;
-                    top.branchTaken = true;
                     i = idEnd;
                     continue;
                 }
                 if (dirName == "endif") {
                     if (condStack.empty()) {
                         res.uncertainDynamicDep = true;
-                        res.uncertainReason = "unbalanced_endif_directive";
-                        break;
+                        if (res.uncertainReason.empty()) res.uncertainReason = "unbalanced_endif_directive";
+                    } else {
+                        condStack.pop_back();
                     }
-                    condStack.pop_back();
                     i = idEnd;
                     continue;
                 }
@@ -2617,7 +3129,6 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                     std::size_t p = idEnd;
                     const std::string mName = readNextIdent(p);
                     const bool isFunc = (p < stripped.size() && stripped[p] == '(');
-                    // Read macro body up to unescaped newline
                     std::string body;
                     while (p < stripped.size()) {
                         if (stripped[p] == '\\' && p + 1 < stripped.size() && stripped[p + 1] == '\n') {
@@ -2663,8 +3174,9 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                     while (j < stripped.size() && (stripped[j] == ' ' || stripped[j] == '\t')) ++j;
                     if (j >= stripped.size()) {
                         res.uncertainDynamicDep = true;
-                        res.uncertainReason = "include_missing_argument";
-                        break;
+                        if (res.uncertainReason.empty()) res.uncertainReason = "include_missing_argument";
+                        i = j;
+                        continue;
                     }
                     const char openCh = stripped[j];
                     if (openCh == '"' || openCh == '<') {
@@ -2672,15 +3184,16 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                         const std::size_t closePos = stripped.find(closeCh, j + 1);
                         if (closePos == std::string::npos) {
                             res.uncertainDynamicDep = true;
-                            res.uncertainReason = "include_unterminated_literal";
-                            break;
+                            if (res.uncertainReason.empty()) res.uncertainReason = "include_unterminated_literal";
+                            i = j + 1;
+                            continue;
                         }
                         const std::string incSpec = stripped.substr(j + 1, closePos - (j + 1));
                         i = closePos + 1;
                         if (incSpec.empty()) {
                             res.uncertainDynamicDep = true;
-                            res.uncertainReason = "include_empty_literal";
-                            break;
+                            if (res.uncertainReason.empty()) res.uncertainReason = "include_empty_literal";
+                            continue;
                         }
                         resolveAndRecurseInclude(incSpec);
                         continue;
@@ -2691,20 +3204,21 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                             ++mEnd;
                         }
                         const std::string macroName = stripped.substr(j + 1, mEnd - (j + 1));
-                        // If immediately followed by '(' -> function-like macro call -> conservative bypass
                         std::size_t afterM = mEnd;
                         while (afterM < stripped.size() && (stripped[afterM] == ' ' || stripped[afterM] == '\t')) ++afterM;
                         if (afterM < stripped.size() && stripped[afterM] == '(') {
                             res.uncertainDynamicDep = true;
-                            res.uncertainReason = "macro_include_function_like_call:" + macroName;
-                            break;
+                            if (res.uncertainReason.empty()) res.uncertainReason = "macro_include_function_like_call:" + macroName;
+                            i = afterM;
+                            continue;
                         }
                         std::string expandedSpec;
                         std::string failReason;
                         if (!expandObjectMacroToQuotedSpec(macros, macroName, expandedSpec, failReason)) {
                             res.uncertainDynamicDep = true;
-                            res.uncertainReason = failReason;
-                            break;
+                            if (res.uncertainReason.empty()) res.uncertainReason = failReason;
+                            i = mEnd;
+                            continue;
                         }
                         ++res.macroExpandedIncludesResolved;
                         i = mEnd;
@@ -2712,25 +3226,25 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                         continue;
                     } else {
                         res.uncertainDynamicDep = true;
-                        res.uncertainReason = "include_unreconstructible_syntax";
-                        break;
+                        if (res.uncertainReason.empty()) res.uncertainReason = "include_unreconstructible_syntax";
+                        i = j;
+                        continue;
                     }
                 }
 
-                // Other macro invocation: if its body itself contains `include or $readmem, mark uncertain!
                 const auto mit = macros.find(std::string(dirName));
                 if (mit != macros.end() &&
                     (mit->second.body.find("`include") != std::string::npos ||
                      mit->second.body.find("$readmem") != std::string::npos)) {
                     res.uncertainDynamicDep = true;
-                    res.uncertainReason = "macro_body_contains_include_or_readmem:" + std::string(dirName);
-                    break;
+                    if (res.uncertainReason.empty()) {
+                        res.uncertainReason = "macro_body_contains_include_or_readmem:" + std::string(dirName);
+                    }
                 }
                 i = idEnd;
                 continue;
             }
 
-            // Scan $readmemh / $readmemb in active branches
             if (isActive() && c == '$') {
                 std::size_t tokLen = 0;
                 if (stripped.compare(i, 9, "$readmemh") == 0) tokLen = 9;
@@ -2743,102 +3257,200 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                     while (j < stripped.size() && std::isspace(static_cast<unsigned char>(stripped[j]))) ++j;
                     if (j < stripped.size() && stripped[j] == '(') {
                         ++j;
-                        while (j < stripped.size() && std::isspace(static_cast<unsigned char>(stripped[j]))) ++j;
-                        if (j < stripped.size() && stripped[j] == '"') {
-                            std::string romSpec;
-                            ++j;
-                            bool closed = false;
-                            while (j < stripped.size()) {
-                                if (stripped[j] == '\\' && j + 1 < stripped.size()) {
-                                    romSpec.push_back(stripped[++j]);
-                                } else if (stripped[j] == '"') {
-                                    closed = true;
-                                    break;
-                                } else {
-                                    romSpec.push_back(stripped[j]);
-                                }
+                        const std::size_t argStart = j;
+                        int pDepth = 0, bDepth = 0, sDepth = 0;
+                        bool argInStr = false;
+                        while (j < stripped.size()) {
+                            const char ac = stripped[j];
+                            if (argInStr) {
+                                if (ac == '\\' && j + 1 < stripped.size()) { j += 2; continue; }
+                                if (ac == '"') argInStr = false;
                                 ++j;
-                            }
-                            i = (j < stripped.size()) ? (j + 1) : j;
-                            if (!closed || romSpec.empty()) {
-                                res.uncertainDynamicDep = true;
-                                res.uncertainReason = "unparseable_readmem_literal";
-                                break;
-                            }
-                            const auto romRel = core::pathFromUtf8(romSpec);
-                            const auto romPath = joinPreservingSymlinkDotDot(cwd, romRel);
-                            std::error_code ec;
-                            if (std::filesystem::is_regular_file(romPath, ec) && !ec) {
-                                addUniqueDep(res, seenRaw, romPath);
-                            } else {
-                                std::error_code lsec;
-                                const auto lst = std::filesystem::symlink_status(romPath, lsec);
-                                const bool cleanlyAbsent =
-                                    (lst.type() == std::filesystem::file_type::not_found) &&
-                                    (!lsec || lsec == std::errc::no_such_file_or_directory);
-                                if (!cleanlyAbsent) {
-                                    res.uncertainDynamicDep = true;
-                                    res.uncertainReason = "unverifiable_readmem_candidate:" + core::pathToUtf8(romPath);
-                                    break;
-                                }
-                                addUniqueNegProbe(res, seenNeg, romPath);
-                            }
-                            continue;
-                        } else if (j < stripped.size() && stripped[j] == '`' && j + 1 < stripped.size() &&
-                                   isVerilogIdentStart(static_cast<unsigned char>(stripped[j + 1]))) {
-                            std::size_t mEnd = j + 2;
-                            while (mEnd < stripped.size() && isVerilogIdentChar(static_cast<unsigned char>(stripped[mEnd]))) {
-                                ++mEnd;
-                            }
-                            const std::string macroName = stripped.substr(j + 1, mEnd - (j + 1));
-                            std::string expandedRom;
-                            std::string failReason;
-                            if (expandObjectMacroToQuotedSpec(macros, macroName, expandedRom, failReason)) {
-                                const auto romRel = core::pathFromUtf8(expandedRom);
-                                const auto romPath = joinPreservingSymlinkDotDot(cwd, romRel);
-                                std::error_code ec;
-                                if (std::filesystem::is_regular_file(romPath, ec) && !ec) {
-                                    addUniqueDep(res, seenRaw, romPath);
-                                } else {
-                                    std::error_code lsec;
-                                    const auto lst = std::filesystem::symlink_status(romPath, lsec);
-                                    const bool cleanlyAbsent =
-                                        (lst.type() == std::filesystem::file_type::not_found) &&
-                                        (!lsec || lsec == std::errc::no_such_file_or_directory);
-                                    if (!cleanlyAbsent) {
-                                        res.uncertainDynamicDep = true;
-                                        res.uncertainReason = "unverifiable_readmem_candidate:" + core::pathToUtf8(romPath);
-                                        break;
-                                    }
-                                    addUniqueNegProbe(res, seenNeg, romPath);
-                                }
-                                i = mEnd;
                                 continue;
                             }
-                            res.uncertainDynamicDep = true;
-                            res.uncertainReason = "dynamic_readmem_macro:" + failReason;
-                            break;
-                        } else {
-                            res.uncertainDynamicDep = true;
-                            res.uncertainReason = "dynamic_readmem_argument";
-                            break;
+                            if (ac == '"') { argInStr = true; ++j; continue; }
+                            if (ac == '(') ++pDepth;
+                            else if (ac == ')') {
+                                if (pDepth == 0 && bDepth == 0 && sDepth == 0) break;
+                                if (pDepth > 0) --pDepth;
+                            } else if (ac == '{') ++bDepth;
+                            else if (ac == '}') { if (bDepth > 0) --bDepth; }
+                            else if (ac == '[') ++sDepth;
+                            else if (ac == ']') { if (sDepth > 0) --sDepth; }
+                            else if (ac == ',' && pDepth == 0 && bDepth == 0 && sDepth == 0) {
+                                break;
+                            }
+                            ++j;
                         }
+                        const std::string argExpr = trimAsciiWhitespace(
+                            std::string_view(stripped).substr(argStart, j - argStart));
+                        i = j;
+                        if (argExpr.empty()) {
+                            res.uncertainDynamicDep = true;
+                            if (res.uncertainReason.empty()) res.uncertainReason = "empty_readmem_argument";
+                            continue;
+                        }
+                        if (auto lit = parseVerilogStringLiteral(argExpr)) {
+                            recordResolvedRomPath(*lit);
+                        } else {
+                            res.sawNonLiteralReadmem = true;
+                            pendingReadmems.push_back(PendingReadmemCall{curFile, curModuleName, argExpr, macros});
+                        }
+                        continue;
                     }
                 }
             }
             ++i;
         }
-        if (!res.uncertainDynamicDep && !condStack.empty()) {
+        if (!condStack.empty()) {
             res.uncertainDynamicDep = true;
-            res.uncertainReason = "unclosed_conditional_directive";
+            if (res.uncertainReason.empty()) res.uncertainReason = "unclosed_conditional_directive";
         }
     };
 
     for (const auto& vf : verilogFiles) {
-        if (res.uncertainDynamicDep) break;
         const auto resolvedVf = joinPreservingSymlinkDotDot(cwd, vf);
         auto macros = initMacroTable();
         scanFileDepthFirst(resolvedVf, macros, 0);
+    }
+
+    if (!pendingReadmems.empty()) {
+        ModuleParamGraph graph;
+        for (const auto& srcText : scannedStrippedSources) {
+            parseModuleGraphFromStripped(srcText, graph);
+        }
+
+        std::map<std::pair<std::string, std::string>, std::vector<std::pair<std::string, std::string>>> defparamByInst;
+        for (const auto& dp : graph.defparams) {
+            defparamByInst[{dp.parentModule, dp.targetInst}].emplace_back(dp.paramName, dp.expr);
+        }
+
+        using ParamEnv = std::unordered_map<std::string, std::string>;
+        std::unordered_map<std::string, std::vector<ParamEnv>> moduleEnvs;
+        std::unordered_map<std::string, std::vector<ModuleInstOverride>> instsByParent;
+        for (const auto& inst : graph.instantiations) {
+            instsByParent[inst.parentModule].push_back(inst);
+        }
+
+        auto makeDefaultEnv = [&](const std::string& modName) -> ParamEnv {
+            ParamEnv env;
+            if (const auto it = graph.moduleParams.find(modName); it != graph.moduleParams.end()) {
+                for (const auto& spec : it->second) {
+                    env[spec.name] = spec.defaultExpr;
+                }
+            }
+            return env;
+        };
+
+        auto envFingerprint = [](const ParamEnv& env) -> std::string {
+            std::vector<std::pair<std::string, std::string>> sorted(env.begin(), env.end());
+            std::sort(sorted.begin(), sorted.end());
+            std::string fp;
+            for (const auto& [k, v] : sorted) {
+                fp += k;
+                fp.push_back('=');
+                fp += v;
+                fp.push_back('\x1f');
+            }
+            return fp;
+        };
+
+        std::unordered_map<std::string, std::unordered_set<std::string>> seenEnvFps;
+        auto addEnv = [&](const std::string& modName, ParamEnv env) -> bool {
+            const auto fp = envFingerprint(env);
+            if (seenEnvFps[modName].insert(fp).second) {
+                moduleEnvs[modName].push_back(std::move(env));
+                return true;
+            }
+            return false;
+        };
+
+        const auto baseMacros = initMacroTable();
+        auto resolveInParent = [&](const std::string& expr, const ParamEnv& parentEnv) -> std::string {
+            std::unordered_set<std::string> vis;
+            if (auto v = evalVerilogStringExpr(expr, parentEnv, baseMacros, vis, 0)) {
+                std::string quoted = "\"";
+                for (char ch : *v) {
+                    if (ch == '\\' || ch == '"') quoted.push_back('\\');
+                    quoted.push_back(ch);
+                }
+                quoted.push_back('"');
+                return quoted;
+            }
+            return expr;
+        };
+
+        std::vector<std::pair<std::string, ParamEnv>> queue;
+        for (const auto& [modName, _] : graph.moduleParams) {
+            if (!graph.instantiatedModules.contains(modName)) {
+                auto env = makeDefaultEnv(modName);
+                if (addEnv(modName, env)) {
+                    queue.emplace_back(modName, std::move(env));
+                }
+            }
+        }
+        if (queue.empty()) {
+            for (const auto& [modName, _] : graph.moduleParams) {
+                auto env = makeDefaultEnv(modName);
+                if (addEnv(modName, env)) {
+                    queue.emplace_back(modName, std::move(env));
+                }
+            }
+        }
+
+        std::size_t qIdx = 0;
+        constexpr std::size_t kMaxEnvStates = 256;
+        while (qIdx < queue.size() && qIdx < kMaxEnvStates) {
+            const auto [parentMod, parentEnv] = queue[qIdx++];
+            const auto iit = instsByParent.find(parentMod);
+            if (iit == instsByParent.end()) continue;
+            for (const auto& inst : iit->second) {
+                if (!graph.moduleParams.contains(inst.childModule)) continue;
+                ParamEnv childEnv = makeDefaultEnv(inst.childModule);
+                const auto& childSpecs = graph.moduleParams[inst.childModule];
+                if (!inst.positionalOverrides.empty()) {
+                    std::size_t posIdx = 0;
+                    for (const auto& spec : childSpecs) {
+                        if (spec.isLocalparam) continue;
+                        if (posIdx >= inst.positionalOverrides.size()) break;
+                        childEnv[spec.name] = resolveInParent(inst.positionalOverrides[posIdx++], parentEnv);
+                    }
+                }
+                for (const auto& [pName, pExpr] : inst.namedOverrides) {
+                    childEnv[pName] = resolveInParent(pExpr, parentEnv);
+                }
+                if (const auto dpit = defparamByInst.find({parentMod, inst.instName});
+                    dpit != defparamByInst.end()) {
+                    for (const auto& [pName, pExpr] : dpit->second) {
+                        childEnv[pName] = resolveInParent(pExpr, parentEnv);
+                    }
+                }
+                if (addEnv(inst.childModule, childEnv)) {
+                    queue.emplace_back(inst.childModule, std::move(childEnv));
+                }
+            }
+        }
+
+        for (const auto& call : pendingReadmems) {
+            std::vector<ParamEnv> envs;
+            if (!call.moduleName.empty() && moduleEnvs.contains(call.moduleName)) {
+                envs = moduleEnvs[call.moduleName];
+            } else {
+                envs.push_back(ParamEnv{});
+            }
+            for (const auto& env : envs) {
+                std::unordered_set<std::string> vis;
+                const auto resolved = evalVerilogStringExpr(call.argExpr, env, call.macros, vis, 0);
+                if (!resolved || resolved->empty()) {
+                    res.uncertainDynamicDep = true;
+                    if (res.uncertainReason.empty()) {
+                        res.uncertainReason = "dynamic_readmem_argument:" + call.argExpr;
+                    }
+                } else {
+                    recordResolvedRomPath(*resolved);
+                }
+            }
+        }
     }
     return res;
 }
@@ -3175,7 +3787,7 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
 
     // M1-01: Legacy in-process L1 netlist cache stays permanently bypassed.
     // Persistent L2 cache is explicit opt-in (`options.yosysCacheDir` set && `!options.disableYosysCache`).
-    bool l2Active = false;
+    [[maybe_unused]] bool l2Active = false;
     YosysCacheTelemetry cacheTel = report.cacheTelemetry;
 
 #if !defined(FPGA_HAS_RUST_KERNEL)
@@ -3453,10 +4065,12 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
                                 const auto tPreDep = Clock::now();
                                 preDisc = discoverPreSynthesisDependencies(
                                     verilogFiles, options.includeDirectories, options.defines, realCwd);
-                                if (preDisc.uncertainDynamicDep) {
+                                if (preDisc.uncertainDynamicDep || preDisc.sawNonLiteralReadmem) {
                                     l2Active = false;
                                     cacheTel.outcome = "bypassed";
-                                    cacheTel.reason = preDisc.uncertainReason;
+                                    cacheTel.reason = preDisc.uncertainDynamicDep
+                                        ? preDisc.uncertainReason
+                                        : "dynamic_readmem_non_literal";
                                     keyLock.reset();
                                 } else {
                                     bool snapOk = true;
@@ -3564,14 +4178,12 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
     std::string execErr;
     bool timedOut = false;
     bool cancelled = false;
-    bool usedDepE = false;
-    std::vector<std::string> yosysArgs;
-    if (l2Active) {
-        usedDepE = true;
-        yosysArgs = {"-q", "-E", core::pathToUtf8(depsPath), "-c", core::pathToUtf8(tclScriptPath)};
-    } else {
-        yosysArgs = {"-q", "-c", core::pathToUtf8(tclScriptPath)};
-    }
+    // M3-B-R-F01: ALWAYS pass -E <deps.d> AFTER -c <script> on BOTH Rust ON and OFF
+    // (preserving `$1=-q $2=-c $3=<script>` argv order for existing wrappers) so Yosys reports
+    // the EXACT ground-truth runtime list of Verilog sources, headers, and $readmemh/$readmemb ROMs!
+    bool usedDepE = true;
+    std::vector<std::string> yosysArgs = {
+        "-q", "-c", core::pathToUtf8(tclScriptPath), "-E", core::pathToUtf8(depsPath)};
     // M3-B Decision 1: Primary and fallback executions share ONE monotonic clock budget;
     // timeout or cancellation forbids retry!
     std::optional<Clock::time_point> sharedDeadline;
@@ -3588,7 +4200,7 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
 
     // Safe fallback if Yosys binary was built without Tcl (-c): ONLY allow verified plain-ASCII args;
     // NEVER retry after timeout or cancellation, and share the exact same monotonic deadline!
-    bool fellBackNoTcl = false;
+    [[maybe_unused]] bool fellBackNoTcl = false;
     if (!timedOut && !cancelled && launched && rc != 0 && logIndicatesNoTclSupport(logPath)) {
         fellBackNoTcl = true;
         bool allSafeNoTcl = isStrictlySafeNoTclToken(core::pathToGenericUtf8(jsonPath));
@@ -3630,12 +4242,12 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         std::string fbWriteErr;
         if (writePrivateFile0600(ysFallbackPath, ys.str(), fbWriteErr)) {
             const auto tFbStart = Clock::now();
-            if (runProcessNoShell(*exe, {"-q", "-s", core::pathToUtf8(ysFallbackPath)}, logPath, rc, execErr,
-                                  sharedDeadline, options.cancelToken, &timedOut, &cancelled)) {
+            if (runProcessNoShell(*exe, {"-q", "-s", core::pathToUtf8(ysFallbackPath), "-E", core::pathToUtf8(depsPath)},
+                                  logPath, rc, execErr, sharedDeadline, options.cancelToken, &timedOut, &cancelled)) {
                 cacheTel.synthesisSpawns += 1;
             }
             processMs += elapsedMs(tFbStart, Clock::now());
-            usedDepE = false;
+            usedDepE = true;
         }
     }
 
@@ -3658,13 +4270,19 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
     }
     const double readJsonMs = elapsedMs(tReadStart, Clock::now());
 
-#if defined(FPGA_HAS_RUST_KERNEL)
     std::vector<std::filesystem::path> eDeps;
     bool depEParsed = false;
-    if (!timedOut && !cancelled && l2Active && usedDepE && launched && rc == 0 && !jsonText.empty()) {
-        depEParsed = parseYosysMakefileDeps(depsPath, realCwd, tempDir.path(), eDeps);
-    }
+    if (!timedOut && !cancelled && usedDepE && launched && rc == 0 && !jsonText.empty()) {
+        std::filesystem::path effCwdForDepE;
+#if defined(FPGA_HAS_RUST_KERNEL)
+        effCwdForDepE = realCwd;
 #endif
+        if (effCwdForDepE.empty()) {
+            std::error_code cwdEc;
+            effCwdForDepE = std::filesystem::current_path(cwdEc);
+        }
+        depEParsed = parseYosysMakefileDeps(depsPath, effCwdForDepE, tempDir.path(), eDeps);
+    }
 
     std::string yosysErrDetail;
     if (cancelled || timedOut || !launched) {
@@ -3715,13 +4333,13 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         return report;
     }
 
-    // M0.5-04 / M05-R04 / M1-03 / M3-B00 / M3-B-R01: Validate-before-commit with strict physical source attribution
-    // and collect ALL resolved dependencies (headers + ROM/init files) on both Rust ON and Rust OFF!
+    // M0.5-04 / M05-R04 / M1-03 / M3-B00 / M3-B-R01 / M3-B-R-F01: Validate-before-commit with strict physical
+    // source attribution and collect ALL resolved dependencies (headers + ROM/init files + Yosys -E deps.d)
+    // on BOTH Rust ON and Rust OFF!
     std::vector<std::filesystem::path> knownFiles = verilogFiles;
 #if defined(FPGA_HAS_RUST_KERNEL)
-    if (!preDisc.depEntries.empty() || !eDeps.empty()) {
+    if (!preDisc.depEntries.empty()) {
         for (const auto& [_, openP] : preDisc.depEntries) knownFiles.push_back(openP);
-        for (const auto& ed : eDeps) knownFiles.push_back(ed);
     } else {
         std::error_code cwdEc;
         const auto curCwd = std::filesystem::current_path(cwdEc);
@@ -3729,6 +4347,7 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
             verilogFiles, options.includeDirectories, options.defines, curCwd);
         for (const auto& [_, openP] : offDisc.depEntries) knownFiles.push_back(openP);
     }
+    for (const auto& ed : eDeps) knownFiles.push_back(ed);
 #else
     {
         std::error_code cwdEc;
@@ -3736,11 +4355,13 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         const auto offDisc = discoverPreSynthesisDependencies(
             verilogFiles, options.includeDirectories, options.defines, curCwd);
         for (const auto& [_, openP] : offDisc.depEntries) knownFiles.push_back(openP);
+        for (const auto& ed : eDeps) knownFiles.push_back(ed);
     }
 #endif
     auto analyzed = analyzeRtlilJsonImpl(jsonText, options, result, knownFiles, true);
     analyzed.executablePath = report.executablePath;
     analyzed.resolvedDependencies = knownFiles;
+    analyzed.depFileEvidenceComplete = depEParsed;
     analyzed.prepareMs = prepareMs;
     analyzed.processMs = processMs;
     analyzed.readJsonMs = readJsonMs;

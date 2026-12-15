@@ -32,6 +32,7 @@ struct DiskReportCacheEntry {
     std::string completenessStatus{"complete"};
     bool eligibleForProjectGate{true};
     bool hasGateViolation{false};
+    std::string cacheFilePath;
     std::string payload;
     std::vector<DiskCacheDependency> dependencies;
 };

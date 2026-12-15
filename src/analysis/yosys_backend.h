@@ -38,8 +38,10 @@ struct YosysBackendReport {
     bool srcIdentityUnverified{false};
     std::vector<std::string> unverifiedSrcPaths;
     std::string failureCode;
-    // M3-B-R01: All resolved dependencies (headers, ROM/init files) from fresh synthesis or L2 cache hit.
+    // M3-B-R01 / M3-B-R-F01: All resolved dependencies (headers, ROM/init files) from fresh synthesis
+    // (including Yosys -E deps.d on both Rust ON & OFF) or L2 cache hit.
     std::vector<std::filesystem::path> resolvedDependencies;
+    bool depFileEvidenceComplete{false};
     YosysCacheTelemetry cacheTelemetry;
 };
 
