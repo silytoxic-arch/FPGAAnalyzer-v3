@@ -1,0 +1,262 @@
+#include "gui/main_window.h"
+#include "analysis/completeness.h"
+#include "core/platform_path.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QGuiApplication>
+#include <QLabel>
+#include <QPushButton>
+#include <QStatusBar>
+#include <QThread>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string_view>
+
+namespace fs = std::filesystem;
+using namespace fpga;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "[GUI M3-B FAIL] " << msg << '\n';
+        ++g_failures;
+    } else {
+        std::cout << "[GUI M3-B PASS] " << msg << '\n';
+    }
+}
+
+void writeFile(const fs::path& p, std::string_view text) {
+    if (p.has_parent_path()) fs::create_directories(p.parent_path());
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+std::string readFile(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+void waitUntilIdle(gui::MainWindow& win, int timeoutMs = 15000) {
+    QElapsedTimer timer;
+    timer.start();
+    while (win.isAnalysisRunning() && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(10);
+    }
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+}
+
+bool hasExplicitPlatformArg(int argc, char* argv[]) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "-platform") return true;
+    }
+    return false;
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    // M3-B-R06: Respect explicit -platform (e.g. cocoa) or QT_QPA_PLATFORM; only default to offscreen when unset.
+    if (!hasExplicitPlatformArg(argc, argv) && !qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
+    QApplication app(argc, argv);
+    std::cout << "[GUI M3-B INFO] QGuiApplication::platformName() = "
+              << QGuiApplication::platformName().toStdString() << '\n';
+
+    const auto tmpRoot = fs::temp_directory_path() /
+        ("fpga_gui_m3_b_tests_" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto proj1 = tmpRoot / "proj1";
+    const auto proj2 = tmpRoot / "proj2";
+    const std::string kDefsContent = "`define N 8\n";
+    writeFile(proj1 / "defs.vh", kDefsContent);
+    const std::string kRomContent = "01\n02\n";
+    writeFile(proj1 / "init.hex", kRomContent);
+    const std::string kClean1Content =
+        "// FILE_NAME   : clean1.v\n"
+        "// AUTHOR      : tester\n"
+        "// REV_DATE    : 2026-12-15\n"
+        "// Description : clean\n"
+        "// History     : v1\n"
+        "`include \"defs.vh\"\n"
+        "module clean1(input wire a, output wire [`N-1:0] y);\n"
+        "  parameter FILE = \"init.hex\";\n"
+        "  reg [`N-1:0] mem [0:1];\n"
+        "  initial $readmemh(FILE, mem);\n"
+        "  assign y = mem[a];\n"
+        "endmodule\n";
+    writeFile(proj1 / "clean1.v", kClean1Content);
+    writeFile(proj2 / "clean2.v",
+        "// FILE_NAME   : clean2.v\n"
+        "// AUTHOR      : tester\n"
+        "// REV_DATE    : 2026-12-15\n"
+        "// Description : clean2\n"
+        "// History     : v1\n"
+        "module clean2(input wire a, output wire y); assign y = ~a; endmodule\n");
+
+    {
+        gui::MainWindow win;
+        auto* cancelAction = win.findChild<QAction*>("cancelAnalysisAction");
+        auto* cancelBtn = win.findChild<QPushButton*>("cancelAnalysisButton");
+        auto* autoFixAction = win.findChild<QAction*>("autoFixAction");
+        auto* exportHtmlAction = win.findChild<QAction*>("exportHtmlAction");
+        auto* statusBadge = win.findChild<QLabel*>("edaStatusBadge");
+
+        check(cancelAction != nullptr && cancelBtn != nullptr,
+              "GUI exposes cancelAnalysisAction and cancelAnalysisButton");
+        check(autoFixAction != nullptr && statusBadge != nullptr,
+              "GUI exposes autoFixAction and persistent edaStatusBadge");
+
+        // 1. Complete run (Success)
+        win.openSourceFiles({QString::fromStdString(core::pathToUtf8(proj1 / "clean1.v"))});
+        waitUntilIdle(win);
+        check(win.lastAnalysisResult().has_value() && win.lastAnalysisResult()->completeness.complete,
+              "GUI state 1 (Success): complete run finishes with completeness.complete == true");
+        check(autoFixAction->isEnabled(), "GUI state 1: autoFixAction enabled on complete result");
+        check(statusBadge->text().contains(QStringLiteral("分析完整")),
+              "GUI state 1: persistent statusBadge shows complete");
+
+        // 1b. M3-B-R01 & R04 GUI Export Write Guard: refuse overwriting clean1.v and included defs.vh, allow report.html twice!
+        {
+            QString exportErr;
+            const QByteArray dummyHtml("<html><body>test report</body></html>");
+            const bool blockedSrc = win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(proj1 / "clean1.v")), dummyHtml, exportErr);
+            check(!blockedSrc && readFile(proj1 / "clean1.v") == kClean1Content,
+                  "GUI R01: refuses overwriting explicit HDL source clean1.v (content intact)");
+
+            const bool blockedHdr = win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(proj1 / "defs.vh")), dummyHtml, exportErr);
+            check(!blockedHdr && readFile(proj1 / "defs.vh") == kDefsContent,
+                  "GUI R01: refuses overwriting resolved included header defs.vh (content intact)");
+
+            const bool blockedRom = win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(proj1 / "init.hex")), dummyHtml, exportErr);
+            check(!blockedRom && readFile(proj1 / "init.hex") == kRomContent,
+                  "GUI F01: refuses overwriting parameterized ROM init.hex (content intact)");
+
+            const auto safeReport = proj1 / "gui_report.html";
+            const bool safeOk1 = win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(safeReport)), dummyHtml, exportErr);
+            const QByteArray dummyHtml2("<html><body>updated report v2</body></html>");
+            const bool safeOk2 = win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(safeReport)), dummyHtml2, exportErr);
+            check(safeOk1 && safeOk2 && readFile(safeReport) == "<html><body>updated report v2</body></html>",
+                  "GUI R04: allows repeated legitimate report export inside project directory");
+        }
+
+        // 2. Cancel & repeated cancel (Success -> Cancel)
+        win.triggerAnalysis();
+        const auto cancelledTaskId = win.activeTaskId();
+        win.cancelAnalysis();
+        win.cancelAnalysis(); // Repeated cancel must stay safe and idempotent!
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        check(!win.isAnalysisRunning(), "GUI state 2 (Cancel): cancelAnalysis clears running state promptly");
+        check(win.lastAnalysisResult().has_value() &&
+              win.lastAnalysisResult()->completeness.status == analysis::CompletenessStatus::Cancelled,
+              "GUI state 2: lastResult reflects Cancelled status");
+        check(!autoFixAction->isEnabled(), "GUI state 2: autoFixAction disabled on Cancelled");
+        if (exportHtmlAction) {
+            check(!exportHtmlAction->isEnabled(), "GUI state 2: exportHtmlAction disabled on Cancelled");
+        }
+        check(statusBadge->text().contains(QStringLiteral("已取消")),
+              "GUI state 2: statusBadge shows Cancelled");
+
+        // 3. Late callback discard (old taskId MUST NOT overwrite current cancelled/new state!)
+        {
+            analysis::AnalysisResult staleOk;
+            staleOk.standardId = "GJB10157-2021";
+            staleOk.filesAnalyzed = 1;
+            staleOk.rulesStageExecuted = true;
+            staleOk.completeness.status = analysis::CompletenessStatus::Complete;
+            staleOk.completeness.complete = true;
+            staleOk.completeness.eligibleForProjectGate = true;
+            win.applyCompletedAnalysisTask(cancelledTaskId, std::move(staleOk));
+            check(win.lastAnalysisResult().has_value() &&
+                  win.lastAnalysisResult()->completeness.status == analysis::CompletenessStatus::Cancelled,
+                  "GUI state 3: late callback from cancelled taskId is strictly discarded");
+        }
+
+        // 4. Zero-violation non-complete (partial) -> autoFix disabled, export allowed with warning, badge shows partial!
+        {
+            analysis::AnalysisResult partialZero;
+            partialZero.standardId = "GJB10157-2021";
+            partialZero.filesAnalyzed = 1;
+            partialZero.rulesStageExecuted = true;
+            partialZero.yosysBackendRequested = true;
+            partialZero.yosysBackendState = "failed";
+            partialZero.completeness.status = analysis::CompletenessStatus::Partial;
+            partialZero.completeness.complete = false;
+            partialZero.completeness.eligibleForProjectGate = false;
+            partialZero.completeness.reasons.push_back(
+                {"yosys_synthesis_failed", "yosys", "yosys", "injected zero-violation partial"});
+            win.applyCompletedAnalysisTask(win.activeTaskId(), std::move(partialZero));
+            check(!autoFixAction->isEnabled(), "GUI state 4: autoFixAction disabled on zero-violation partial");
+            if (exportHtmlAction) {
+                check(exportHtmlAction->isEnabled(), "GUI state 4: partial report export remains enabled with warning");
+            }
+            check(statusBadge->text().contains(QStringLiteral("部分完成")),
+                  "GUI state 4: statusBadge shows Partial on zero-violation partial");
+        }
+
+        // 5. Failed state (Cancel -> Failed) -> export & autoFix both disabled!
+        {
+            analysis::AnalysisResult failedRes;
+            failedRes.standardId = "GJB10157-2021";
+            failedRes.fatalFailure = true;
+            failedRes.completeness.status = analysis::CompletenessStatus::Failed;
+            failedRes.completeness.complete = false;
+            failedRes.completeness.eligibleForProjectGate = false;
+            failedRes.completeness.reasons.push_back(
+                {"analysis_error", "discovery", "project", "injected failure"});
+            win.applyCompletedAnalysisTask(win.activeTaskId(), std::move(failedRes));
+            check(!autoFixAction->isEnabled(), "GUI state 5 (Failed): autoFixAction disabled on Failed");
+            if (exportHtmlAction) {
+                check(!exportHtmlAction->isEnabled(), "GUI state 5: exportHtmlAction disabled on Failed");
+            }
+            check(statusBadge->text().contains(QStringLiteral("分析失败")),
+                  "GUI state 5: statusBadge shows Failed");
+            QString exportErr;
+            check(!win.exportReportBytesToPath(
+                      QString::fromStdString(core::pathToUtf8(proj1 / "blocked_failed.html")),
+                      QByteArray("x"), exportErr),
+                  "GUI state 5: exportReportBytesToPath refuses export while Failed");
+        }
+
+        // 6. Switch project mid-run & recover to Complete (Failed -> Success)
+        win.triggerAnalysis();
+        win.openProjectPath(QString::fromStdString(core::pathToUtf8(proj2)));
+        waitUntilIdle(win);
+        check(win.lastAnalysisResult().has_value() && win.lastAnalysisResult()->completeness.complete,
+              "GUI state 6 (Success recovery): switching project mid-run recovers cleanly to Complete");
+        check(autoFixAction->isEnabled(), "GUI state 6: autoFixAction re-enabled on clean Complete");
+
+        // 7. Close window while running -> no hang / no use-after-free on destructor!
+        win.triggerAnalysis();
+        win.close();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
+
+    std::error_code rmEc;
+    fs::remove_all(tmpRoot, rmEc);
+
+    if (g_failures > 0) {
+        std::cerr << "GUI M3-B TESTS FAILED: " << g_failures << " failure(s)\n";
+        return 1;
+    }
+    std::cout << "ALL GUI M3-B TESTS PASSED!\n";
+    return 0;
+}

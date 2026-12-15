@@ -7,6 +7,14 @@ name = "fpga_bits"
 version = "3.2.0"
 
 [[package]]
+name = "fpga_cache"
+version = "3.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fpga_engine"
 version = "3.2.0"
 
@@ -15,8 +23,11 @@ name = "fpga_ffi"
 version = "3.2.0"
 dependencies = [
  "fpga_bits",
+ "fpga_cache",
  "fpga_engine",
  "fpga_json",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

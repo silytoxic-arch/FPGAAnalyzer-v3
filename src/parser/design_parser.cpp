@@ -1235,6 +1235,7 @@ struct UnitCacheEntry {
 } // namespace
 
 struct ParseCacheState {
+    const ParseCacheState* readOnlyParent{nullptr};
     std::unordered_map<SourceCacheKey, TokenCacheEntry, SourceCacheKeyHash> tokens;
     std::unordered_map<SourceCacheKey, UnitCacheEntry, SourceCacheKeyHash> units;
     ParseCacheStats stats;
@@ -1253,6 +1254,13 @@ std::shared_ptr<const std::vector<HdlToken>> cachedTokensPtr(const core::SourceF
         return std::make_shared<const std::vector<HdlToken>>(lex(source));
     }
     const auto key = makeCacheKey(source);
+    if (const auto* parent = activeParseCache->readOnlyParent) {
+        const auto pFound = parent->tokens.find(key);
+        if (pFound != parent->tokens.end() && pFound->second.content == source.content()) {
+            ++activeParseCache->stats.tokenizeHits;
+            return pFound->second.tokens;
+        }
+    }
     auto found = activeParseCache->tokens.find(key);
     if (found != activeParseCache->tokens.end() && found->second.content == source.content()) {
         ++activeParseCache->stats.tokenizeHits;
@@ -1267,23 +1275,69 @@ std::shared_ptr<const std::vector<HdlToken>> cachedTokensPtr(const core::SourceF
 }
 } // namespace
 
+void ParseCacheStateDeleter::operator()(ParseCacheState* ptr) const noexcept {
+    delete ptr;
+}
+
 ParseCacheScope::ParseCacheScope()
-    : impl_(std::make_unique<ParseCacheState>()), previous_(activeParseCache) {
+    : impl_(new ParseCacheState()), previous_(activeParseCache) {
+    activeParseCache = impl_.get();
+}
+
+ParseCacheScope::ParseCacheScope(const ParseCacheState* readOnlyParent)
+    : impl_(new ParseCacheState()), previous_(activeParseCache) {
+    impl_->readOnlyParent = readOnlyParent;
     activeParseCache = impl_.get();
 }
 
 ParseCacheScope::~ParseCacheScope() {
-    activeParseCache = previous_;
+    if (activeParseCache == impl_.get()) {
+        activeParseCache = previous_;
+    }
 }
 
 ParseCacheStats ParseCacheScope::stats() const noexcept {
     return impl_ ? impl_->stats : ParseCacheStats{};
 }
 
+const ParseCacheState* ParseCacheScope::state() const noexcept {
+    return impl_.get();
+}
+
+ParseCacheStatePtr ParseCacheScope::extractState() {
+    if (activeParseCache == impl_.get()) {
+        activeParseCache = previous_;
+    }
+    return std::move(impl_);
+}
+
+void ParseCacheScope::mergeState(ParseCacheStatePtr other) {
+    if (!impl_ || !other) return;
+    impl_->tokens.reserve(impl_->tokens.size() + other->tokens.size());
+    for (auto& [k, v] : other->tokens) {
+        impl_->tokens.try_emplace(k, std::move(v));
+    }
+    impl_->units.reserve(impl_->units.size() + other->units.size());
+    for (auto& [k, v] : other->units) {
+        impl_->units.try_emplace(k, std::move(v));
+    }
+    impl_->stats.tokenizeHits += other->stats.tokenizeHits;
+    impl_->stats.tokenizeMisses += other->stats.tokenizeMisses;
+    impl_->stats.parseUnitHits += other->stats.parseUnitHits;
+    impl_->stats.parseUnitMisses += other->stats.parseUnitMisses;
+}
+
 std::shared_ptr<const std::vector<DesignUnitInfo>>
 parseDesignUnitsView(const core::SourceFile& source) {
     if (activeParseCache) {
         const auto key = makeCacheKey(source);
+        if (const auto* parent = activeParseCache->readOnlyParent) {
+            const auto pFound = parent->units.find(key);
+            if (pFound != parent->units.end() && pFound->second.content == source.content()) {
+                ++activeParseCache->stats.parseUnitHits;
+                return pFound->second.units;
+            }
+        }
         auto found = activeParseCache->units.find(key);
         if (found != activeParseCache->units.end() && found->second.content == source.content()) {
             ++activeParseCache->stats.parseUnitHits;

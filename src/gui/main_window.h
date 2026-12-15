@@ -2,13 +2,20 @@
 
 #include "analysis/analyzer.h"
 
+#include <QFuture>
 #include <QFutureWatcher>
 #include <QMainWindow>
+#include <QPointer>
 #include <QString>
 #include <QStringList>
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <array>
+#include <utility>
+#include <vector>
 
 class QAction;
 class QPlainTextEdit;
@@ -52,6 +59,21 @@ public:
     ~MainWindow() override;
     void openProjectPath(const QString& path);
     void openSourceFiles(const QStringList& paths);
+    void cancelAnalysis();
+    void triggerAnalysis();
+    [[nodiscard]] std::vector<std::filesystem::path> collectProtectedExportPaths(
+        bool* discoveryIncompleteOut = nullptr,
+        std::string* incompleteReasonOut = nullptr) const;
+    [[nodiscard]] bool exportReportBytesToPath(const QString& target, const QByteArray& bytes, QString& errorOut) const;
+    [[nodiscard]] bool isAnalysisRunning() const noexcept { return analysisRunning_; }
+    [[nodiscard]] std::uint64_t activeTaskId() const noexcept { return activeTaskId_; }
+    [[nodiscard]] const std::optional<analysis::AnalysisResult>& lastAnalysisResult() const noexcept {
+        return lastResult_;
+    }
+    void applyCompletedAnalysisTask(std::uint64_t taskId, analysis::AnalysisResult result);
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
 
 private:
     void applyAppearance(int mode);
@@ -82,6 +104,11 @@ private:
                                 const QString& targetPath, std::size_t itemCount,
                                 qint64 byteSize, const QString& errorDetail = QString());
     void setAnalysisRunning(bool running);
+    void updateCompletenessIndicator();
+    void pruneFinishedTasks();
+    void cancelAllInflightTasks();
+    [[nodiscard]] bool canExportCurrentResult() const noexcept;
+    [[nodiscard]] bool canAutoFixCurrentResult() const noexcept;
     void populateV3Docks();
     void selectRightFsm(int index);
 
@@ -134,6 +161,7 @@ private:
     QAction* openProjectAction_{nullptr};
     QAction* importEdaAction_{nullptr};
     QAction* analyzeAction_{nullptr};
+    QAction* cancelAction_{nullptr};
     QAction* ruleTreeAction_{nullptr};
     QAction* designInsightsAction_{nullptr};
     QAction* autoFixAction_{nullptr};
@@ -144,7 +172,11 @@ private:
     QAction* exportHtmlAction_{nullptr};
     QAction* exportSarifAction_{nullptr};
     QAction* exportStatisticsAction_{nullptr};
-    QFutureWatcher<analysis::AnalysisResult> analysisWatcher_;
+    bool analysisRunning_{false};
+    bool closing_{false};
+    std::uint64_t activeTaskId_{0};
+    std::shared_ptr<std::atomic<bool>> activeCancelToken_;
+    std::vector<std::pair<std::shared_ptr<std::atomic<bool>>, QFuture<void>>> inflightTasks_;
     std::optional<analysis::AnalysisResult> lastResult_;
 };
 

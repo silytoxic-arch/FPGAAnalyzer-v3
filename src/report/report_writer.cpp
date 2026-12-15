@@ -39,8 +39,41 @@ void jsonString(std::ostream& output, std::string_view text) {
     output.put('"');
     std::size_t spanStart = 0;
     const std::size_t n = text.size();
-    for (std::size_t i = 0; i < n; ++i) {
+    auto validUtf8Len = [&](std::size_t pos) noexcept -> std::size_t {
+        const unsigned char b0 = static_cast<unsigned char>(text[pos]);
+        if (b0 < 0x80) return 1;
+        if (b0 >= 0xC2 && b0 <= 0xDF && pos + 1 < n) {
+            if ((static_cast<unsigned char>(text[pos + 1]) & 0xC0) == 0x80) return 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF && pos + 2 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 &&
+                !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0)) return 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4 && pos + 3 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(text[pos + 3]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 &&
+                !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 > 0x8F)) return 4;
+        }
+        return 0;
+    };
+    for (std::size_t i = 0; i < n;) {
         const unsigned char character = static_cast<unsigned char>(text[i]);
+        if (character >= 0x80) {
+            const std::size_t seqLen = validUtf8Len(i);
+            if (seqLen > 0) {
+                i += seqLen;
+                continue;
+            }
+            if (i > spanStart) {
+                output.write(text.data() + spanStart, static_cast<std::streamsize>(i - spanStart));
+            }
+            output.write("\xEF\xBF\xBD", 3);
+            ++i;
+            spanStart = i;
+            continue;
+        }
         const char* escaped = nullptr;
         switch (character) {
         case '"': escaped = "\\\""; break;
@@ -65,6 +98,7 @@ void jsonString(std::ostream& output, std::string_view text) {
             }
             spanStart = i + 1;
         }
+        ++i;
     }
     if (n > spanStart) {
         output.write(text.data() + spanStart, static_cast<std::streamsize>(n - spanStart));
@@ -287,6 +321,30 @@ void writeLineStatisticsCsv(const analysis::AnalysisResult& result, std::ostream
 void writeText(const analysis::AnalysisResult& result, std::ostream& output) {
     const auto violationSummary = summarizeViolations(result);
     const auto& statistics = result.lineStatistics;
+    const auto& ac = result.completeness;
+    const auto qgHeader = analysis::computeQualityGateSummary(result);
+    auto statusZh = [](analysis::CompletenessStatus st) -> std::string_view {
+        switch (st) {
+        case analysis::CompletenessStatus::Complete: return "完整";
+        case analysis::CompletenessStatus::Partial: return "部分完成";
+        case analysis::CompletenessStatus::Failed: return "失败";
+        case analysis::CompletenessStatus::Cancelled: return "已取消";
+        }
+        return "失败";
+    };
+    output << "分析完整性：" << statusZh(ac.status)
+           << "（status=" << analysis::completenessStatusName(ac.status)
+           << "，scope=" << ac.scope
+           << "，complete=" << (ac.complete ? "true" : "false")
+           << "，eligibleForGate=" << (qgHeader.eligibleForGate ? "true" : "false")
+           << "，provisional=" << (qgHeader.provisional ? "true" : "false") << "）\n";
+    if (!ac.reasons.empty()) {
+        output << "完整性降级原因（" << ac.reasons.size() << " 项）：\n";
+        for (const auto& r : ac.reasons) {
+            output << "  - [" << r.stage << "/" << r.code << "] " << r.affectedScope
+                   << "：" << r.detail << '\n';
+        }
+    }
     output << "代码行数统计：总行数 " << statistics.total.total << "，代码行 "
            << statistics.total.code << "，注释行 " << statistics.total.comment
            << "，空白行 " << statistics.total.blank << "。\n";
@@ -345,6 +403,18 @@ void writeText(const analysis::AnalysisResult& result, std::ostream& output) {
         output << "规则集：" << result.standardId << "；自动检查未检出 " << passed
                << "，违反 " << violated << "，需工程上下文 " << project
                << "，需人工复核 " << manual << "（未检出不代表标准合规）。\n";
+        bool printedIncompleteHeader = false;
+        for (const auto& assessment : result.standardAssessments) {
+            if (!assessment.incomplete) continue;
+            if (!printedIncompleteHeader) {
+                output << "检查未完成提示（需人工复核）：\n";
+                printedIncompleteHeader = true;
+            }
+            output << "  - " << reportedRuleId(assessment.clauseId)
+                   << " [" << analysis::standardRuleStateName(assessment.state) << "]"
+                   << " (reason=" << assessment.incompleteReasonCode << ")："
+                   << assessment.incompleteDetail << "\n";
+        }
     }
     if (!violationSummary.rules.empty()) {
         output << "规则统计：";
@@ -405,6 +475,28 @@ void writeText(const analysis::AnalysisResult& result, std::ostream& output) {
            << resetCount << " 个复位域，" << sequentialProcessCount
            << " 个时序过程，" << cdcSynchronizerCount
            << " 个已认证 CDC 同步器。\n";
+    if (result.yosysBackendRequested) {
+        if (result.yosysBackendExecuted) {
+            output << "RTLIL 综合细化校验：" << result.yosysBackendStatus << "。\n";
+        } else if (result.yosysBackendState == "skipped") {
+            output << "RTLIL 综合细化校验（已跳过）：" << result.yosysBackendStatus << "。\n";
+        } else {
+            output << "RTLIL 综合细化校验未完成（已降级，保留内置静态分析结果）："
+                   << (result.yosysBackendStatus.empty() ? std::string("未知后端错误") : result.yosysBackendStatus)
+                   << "。\n";
+        }
+        if (result.yosysCache.enabled) {
+            output << "Yosys L2 网表缓存：来源=" << result.yosysNetlistSource
+                   << "，结果=" << result.yosysCache.outcome
+                   << "，本次启动综合=" << (result.yosysProcessSpawned ? "是" : "否")
+                   << "（综合启动 " << result.yosysCache.synthesisSpawns
+                   << " 次，工具探测 " << result.yosysCache.toolProbeSpawns << " 次）";
+            if (!result.yosysCache.reason.empty()) {
+                output << "，原因=" << result.yosysCache.reason;
+            }
+            output << "。\n";
+        }
+    }
 }
 
 void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
@@ -500,6 +592,12 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
              << ",\"yosysParseJson\":" << result.timings.yosysParseJsonMs
              << ",\"yosysNetlist\":" << result.timings.yosysNetlistMs
              << ",\"yosysCleanup\":" << result.timings.yosysCleanupMs
+             << ",\"yosysCacheLookup\":" << result.timings.yosysCacheLookupMs
+             << ",\"yosysCacheDepVerify\":" << result.timings.yosysCacheDepVerifyMs
+             << ",\"yosysCacheHash\":" << result.timings.yosysCacheHashMs
+             << ",\"yosysCacheLockWait\":" << result.timings.yosysCacheLockWaitMs
+             << ",\"yosysCacheRead\":" << result.timings.yosysCacheReadMs
+             << ",\"yosysCacheWrite\":" << result.timings.yosysCacheWriteMs
              << ",\"yosysJsonBytes\":" << result.timings.yosysJsonBytes
              << ",\"yosysCacheHit\":" << (result.timings.yosysCacheHit ? "true" : "false")
              << ",\"total\":" << result.timings.totalMs << '}';
@@ -517,7 +615,68 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
         output << "{\"ruleId\":"; jsonString(output, rule);
         output << ",\"count\":" << count << '}';
     }
-    output << "]},\"configuration\":{\"powerOnPolicy\":{\"technology\":";
+    output << "]},\"yosysBackend\":{\"requested\":"
+           << (result.yosysBackendRequested ? "true" : "false")
+           << ",\"executed\":" << (result.yosysBackendExecuted ? "true" : "false")
+           << ",\"state\":";
+    jsonString(output, result.yosysBackendState.empty()
+        ? (result.yosysBackendRequested ? (result.yosysBackendExecuted ? "succeeded" : "failed") : "not-requested")
+        : result.yosysBackendState);
+    output << ",\"status\":";
+    jsonString(output, result.yosysBackendStatus);
+    output << ",\"netlistSource\":";
+    jsonString(output, result.yosysNetlistSource);
+    output << ",\"processSpawned\":" << (result.yosysProcessSpawned ? "true" : "false")
+           << ",\"parseStatus\":";
+    jsonString(output, result.yosysParseStatus);
+    output << ",\"analysisStatus\":";
+    jsonString(output, result.yosysAnalysisStatus);
+    output << "},\"yosysCache\":{\"enabled\":" << (result.yosysCache.enabled ? "true" : "false")
+           << ",\"mode\":";
+    jsonString(output, result.yosysCache.mode);
+    output << ",\"outcome\":";
+    jsonString(output, result.yosysCache.outcome);
+    output << ",\"reason\":";
+    jsonString(output, result.yosysCache.reason);
+    output << ",\"synthKeySha256\":";
+    jsonString(output, result.yosysCache.synthKeySha256);
+    output << ",\"toolKeySha256\":";
+    jsonString(output, result.yosysCache.toolKeySha256);
+    output << ",\"payloadSha256\":";
+    jsonString(output, result.yosysCache.payloadSha256);
+    output << ",\"dependencyCount\":" << result.yosysCache.dependencyCount
+           << ",\"negativeProbeCount\":" << result.yosysCache.negativeProbeCount
+           << ",\"toolProbeSpawns\":" << result.yosysCache.toolProbeSpawns
+           << ",\"synthesisSpawns\":" << result.yosysCache.synthesisSpawns
+           << ",\"readBytes\":" << result.yosysCache.readBytes
+           << ",\"writtenBytes\":" << result.yosysCache.writtenBytes
+           << ",\"totalCacheBytes\":" << result.yosysCache.totalCacheBytes
+           << ",\"evictedEntries\":" << result.yosysCache.evictedEntries;
+    {
+        std::ostringstream cBuf;
+        cBuf << std::fixed << std::setprecision(2)
+             << ",\"lookupMs\":" << result.yosysCache.lookupMs
+             << ",\"depVerifyMs\":" << result.yosysCache.depVerifyMs
+             << ",\"hashMs\":" << result.yosysCache.hashMs
+             << ",\"lockWaitMs\":" << result.yosysCache.lockWaitMs
+             << ",\"readMs\":" << result.yosysCache.readMs
+             << ",\"writeMs\":" << result.yosysCache.writeMs;
+        output << cBuf.str();
+    }
+    output << "},\"configuration\":{\"projectRoot\":";
+    jsonString(output, core::pathToGenericUtf8(result.projectRoot));
+    output << ",\"mandatoryOnly\":" << (result.mandatoryOnly ? "true" : "false")
+           << ",\"disabledRules\":[";
+    {
+        std::vector<std::string> sortedDisabled = result.disabledRules;
+        std::sort(sortedDisabled.begin(), sortedDisabled.end());
+        sortedDisabled.erase(std::unique(sortedDisabled.begin(), sortedDisabled.end()), sortedDisabled.end());
+        for (std::size_t i = 0; i < sortedDisabled.size(); ++i) {
+            if (i) output << ',';
+            jsonString(output, sortedDisabled[i]);
+        }
+    }
+    output << "],\"powerOnPolicy\":{\"technology\":";
     jsonString(output, analysis::fpgaTechnologyName(result.powerOnPolicy.technology));
     output << ",\"acceptInitialBlocks\":" <<
         (!result.powerOnPolicy.acceptInitialBlocks ? "null" :
@@ -564,10 +723,17 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
     output << ",\"assessments\":[";
     for (std::size_t i = 0; i < result.standardAssessments.size(); ++i) {
         if (i) output << ',';
+        const auto& assessment = result.standardAssessments[i];
         output << "{\"ruleId\":";
-        jsonString(output, reportedRuleId(result.standardAssessments[i].clauseId));
+        jsonString(output, reportedRuleId(assessment.clauseId));
         output << ",\"state\":";
-        jsonString(output, analysis::standardRuleStateName(result.standardAssessments[i].state));
+        jsonString(output, analysis::standardRuleStateName(assessment.state));
+        if (assessment.incomplete) {
+            output << ",\"incomplete\":true,\"incompleteReason\":";
+            jsonString(output, assessment.incompleteReasonCode);
+            output << ",\"detail\":";
+            jsonString(output, assessment.incompleteDetail);
+        }
         output << '}';
     }
     output << "]},\"design\":{\"units\":[";
@@ -766,7 +932,8 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
     {
         std::unordered_map<std::string, std::string> ruleIdCache;
         ruleIdCache.reserve(64);
-        std::map<std::filesystem::path, std::string> filePathCache;
+        std::unordered_map<std::filesystem::path::string_type, std::string> filePathCache;
+        filePathCache.reserve(result.lineStatistics.files.size() * 2 + 16);
         for (std::size_t i = 0; i < result.violations.size(); ++i) {
             if (i) output.put(',');
             const auto& violation = result.violations[i];
@@ -774,9 +941,10 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
             if (rIt == ruleIdCache.end()) {
                 rIt = ruleIdCache.emplace(violation.ruleId, reportedRuleId(violation.ruleId)).first;
             }
-            auto fIt = filePathCache.find(violation.file);
+            const auto& nativeFile = violation.file.native();
+            auto fIt = filePathCache.find(nativeFile);
             if (fIt == filePathCache.end()) {
-                fIt = filePathCache.emplace(violation.file, core::pathToGenericUtf8(violation.file)).first;
+                fIt = filePathCache.emplace(nativeFile, core::pathToGenericUtf8(violation.file)).first;
             }
             output << "{\"ruleId\":"; jsonString(output, rIt->second);
             output << ",\"severity\":"; jsonString(output, analysis::severityName(violation.severity));
@@ -868,12 +1036,57 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
     }
     output << "],\"cacheStats\":{\"hits\":" << result.cacheHits
            << ",\"misses\":" << result.cacheMisses
-           << "},\"qualityGate\":{\"grade\":\"";
+           << "},\"analysisCompleteness\":{\"status\":";
+    jsonString(output, analysis::completenessStatusName(result.completeness.status));
+    output << ",\"complete\":" << (result.completeness.complete ? "true" : "false")
+           << ",\"scope\":";
+    jsonString(output, result.completeness.scope);
+    output << ",\"eligibleForProjectGate\":" << (result.completeness.eligibleForProjectGate ? "true" : "false")
+           << ",\"requestedStages\":[";
+    for (std::size_t i = 0; i < result.completeness.requestedStages.size(); ++i) {
+        if (i) output << ',';
+        jsonString(output, result.completeness.requestedStages[i]);
+    }
+    output << "],\"incompleteStages\":[";
+    {
+        bool firstInc = true;
+        for (const auto& st : result.completeness.stages) {
+            if (st.state == analysis::StageCompletenessState::Partial ||
+                st.state == analysis::StageCompletenessState::Failed ||
+                st.state == analysis::StageCompletenessState::Cancelled) {
+                if (!firstInc) output << ',';
+                firstInc = false;
+                jsonString(output, st.stage);
+            }
+        }
+    }
+    output << "],\"stages\":[";
+    for (std::size_t i = 0; i < result.completeness.stages.size(); ++i) {
+        if (i) output << ',';
+        const auto& st = result.completeness.stages[i];
+        output << "{\"stage\":"; jsonString(output, st.stage);
+        output << ",\"state\":"; jsonString(output, analysis::stageCompletenessStateName(st.state));
+        output << ",\"evidenceSource\":"; jsonString(output, st.evidenceSource);
+        output << '}';
+    }
+    output << "],\"reasons\":[";
+    for (std::size_t i = 0; i < result.completeness.reasons.size(); ++i) {
+        if (i) output << ',';
+        const auto& r = result.completeness.reasons[i];
+        output << "{\"code\":"; jsonString(output, r.code);
+        output << ",\"stage\":"; jsonString(output, r.stage);
+        output << ",\"affectedScope\":"; jsonString(output, r.affectedScope);
+        output << ",\"detail\":"; jsonString(output, r.detail);
+        output << '}';
+    }
+    output << "]},\"qualityGate\":{\"grade\":\"";
     output.put(qg.grade);
     {
         std::ostringstream qnum;
         qnum << std::fixed << std::setprecision(2)
-             << "\",\"mandatoryPassRate\":" << qg.mandatoryPassRate
+             << "\",\"provisional\":" << (qg.provisional ? "true" : "false")
+             << ",\"eligibleForGate\":" << (qg.eligibleForGate ? "true" : "false")
+             << ",\"mandatoryPassRate\":" << qg.mandatoryPassRate
              << ",\"densityPerKloc\":" << qg.densityPerKloc
              << ",\"mandatoryViolations\":" << qg.mandatoryViolations
              << ",\"advisoryViolations\":" << qg.advisoryViolations << '}';
@@ -883,7 +1096,17 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
         const auto& cmp = *result.comparison;
         output << ",\"comparison\":{\"baselineReport\":";
         jsonString(output, core::pathToGenericUtf8(cmp.baselineReportPath));
-        output << ",\"addedCount\":" << cmp.added.size()
+        output << ",\"previousCompletenessStatus\":";
+        jsonString(output, cmp.previousCompletenessStatus);
+        if (!cmp.previousScope.empty()) {
+            output << ",\"previousScope\":";
+            jsonString(output, cmp.previousScope);
+        }
+        output << ",\"previousScopeNotComparable\":" << (cmp.previousScopeNotComparable ? "true" : "false")
+               << ",\"previousNotGateEligible\":" << (cmp.previousNotGateEligible ? "true" : "false")
+               << ",\"previousRuleScopeIncompatible\":" << (cmp.previousRuleScopeIncompatible ? "true" : "false")
+               << ",\"identityAmbiguous\":" << (cmp.identityAmbiguous ? "true" : "false")
+               << ",\"addedCount\":" << cmp.added.size()
                << ",\"fixedCount\":" << cmp.fixed.size()
                << ",\"unchangedCount\":" << cmp.unchangedCount << ",\"added\":[";
         for (std::size_t i = 0; i < cmp.added.size(); ++i) {
@@ -892,6 +1115,15 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
             output << "{\"ruleId\":"; jsonString(output, reportedRuleId(v.ruleId));
             output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(v.file));
             output << ",\"line\":" << v.line << ",\"message\":"; jsonString(output, v.message);
+            output << '}';
+        }
+        output << "],\"fixed\":[";
+        for (std::size_t i = 0; i < cmp.fixed.size(); ++i) {
+            if (i) output << ',';
+            const auto& fv = cmp.fixed[i];
+            output << "{\"ruleId\":"; jsonString(output, fv.ruleId);
+            output << ",\"file\":"; jsonString(output, fv.file);
+            output << ",\"line\":" << fv.line << ",\"message\":"; jsonString(output, fv.message);
             output << '}';
         }
         output << "]}";
@@ -966,7 +1198,26 @@ void writeSarif(const analysis::AnalysisResult& result, std::ostream& output) {
         output << '}';
     }
     output << "],\"invocations\":[{\"executionSuccessful\":"
-           << (result.errors.empty() ? "true" : "false") << "}],\"properties\":{"
+           << (result.errors.empty() && result.completeness.complete ? "true" : "false")
+           << ",\"toolExecutionNotifications\":[";
+    for (std::size_t i = 0; i < result.completeness.reasons.size(); ++i) {
+        if (i) output << ',';
+        const auto& r = result.completeness.reasons[i];
+        output << "{\"descriptor\":{\"id\":"; jsonString(output, r.code);
+        output << "},\"level\":";
+        jsonString(output, result.completeness.status == analysis::CompletenessStatus::Failed ? "error" : "warning");
+        output << ",\"message\":{\"text\":";
+        jsonString(output, "[" + r.stage + "] " + r.affectedScope + ": " + r.detail);
+        output << "}}";
+    }
+    output << "],\"properties\":{\"analysisCompleteness\":{\"status\":";
+    jsonString(output, analysis::completenessStatusName(result.completeness.status));
+    output << ",\"complete\":" << (result.completeness.complete ? "true" : "false")
+           << ",\"scope\":";
+    jsonString(output, result.completeness.scope);
+    output << ",\"eligibleForProjectGate\":"
+           << (result.completeness.eligibleForProjectGate ? "true" : "false")
+           << "}}}],\"properties\":{"
            << "\"filesAnalyzed\":" << result.filesAnalyzed
            << ",\"lineStatistics\":{\"total\":" << result.lineStatistics.total.total
            << ",\"code\":" << result.lineStatistics.total.code
@@ -997,7 +1248,14 @@ void writeSarif(const analysis::AnalysisResult& result, std::ostream& output) {
         jsonString(output, analysis::severityName(result.severityOverrides[i].severity));
         output << '}';
     }
-    output << "]}}]}\n";
+    output << "],\"analysisCompleteness\":{\"status\":";
+    jsonString(output, analysis::completenessStatusName(result.completeness.status));
+    output << ",\"complete\":" << (result.completeness.complete ? "true" : "false")
+           << ",\"scope\":";
+    jsonString(output, result.completeness.scope);
+    output << ",\"eligibleForProjectGate\":"
+           << (result.completeness.eligibleForProjectGate ? "true" : "false")
+           << "}}}]}\n";
 }
 
 void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
@@ -1022,7 +1280,52 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
 :root{color-scheme:light dark;--bg:#f5f7fb;--panel:#fff;--text:#172033;--muted:#667085;--line:#d9dfeb;--error:#b42318;--warning:#b54708;--info:#175cd3}
 @media(prefers-color-scheme:dark){:root{--bg:#101521;--panel:#171e2d;--text:#ecf0f8;--muted:#a5afc2;--line:#303a4d;--error:#ff8a80;--warning:#ffc46b;--info:#84adff}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}.page{max-width:1440px;margin:auto;padding:32px}h1{margin:0 0 4px;font-size:28px}h2{margin:32px 0 12px;font-size:19px}.sub{color:var(--muted)}.cards{display:grid;grid-template-columns:repeat(6,minmax(120px,1fr));gap:12px;margin:24px 0}.card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px}.card{padding:15px}.card b{display:block;font-size:24px}.card span{color:var(--muted)}.panel{overflow:auto}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px;border-bottom:1px solid var(--line)}.toolbar input{flex:1;min-width:220px;padding:7px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--text);font:inherit}.toolbar button{padding:6px 12px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text);cursor:pointer;font:inherit}.toolbar button.active{border-color:var(--info);color:var(--info);font-weight:600}.detail{color:var(--muted);font-size:12px;margin-top:3px}table{width:100%;border-collapse:collapse}th,td{padding:10px 12px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}th{white-space:nowrap;color:var(--muted);font-size:12px;text-transform:uppercase}.sev{font-weight:700}.critical,.error{color:var(--error)}.warning{color:var(--warning)}.info,.suggestion{color:var(--info)}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.empty{padding:22px;color:var(--muted)}@media(max-width:800px){.page{padding:18px}.cards{grid-template-columns:repeat(2,1fr)}}
-</style></head><body><main class="page"><h1>FPGA HDL 静态分析报告</h1><div class="sub">静态分析、编码规则检查与设计层次报告</div><div class="cards">)";
+</style></head><body><main class="page"><h1>FPGA HDL 静态分析报告</h1><div class="sub">静态分析、编码规则检查与设计层次报告</div>)";
+    // M3-B05: Prominent first-screen completeness status banner & reasons
+    {
+        const auto& ac = result.completeness;
+        const auto qgBanner = analysis::computeQualityGateSummary(result);
+        const char* bg = "#ecfdf3";
+        const char* border = "#15803d";
+        const char* textCol = "#14532d";
+        const char* titleZh = "分析完整（可参与质量门禁）";
+        if (ac.status == analysis::CompletenessStatus::Complete && !qgBanner.eligibleForGate) {
+            bg = "#eff8ff"; border = "#175cd3"; textCol = "#1849a9";
+            titleZh = "范围执行完成（非全工程范围，不授予工程质量评级资格）";
+        } else if (ac.status == analysis::CompletenessStatus::Partial) {
+            bg = "#fffaeb"; border = "#b54708"; textCol = "#7a2e0e";
+            titleZh = "分析部分完成（暂定结果，不可作为放行门禁依据）";
+        } else if (ac.status == analysis::CompletenessStatus::Failed) {
+            bg = "#fef3f2"; border = "#b42318"; textCol = "#7a271a";
+            titleZh = "分析失败（结果不可信，禁止作为放行依据）";
+        } else if (ac.status == analysis::CompletenessStatus::Cancelled) {
+            bg = "#f2f4f7"; border = "#667085"; textCol = "#344054";
+            titleZh = "分析已取消（剩余产物非完整结果）";
+        }
+        output << "<div style=\"margin:16px 0;padding:12px 16px;border-radius:10px;border:1px solid "
+               << border << ";background:" << bg << ";color:" << textCol << "\">"
+               << "<div style=\"font-weight:700\">完整性状态：";
+        htmlText(output, titleZh);
+        output << "（status=" << analysis::completenessStatusName(ac.status)
+               << " · scope=";
+        htmlText(output, ac.scope);
+        output << " · eligibleForGate=" << (qgBanner.eligibleForGate ? "true" : "false") << "）</div>";
+        if (!ac.reasons.empty()) {
+            output << "<ul style=\"margin:6px 0 0 18px;padding:0\">";
+            for (const auto& r : ac.reasons) {
+                output << "<li><code>";
+                htmlText(output, r.stage + "/" + r.code);
+                output << "</code>（";
+                htmlText(output, r.affectedScope);
+                output << "）：";
+                htmlText(output, r.detail);
+                output << "</li>";
+            }
+            output << "</ul>";
+        }
+        output << "</div>";
+    }
+    output << "<div class=\"cards\">";
     const auto card = [&](std::string_view label, std::size_t value) {
         output << "<div class=\"card\"><b>" << value << "</b><span>";
         htmlText(output, label);
@@ -1053,7 +1356,8 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
     // Quality Gate SVG Dashboard + Top Rule Distribution Bar Chart (100% offline pure SVG)
     {
         const auto qg = analysis::computeQualityGateSummary(result);
-        const char* gradeColor = (qg.grade == 'A') ? "#15803d" : (qg.grade == 'B') ? "#175cd3"
+        const char* gradeColor = (qg.provisional || !qg.eligibleForGate) ? "#b54708"
+                               : (qg.grade == 'A') ? "#15803d" : (qg.grade == 'B') ? "#175cd3"
                                : (qg.grade == 'C') ? "#b54708" : "#b42318";
         constexpr double kCircumference = 2.0 * 3.14159265358979323846 * 40.0;
         const double dash = kCircumference * std::clamp(qg.mandatoryPassRate, 0.0, 100.0) / 100.0;
@@ -1074,8 +1378,12 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
                << gradeColor << "\">" << qg.grade << "</text>"
                << "<text x=\"52\" y=\"67\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--muted)\">"
                << rateBuf.str() << "</text></svg>"
-               << "<div><div style=\"font-size:16px;font-weight:700\">综合质量评级：" << qg.grade << " 级</div>"
+               << "<div><div style=\"font-size:16px;font-weight:700\">综合质量评级：" << qg.grade << " 级"
+               << (qg.provisional ? "（暂定 · 非完整）" : (!qg.eligibleForGate ? "（非全工程门禁范围）" : ""))
+               << "</div>"
                << "<div class=\"sub\" style=\"margin-top:4px\">强制条款通过率：" << rateBuf.str() << "</div>"
+               << "<div class=\"sub\">门禁资格：" << (qg.eligibleForGate ? "具备" : "不具备")
+               << " · 暂定标记：" << (qg.provisional ? "是" : "否") << "</div>"
                << "<div class=\"sub\">强制项违规：" << qg.mandatoryViolations
                << " · 建议项违规：" << qg.advisoryViolations << "</div>"
                << "<div class=\"sub\">代码缺陷密度：" << densBuf.str() << "</div></div></div>";

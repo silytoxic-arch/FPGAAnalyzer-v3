@@ -169,20 +169,18 @@ void filterViolations(AnalysisResult& result, std::span<const core::SourceFile* 
         sourceByNormPath.emplace(core::pathToGenericUtf8(candidate->path().lexically_normal()), candidate);
     }
     std::unordered_map<const core::SourceFile*, WaiverSource> waiverSources;
-    std::filesystem::path lastViolationPath;
-    const core::SourceFile* lastMatchedSource = nullptr;
-    bool hasLastLookup = false;
+    std::unordered_map<std::filesystem::path::string_type, const core::SourceFile*> nativeLookupCache;
+    nativeLookupCache.reserve(sources.size() * 2 + 16);
     const auto suppressed = [&](const Violation& violation) {
         if (globallyDisabled(violation.ruleId, options)) return true;
         const core::SourceFile* matched = nullptr;
-        if (hasLastLookup && violation.file == lastViolationPath) {
-            matched = lastMatchedSource;
+        const auto& nativeFile = violation.file.native();
+        if (const auto nit = nativeLookupCache.find(nativeFile); nit != nativeLookupCache.end()) {
+            matched = nit->second;
         } else {
             const auto it = sourceByNormPath.find(core::pathToGenericUtf8(violation.file.lexically_normal()));
             matched = (it == sourceByNormPath.end()) ? nullptr : it->second;
-            lastViolationPath = violation.file;
-            lastMatchedSource = matched;
-            hasLastLookup = true;
+            nativeLookupCache.emplace(nativeFile, matched);
         }
         if (!matched) return false;
         auto cached = waiverSources.find(matched);
@@ -1292,9 +1290,8 @@ void filterCommentedCodeViolations(AnalysisResult& result,
     for (const auto& source : sources) {
         masks.emplace(core::pathToGenericUtf8(source.path().lexically_normal()), classifySourceLines(source));
     }
-    std::filesystem::path lastFile;
-    const std::vector<SourceLineKind>* lastMask = nullptr;
-    bool hasLast = false;
+    std::unordered_map<std::filesystem::path::string_type, const std::vector<SourceLineKind>*> nativeMaskCache;
+    nativeMaskCache.reserve(sources.size() * 2 + 16);
     std::erase_if(result.violations, [&](const Violation& v) {
         if (v.line == 0 || v.file.empty()) return false;
         // File-level / comment-syntax / comment-ratio / genuine synthesis-pragma rules stay intact.
@@ -1306,14 +1303,13 @@ void filterCommentedCodeViolations(AnalysisResult& result,
             return false;
         }
         const std::vector<SourceLineKind>* mask = nullptr;
-        if (hasLast && v.file == lastFile) {
-            mask = lastMask;
+        const auto& nativeFile = v.file.native();
+        if (const auto nit = nativeMaskCache.find(nativeFile); nit != nativeMaskCache.end()) {
+            mask = nit->second;
         } else {
             const auto it = masks.find(core::pathToGenericUtf8(v.file.lexically_normal()));
             mask = (it == masks.end()) ? nullptr : &it->second;
-            lastFile = v.file;
-            lastMask = mask;
-            hasLast = true;
+            nativeMaskCache.emplace(nativeFile, mask);
         }
         if (!mask) return false;
         const std::size_t idx = v.line - 1;
@@ -1350,11 +1346,60 @@ void applyPostStandardFilters(AnalysisResult& result, const AnalysisOptions& opt
         });
     }
     if (!options.waivers.empty()) {
-        auto waived = applyStructuredWaivers(result.violations, options.waivers);
+        auto waived = applyStructuredWaivers(result.violations, options.waivers, result.projectRoot);
         result.waivedViolations.insert(result.waivedViolations.end(),
             std::make_move_iterator(waived.begin()),
             std::make_move_iterator(waived.end()));
     }
+}
+
+std::filesystem::path computeEffectiveProjectRoot(
+    const AnalysisOptions& options,
+    const std::vector<std::filesystem::path>& inputPaths,
+    const std::vector<core::SourceFile>& sources) {
+    if (options.projectRoot && !options.projectRoot->empty()) {
+        std::error_code ec;
+        const auto abs = std::filesystem::absolute(*options.projectRoot, ec);
+        return (ec ? *options.projectRoot : abs).lexically_normal();
+    }
+    std::vector<std::filesystem::path> dirs;
+    auto pushDir = [&](const std::filesystem::path& p) {
+        if (p.empty()) return;
+        std::error_code ec;
+        std::filesystem::path abs = std::filesystem::absolute(p, ec);
+        if (ec) abs = p;
+        abs = abs.lexically_normal();
+        std::error_code sec;
+        if (std::filesystem::is_directory(abs, sec) && !sec) {
+            dirs.push_back(abs);
+        } else if (abs.has_parent_path()) {
+            dirs.push_back(abs.parent_path());
+        }
+    };
+    for (const auto& p : inputPaths) pushDir(p);
+    if (dirs.empty()) {
+        for (const auto& s : sources) pushDir(s.path());
+    }
+    if (dirs.empty()) {
+        std::error_code ec;
+        const auto cwd = std::filesystem::current_path(ec);
+        return ec ? std::filesystem::path{} : cwd.lexically_normal();
+    }
+    // Common ancestor directory across all input/source directories.
+    std::filesystem::path common = dirs.front();
+    for (std::size_t i = 1; i < dirs.size(); ++i) {
+        std::filesystem::path next;
+        auto itA = common.begin();
+        auto itB = dirs[i].begin();
+        while (itA != common.end() && itB != dirs[i].end() && *itA == *itB) {
+            next /= *itA;
+            ++itA;
+            ++itB;
+        }
+        common = std::move(next);
+        if (common.empty()) break;
+    }
+    return common.lexically_normal();
 }
 
 void populateGenericVisualSummaries(std::span<const core::SourceFile> sources,
@@ -1508,8 +1553,20 @@ core::HdlLanguage Analyzer::languageFromPath(const std::filesystem::path& path) 
 
 AnalysisResult Analyzer::analyzeSource(const core::SourceFile& source) const {
     parser::ParseCacheScope parseCache;
+    if (options_.isCancelled()) {
+        AnalysisResult cancelled;
+        cancelled.standardId = options_.standardId;
+        cancelled.cancelled = true;
+        cancelled.completeness = reduceAnalysisCompleteness(cancelled, options_);
+        return cancelled;
+    }
     const auto inputs=prepareFrontendInputs(std::span<const core::SourceFile>(&source,1),options_);
-    return analyzeSourceImpl(source,true,inputs[0] ? &*inputs[0] : nullptr);
+    auto res = analyzeSourceImpl(source,true,inputs[0] ? &*inputs[0] : nullptr);
+    res.projectRoot = computeEffectiveProjectRoot(options_, {}, {source});
+    res.countOnlyScope = options_.countOnly;
+    if (!options_.countOnly) res.rulesStageExecuted = true;
+    res.completeness = reduceAnalysisCompleteness(res, options_);
+    return res;
 }
 
 AnalysisResult Analyzer::analyzeSourceImpl(const core::SourceFile& source,
@@ -1573,6 +1630,12 @@ AnalysisResult Analyzer::analyzeSourceImpl(const core::SourceFile& source,
     const project::ConstraintModel* constraintsPtr = nullptr;
     if (runTimingRules && !options_.constraintFiles.empty()) {
         localConstraints = project::loadConstraintFiles(options_.constraintFiles);
+        for (const auto& ce : localConstraints.errors) {
+            result.errors.push_back(ce);
+            result.recordedReasons.push_back(CompletenessReason{
+                "constraint_load_failed", "preprocess", "constraints", ce
+            });
+        }
         if (!localConstraints.empty()) constraintsPtr = &localConstraints;
     }
     if (runTimingRules) {
@@ -1590,6 +1653,28 @@ AnalysisResult Analyzer::analyzeSourceImpl(const core::SourceFile& source,
                      "The HDL preprocessor could not resolve the source configuration reliably.",
                      "Correct the directive or configure the required macro/include directory.",
                      issue.location.file, issue.location.line, issue.location.column);
+        const bool isMissingInclude =
+            issue.message.find("include") != std::string::npos ||
+            issue.message.find("Include") != std::string::npos ||
+            issue.ruleId.find("INCLUDE") != std::string::npos;
+        result.recordedReasons.push_back(CompletenessReason{
+            isMissingInclude ? "missing_include" : "preprocess_failed",
+            "preprocess",
+            core::pathToGenericUtf8(issue.location.file.empty() ? source.path() : issue.location.file),
+            issue.message
+        });
+    }
+    if (!modelAdmitted) {
+        if (preprocessingIssues.empty()) {
+            result.recordedReasons.push_back(CompletenessReason{
+                "preprocess_failed", "preprocess", core::pathToGenericUtf8(source.path()),
+                "前端预处理未接纳该源文件，已跳过语义与结构模型构建"
+            });
+        }
+        result.recordedReasons.push_back(CompletenessReason{
+            "semantic_skipped", "semantic", core::pathToGenericUtf8(source.path()),
+            "由于预处理未接纳源文件，语义分析已跳过"
+        });
     }
     const bool physicalSyntaxFallback=frontend && !modelAdmitted &&
         std::ranges::none_of(*parser::tokenizeView(source),[](const auto& token){return token.text=="`";});
@@ -1606,6 +1691,11 @@ AnalysisResult Analyzer::analyzeSourceImpl(const core::SourceFile& source,
             result.violations.back().identity=DiagnosticIdentity{inputOrdinal,issue.ruleId,
                 syntaxOccurrence,issue.location,!sourceView->reportLocation(issue.location).exactToken};
         ++syntaxOccurrence;
+        result.recordedReasons.push_back(CompletenessReason{
+            "syntax_parse_failed", "parse",
+            core::pathToGenericUtf8(at.file.empty() ? source.path() : at.file),
+            issue.message
+        });
     }
     const auto semanticIssues=modelAdmitted ? parser::analyzeSemantics(*modelInput) : std::vector<parser::SemanticIssue>{};
     std::size_t semanticOccurrence{};
@@ -1644,52 +1734,173 @@ AnalysisResult Analyzer::analyzeSourceImpl(const core::SourceFile& source,
 
 AnalysisResult Analyzer::analyzePaths(const std::vector<std::filesystem::path>& inputs) const {
     std::vector<std::string> inputErrors;
+    std::vector<CompletenessReason> discoveryReasons;
     std::vector<std::filesystem::path> files;
     std::set<std::filesystem::path> seenFiles;
+    bool cancelled = options_.isCancelled();
     const auto appendFile=[&](const std::filesystem::path& file) {
         if(seenFiles.insert(file).second) files.push_back(file);
     };
+
+    // M3-B02: Validate explicitly configured -I directories for unreadable / permission errors.
+    for (const auto& incDir : options_.includeDirectories) {
+        if (options_.isCancelled()) { cancelled = true; break; }
+        std::error_code stEc;
+        const auto st = std::filesystem::status(incDir, stEc);
+        if (stEc) {
+            const std::string msg = "无法访问包含目录 (-I) " + core::pathToUtf8(incDir) + "：" + stEc.message();
+            inputErrors.push_back(msg);
+            discoveryReasons.push_back(CompletenessReason{
+                "include_directory_unreadable", "discovery", core::pathToGenericUtf8(incDir), msg
+            });
+            continue;
+        }
+        if (std::filesystem::is_directory(st)) {
+            std::error_code dirEc;
+            std::filesystem::directory_iterator dit(incDir, dirEc);
+            if (dirEc) {
+                const std::string msg = "无法读取包含目录 (-I) " + core::pathToUtf8(incDir) + "：" + dirEc.message();
+                inputErrors.push_back(msg);
+                discoveryReasons.push_back(CompletenessReason{
+                    "include_directory_unreadable", "discovery", core::pathToGenericUtf8(incDir), msg
+                });
+            }
+        }
+    }
+
+    // M3-B02: Explicit recursive directory discovery WITHOUT skip_permission_denied so
+    // unreadable subdirs, iteration failures, or vanished entries are NEVER silently skipped!
+    auto scanDirStrictly = [&](const std::filesystem::path& rootDir,
+                               std::vector<std::filesystem::path>& outFiles) {
+        std::vector<std::filesystem::path> dirStack{rootDir};
+        while (!dirStack.empty()) {
+            if (options_.isCancelled()) { cancelled = true; return; }
+            const auto curDir = std::move(dirStack.back());
+            dirStack.pop_back();
+            std::error_code openEc;
+            std::filesystem::directory_iterator it(curDir, openEc);
+            if (openEc) {
+                const std::string msg = "无法读取工程目录 " + core::pathToUtf8(curDir) + "：" + openEc.message();
+                inputErrors.push_back(msg);
+                discoveryReasons.push_back(CompletenessReason{
+                    "input_directory_unreadable", "discovery", core::pathToGenericUtf8(curDir), msg
+                });
+                continue;
+            }
+            const std::filesystem::directory_iterator end;
+            while (it != end) {
+                if (options_.isCancelled()) { cancelled = true; return; }
+                const auto entryPath = it->path();
+                std::error_code symEc;
+                const auto symSt = it->symlink_status(symEc);
+                if (symEc) {
+                    const std::string msg = "扫描目录项状态失败 " + core::pathToUtf8(entryPath) + "：" + symEc.message();
+                    inputErrors.push_back(msg);
+                    discoveryReasons.push_back(CompletenessReason{
+                        "input_discovery_error", "discovery", core::pathToGenericUtf8(entryPath), msg
+                    });
+                } else if (std::filesystem::is_directory(symSt)) {
+                    dirStack.push_back(entryPath);
+                } else {
+                    std::error_code stEc;
+                    const auto st = it->status(stEc);
+                    if (stEc) {
+                        const std::string msg = "目录项在扫描中失效或不可访问 " + core::pathToUtf8(entryPath) + "：" + stEc.message();
+                        inputErrors.push_back(msg);
+                        discoveryReasons.push_back(CompletenessReason{
+                            "input_discovery_error", "discovery", core::pathToGenericUtf8(entryPath), msg
+                        });
+                    } else if (std::filesystem::is_regular_file(st) &&
+                               languageFromPath(entryPath) != core::HdlLanguage::Unknown &&
+                               !matchesExclude(entryPath, options_)) {
+                        outFiles.push_back(entryPath);
+                    }
+                }
+                std::error_code incEc;
+                it.increment(incEc);
+                if (incEc) {
+                    const std::string msg = "遍历目录失败 " + core::pathToUtf8(curDir) + "：" + incEc.message();
+                    inputErrors.push_back(msg);
+                    discoveryReasons.push_back(CompletenessReason{
+                        "input_discovery_error", "discovery", core::pathToGenericUtf8(curDir), msg
+                    });
+                    break;
+                }
+            }
+        }
+    };
+
     for (const auto& input : inputs) {
+        if (options_.isCancelled()) { cancelled = true; break; }
         std::error_code error;
-        if (std::filesystem::is_regular_file(input, error)) {
+        const auto st = std::filesystem::status(input, error);
+        if (!error && std::filesystem::is_regular_file(st)) {
             if (languageFromPath(input) != core::HdlLanguage::Unknown && !matchesExclude(input, options_)) {
                 appendFile(input);
             }
-        } else if (std::filesystem::is_directory(input, error)) {
+        } else if (!error && std::filesystem::is_directory(st)) {
             std::vector<std::filesystem::path> directoryFiles;
-            std::filesystem::recursive_directory_iterator iterator(
-                input, std::filesystem::directory_options::skip_permission_denied, error);
-            for (const auto& entry : iterator) {
-                if (entry.is_regular_file(error) &&
-                    languageFromPath(entry.path()) != core::HdlLanguage::Unknown &&
-                    !matchesExclude(entry.path(), options_)) {
-                    directoryFiles.push_back(entry.path());
-                }
-            }
+            scanDirStrictly(input, directoryFiles);
             // Directory enumeration is deterministic; explicit roots/file-list
             // order must remain intact because source macros persist by order.
             std::ranges::sort(directoryFiles);
             for(const auto& file:directoryFiles) appendFile(file);
         } else {
-            inputErrors.push_back("Input does not exist or is not readable: " + core::pathToUtf8(input));
+            const std::string msg = "Input does not exist or is not readable: " + core::pathToUtf8(input) +
+                (error ? (" (" + error.message() + ")") : "");
+            inputErrors.push_back(msg);
+            discoveryReasons.push_back(CompletenessReason{
+                "input_directory_unreadable", "discovery", core::pathToGenericUtf8(input), msg
+            });
         }
     }
     std::vector<core::SourceFile> sources;
     sources.reserve(files.size());
     for (const auto& file : files) {
+        if (options_.isCancelled()) { cancelled = true; break; }
         std::ifstream stream(file, std::ios::binary);
         if (!stream) {
-            inputErrors.push_back("Cannot read HDL file: " + core::pathToUtf8(file));
+            const std::string msg = "Cannot read HDL file: " + core::pathToUtf8(file);
+            inputErrors.push_back(msg);
+            discoveryReasons.push_back(CompletenessReason{
+                "file_read_failed", "discovery", core::pathToGenericUtf8(file), msg
+            });
             continue;
         }
         std::ostringstream buffer;
         buffer << stream.rdbuf();
+        if (stream.bad()) {
+            const std::string msg = "I/O error while reading HDL file: " + core::pathToUtf8(file);
+            inputErrors.push_back(msg);
+            discoveryReasons.push_back(CompletenessReason{
+                "file_read_failed", "discovery", core::pathToGenericUtf8(file), msg
+            });
+            continue;
+        }
         sources.emplace_back(file, languageFromPath(file), buffer.str());
     }
+
+    if (cancelled) {
+        AnalysisResult cancelledRes;
+        cancelledRes.standardId = options_.standardId;
+        cancelledRes.projectRoot = computeEffectiveProjectRoot(options_, inputs, sources);
+        cancelledRes.countOnlyScope = options_.countOnly;
+        cancelledRes.cancelled = true;
+        cancelledRes.errors = std::move(inputErrors);
+        cancelledRes.recordedReasons = std::move(discoveryReasons);
+        cancelledRes.completeness = reduceAnalysisCompleteness(cancelledRes, options_);
+        return cancelledRes;
+    }
+
     auto combined = analyzeSources(sources);
+    combined.projectRoot = computeEffectiveProjectRoot(options_, inputs, sources);
     combined.errors.insert(combined.errors.end(),
                            std::make_move_iterator(inputErrors.begin()),
                            std::make_move_iterator(inputErrors.end()));
+    combined.recordedReasons.insert(combined.recordedReasons.end(),
+                                    std::make_move_iterator(discoveryReasons.begin()),
+                                    std::make_move_iterator(discoveryReasons.end()));
+    combined.completeness = reduceAnalysisCompleteness(combined, options_);
     return combined;
 }
 
@@ -1706,6 +1917,16 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
     combined.verilogKeywordPolicy = options_.verilogKeywordPolicy;
     combined.powerOnPolicy = options_.powerOnPolicy;
     combined.standardId = options_.standardId;
+    combined.mandatoryOnly = options_.mandatoryOnly;
+    combined.disabledRules = options_.disabledRules;
+    combined.countOnlyScope = options_.countOnly;
+    combined.projectRoot = computeEffectiveProjectRoot(options_, {}, sources);
+    if (options_.isCancelled()) {
+        combined.cancelled = true;
+        combined.timings.totalMs = elapsedMs(tTotalStart, Clock::now());
+        combined.completeness = reduceAnalysisCompleteness(combined, options_);
+        return combined;
+    }
     const auto tPreprocStart = Clock::now();
     const auto frontendInputs=prepareFrontendInputs(sources,options_);
     const auto tPreprocEnd = Clock::now();
@@ -1718,10 +1939,10 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
             frontendViews.push_back(input ? &*input : nullptr);
             if (input) {
                 for (const auto& incSrc : input->includedSources) {
-                    const auto norm = incSrc.path().lexically_normal();
-                    const auto key = core::pathToGenericUtf8(norm);
+                    const auto& rawInc = incSrc.path();
+                    const auto key = core::pathToGenericUtf8(rawInc);
                     if (!key.empty() && seenIncludes.insert(key).second) {
-                        combined.resolvedIncludes.push_back(norm);
+                        combined.resolvedIncludes.push_back(rawInc);
                     }
                 }
             }
@@ -1752,19 +1973,33 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
             }
             slot.cacheMiss = true;
         }
+        if (options_.isCancelled()) return;
         slot.result = analyzeSourceImpl(source, false, frontendViews[index], &slot.bound, index);
         if (!options_.countOnly && source.language() == core::HdlLanguage::Vhdl) {
             slot.preprocessedVhdl.emplace(
                 parser::preprocess(source, {options_.includeDirectories, options_.defines}).source);
         }
-        if (canCache) {
+        // M3-B04: Never cache failed, errored, or incomplete per-file results in IncrementalAnalysisCache!
+        const bool fileCleanForCache =
+            slot.result.errors.empty() &&
+            slot.result.recordedReasons.empty() &&
+            !slot.result.cancelled &&
+            slot.result.filesAnalyzed > 0;
+        if (canCache && fileCleanForCache) {
             IncrementalAnalysisCache::global().store(source.path(), cacheKey,
                 CachedFileAnalysis{slot.result, slot.bound, slot.preprocessedVhdl});
         }
     };
 
     std::vector<PerFileWork> perFile(sources.size());
-    const unsigned hwThreads = std::max(1u, std::thread::hardware_concurrency());
+    unsigned hwThreads = std::max(1u, std::thread::hardware_concurrency());
+    if (const char* envThreads = std::getenv("FPGA_ANALYZER_THREADS"); envThreads && *envThreads) {
+        char* endPtr = nullptr;
+        const long parsed = std::strtol(envThreads, &endPtr, 10);
+        if (endPtr != envThreads && parsed >= 1) {
+            hwThreads = std::min<unsigned>(hwThreads, static_cast<unsigned>(parsed));
+        }
+    }
     const std::size_t workerCount = std::min<std::size_t>(sources.size(), hwThreads);
     if (workerCount >= 2) {
         std::atomic<std::size_t> nextIndex{0};
@@ -1774,15 +2009,23 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
             workers.emplace_back([&] {
                 parser::ParseCacheScope workerCache;
                 for (;;) {
+                    if (options_.isCancelled()) break;
                     const auto idx = nextIndex.fetch_add(1, std::memory_order_relaxed);
                     if (idx >= sources.size()) break;
                     try {
                         runOneFile(idx, perFile[idx]);
                     } catch (const std::exception& ex) {
-                        perFile[idx].result.errors.push_back(
-                            std::string("分析文件时发生内部异常: ") + ex.what());
+                        const std::string msg = std::string("分析文件时发生内部异常: ") + ex.what();
+                        perFile[idx].result.errors.push_back(msg);
+                        perFile[idx].result.recordedReasons.push_back(CompletenessReason{
+                            "worker_exception", "parse", core::pathToGenericUtf8(sources[idx].path()), msg
+                        });
                     } catch (...) {
-                        perFile[idx].result.errors.push_back("分析文件时发生未知内部异常。");
+                        const std::string msg = "分析文件时发生未知内部异常。";
+                        perFile[idx].result.errors.push_back(msg);
+                        perFile[idx].result.recordedReasons.push_back(CompletenessReason{
+                            "worker_exception", "parse", core::pathToGenericUtf8(sources[idx].path()), msg
+                        });
                     }
                 }
             });
@@ -1790,7 +2033,22 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         for (auto& t : workers) t.join();
     } else {
         for (std::size_t index = 0; index < sources.size(); ++index) {
-            runOneFile(index, perFile[index]);
+            if (options_.isCancelled()) break;
+            try {
+                runOneFile(index, perFile[index]);
+            } catch (const std::exception& ex) {
+                const std::string msg = std::string("分析文件时发生内部异常: ") + ex.what();
+                perFile[index].result.errors.push_back(msg);
+                perFile[index].result.recordedReasons.push_back(CompletenessReason{
+                    "worker_exception", "parse", core::pathToGenericUtf8(sources[index].path()), msg
+                });
+            } catch (...) {
+                const std::string msg = "分析文件时发生未知内部异常。";
+                perFile[index].result.errors.push_back(msg);
+                perFile[index].result.recordedReasons.push_back(CompletenessReason{
+                    "worker_exception", "parse", core::pathToGenericUtf8(sources[index].path()), msg
+                });
+            }
         }
     }
 
@@ -1810,6 +2068,9 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         combined.errors.insert(combined.errors.end(),
                                std::make_move_iterator(result.errors.begin()),
                                std::make_move_iterator(result.errors.end()));
+        combined.recordedReasons.insert(combined.recordedReasons.end(),
+                                        std::make_move_iterator(result.recordedReasons.begin()),
+                                        std::make_move_iterator(result.recordedReasons.end()));
         combined.suppressedViolations += result.suppressedViolations;
         if (perFile[index].cacheHit) ++combined.cacheHits;
         if (perFile[index].cacheMiss) ++combined.cacheMisses;
@@ -1821,8 +2082,15 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         }
     }
     combined.timings.parseAndFileRulesMs = elapsedMs(tParseStart, Clock::now());
+    if (options_.isCancelled()) {
+        combined.cancelled = true;
+        combined.timings.totalMs = elapsedMs(tTotalStart, Clock::now());
+        combined.completeness = reduceAnalysisCompleteness(combined, options_);
+        return combined;
+    }
     if (options_.countOnly) {
         combined.timings.totalMs = elapsedMs(tTotalStart, Clock::now());
+        combined.completeness = reduceAnalysisCompleteness(combined, options_);
         return combined;
     }
     for (const auto& source : preprocessedVhdlSources) {
@@ -1834,6 +2102,12 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
     const project::ConstraintModel* projectConstraintsPtr = nullptr;
     if (!options_.constraintFiles.empty()) {
         projectConstraints = project::loadConstraintFiles(options_.constraintFiles);
+        for (const auto& ce : projectConstraints.errors) {
+            combined.errors.push_back(ce);
+            combined.recordedReasons.push_back(CompletenessReason{
+                "constraint_load_failed", "preprocess", "constraints", ce
+            });
+        }
         if (!projectConstraints.empty()) projectConstraintsPtr = &projectConstraints;
     }
     analyzeTimingConsistency(combined);
@@ -1861,13 +2135,21 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
     applySeverityOverrides(combined, options_);
     const auto waiverViews=waiverInputViews(sources,frontendViews);
     filterViolations(combined,waiverViews,options_);
+    if (options_.isCancelled()) {
+        combined.cancelled = true;
+        combined.timings.totalMs = elapsedMs(tTotalStart, Clock::now());
+        combined.completeness = reduceAnalysisCompleteness(combined, options_);
+        return combined;
+    }
     const auto tStdStart = Clock::now();
     applyStandardProfile(combined,sources,options_,frontendViews,std::move(boundProject.structure));
     combined.timings.standardRulesMs = elapsedMs(tStdStart, Clock::now());
+    combined.rulesStageExecuted = true;
     if (options_.standardId.empty()) {
         populateGenericVisualSummaries(sources, projectConstraintsPtr, combined);
     }
     if (options_.enableYosysBackend) {
+        combined.yosysBackendRequested = true;
         const auto tYosysStart = Clock::now();
         const auto yosysReport = runYosysNetlistEnhancement(sources, options_, combined);
         combined.timings.yosysMs = elapsedMs(tYosysStart, Clock::now());
@@ -1877,18 +2159,145 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         combined.timings.yosysParseJsonMs = yosysReport.parseJsonMs;
         combined.timings.yosysNetlistMs = yosysReport.netlistMs;
         combined.timings.yosysCleanupMs = yosysReport.cleanupMs;
+        combined.timings.yosysCacheLookupMs = yosysReport.cacheTelemetry.lookupMs;
+        combined.timings.yosysCacheDepVerifyMs = yosysReport.cacheTelemetry.depVerifyMs;
+        combined.timings.yosysCacheHashMs = yosysReport.cacheTelemetry.hashMs;
+        combined.timings.yosysCacheLockWaitMs = yosysReport.cacheTelemetry.lockWaitMs;
+        combined.timings.yosysCacheReadMs = yosysReport.cacheTelemetry.readMs;
+        combined.timings.yosysCacheWriteMs = yosysReport.cacheTelemetry.writeMs;
         combined.timings.yosysJsonBytes = yosysReport.jsonBytes;
         combined.timings.yosysCacheHit = yosysReport.cacheHit;
         combined.yosysBackendExecuted = yosysReport.executed;
+        combined.yosysTimedOut = yosysReport.timedOut;
+        combined.yosysCancelled = yosysReport.cancelled;
+        combined.yosysSrcIdentityUnverified = yosysReport.srcIdentityUnverified;
+        combined.yosysFailureCode = yosysReport.failureCode;
+        if (yosysReport.cancelled) {
+            combined.yosysBackendState = "cancelled";
+            combined.cancelled = true;
+        } else if (!yosysReport.available) {
+            combined.yosysBackendState = "unavailable";
+        } else if (yosysReport.skipped) {
+            combined.yosysBackendState = "skipped";
+        } else if (yosysReport.executed && yosysReport.srcIdentityUnverified) {
+            combined.yosysBackendState = "partial";
+        } else if (yosysReport.executed) {
+            combined.yosysBackendState = "succeeded";
+        } else {
+            combined.yosysBackendState = "failed";
+        }
         combined.yosysBackendStatus = yosysReport.statusMessage;
+        combined.yosysNetlistSource = yosysReport.netlistSource;
+        combined.yosysProcessSpawned = yosysReport.processSpawned;
+        combined.yosysParseStatus = yosysReport.parseStatus;
+        combined.yosysAnalysisStatus = yosysReport.analysisStatus;
+        combined.yosysCache = yosysReport.cacheTelemetry;
+        combined.yosysDepFileEvidenceComplete = yosysReport.depFileEvidenceComplete;
+        if (!yosysReport.resolvedDependencies.empty()) {
+            std::set<std::string> seenAsset;
+            for (const auto& existing : combined.resolvedAssetFiles) {
+                seenAsset.insert(core::pathToGenericUtf8(existing));
+            }
+            for (const auto& dep : yosysReport.resolvedDependencies) {
+                const auto key = core::pathToGenericUtf8(dep);
+                if (!key.empty() && seenAsset.insert(key).second) {
+                    combined.resolvedAssetFiles.push_back(dep);
+                }
+            }
+        }
+    }
+    // M3-B-R01 / M3-B-R-F01: Also discover direct/nested/macro-expanded Verilog includes &
+    // literal/parameter/localparam/override/concat $readmemh/$readmemb ROM/init files even when Yosys is disabled.
+    {
+        bool anyReadmem = false;
+        std::vector<std::filesystem::path> allVerilogPaths;
+        std::vector<std::filesystem::path> directiveVerilogPaths;
+        for (const auto& src : sources) {
+            if (src.language() == core::HdlLanguage::Verilog ||
+                src.language() == core::HdlLanguage::SystemVerilog) {
+                allVerilogPaths.push_back(src.path());
+                const bool hasRm = (src.content().find("$readmem") != std::string::npos);
+                if (hasRm) anyReadmem = true;
+                if (hasRm || src.content().find('`') != std::string::npos) {
+                    directiveVerilogPaths.push_back(src.path());
+                }
+            }
+        }
+        const auto& verilogPaths = anyReadmem ? allVerilogPaths : directiveVerilogPaths;
+        if (!verilogPaths.empty()) {
+            const auto disc = discoverVerilogDependencies(
+                verilogPaths, options_.includeDirectories, options_.defines);
+            if (disc.incomplete) {
+                combined.dependencyDiscoveryIncomplete = true;
+                if (combined.dependencyDiscoveryIncompleteReason.empty()) {
+                    combined.dependencyDiscoveryIncompleteReason = disc.incompleteReason;
+                }
+            }
+            std::set<std::string> seenAsset;
+            for (const auto& existing : combined.resolvedAssetFiles) {
+                seenAsset.insert(core::pathToGenericUtf8(existing));
+            }
+            for (const auto& dep : disc.dependencies) {
+                const auto key = core::pathToGenericUtf8(dep);
+                if (!key.empty() && seenAsset.insert(key).second) {
+                    combined.resolvedAssetFiles.push_back(dep);
+                }
+            }
+        }
+    }
+    if (options_.isCancelled()) {
+        combined.cancelled = true;
     }
     filterCommentedCodeViolations(combined, sources);
     applyPostStandardFilters(combined, options_);
-    std::ranges::sort(combined.violations, [](const Violation& a, const Violation& b) {
-        return std::tie(a.file, a.line, a.column, a.ruleId) <
-               std::tie(b.file, b.line, b.column, b.ruleId);
-    });
+    // M2-02: Precompute exact std::filesystem::path order ranks once over unique paths
+    // so sorting 10k-100k+ violations never invokes PathParser::increment() per comparison.
+    {
+        std::unordered_map<std::filesystem::path::string_type, std::uint32_t> pathToRank;
+        std::vector<std::filesystem::path> uniquePaths;
+        uniquePaths.reserve(sources.size() * 2 + 16);
+        for (const auto& v : combined.violations) {
+            if (pathToRank.try_emplace(v.file.native(), 0U).second) {
+                uniquePaths.push_back(v.file);
+            }
+        }
+        std::sort(uniquePaths.begin(), uniquePaths.end());
+        // Assign the SAME rank to paths equivalent under std::filesystem::path::operator<
+        // (e.g., Windows '/' vs '\' separators for the same file) so violations within one file
+        // always sort strictly by (line, column, ruleId) identically across Windows and POSIX.
+        std::uint32_t currentRank = 0;
+        for (std::uint32_t r = 0; r < uniquePaths.size(); ++r) {
+            if (r > 0 && uniquePaths[r - 1] < uniquePaths[r]) {
+                ++currentRank;
+            }
+            pathToRank[uniquePaths[r].native()] = currentRank;
+        }
+        struct SortRec {
+            std::uint32_t idx;
+            std::uint32_t fileRank;
+        };
+        std::vector<SortRec> order;
+        order.reserve(combined.violations.size());
+        for (std::uint32_t i = 0; i < combined.violations.size(); ++i) {
+            order.push_back({i, pathToRank.find(combined.violations[i].file.native())->second});
+        }
+        std::stable_sort(order.begin(), order.end(), [&](const SortRec& a, const SortRec& b) {
+            if (a.fileRank != b.fileRank) return a.fileRank < b.fileRank;
+            const auto& va = combined.violations[a.idx];
+            const auto& vb = combined.violations[b.idx];
+            if (va.line != vb.line) return va.line < vb.line;
+            if (va.column != vb.column) return va.column < vb.column;
+            return va.ruleId < vb.ruleId;
+        });
+        std::vector<Violation> sorted;
+        sorted.reserve(combined.violations.size());
+        for (const auto& rec : order) {
+            sorted.push_back(std::move(combined.violations[rec.idx]));
+        }
+        combined.violations = std::move(sorted);
+    }
     combined.timings.totalMs = elapsedMs(tTotalStart, Clock::now());
+    combined.completeness = reduceAnalysisCompleteness(combined, options_);
     return combined;
 }
 

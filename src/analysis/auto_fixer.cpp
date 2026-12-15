@@ -2,6 +2,7 @@
 
 #include "analysis/standard_profiles.h"
 #include "core/platform_path.h"
+#include "core/safe_file_io.h"
 
 #include <algorithm>
 #include <cctype>
@@ -264,21 +265,41 @@ AutoFixPlan buildAutoFixPlan(const AnalysisResult& result) {
 }
 
 bool applyAutoFixPlan(const AutoFixPlan& plan, std::vector<std::string>& errors) {
-    bool allOk = true;
+    // M3-B11: Pre-check all target files before modifying ANY file (detect missing/read-only/duplicate physical targets).
+    std::set<std::string> seenPhysTargets;
     for (const auto& patch : plan.patches) {
-        std::ofstream out(patch.file, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            errors.push_back("自动修复写入文件失败：" + core::pathToUtf8(patch.file));
-            allOk = false;
-            continue;
+        std::error_code ec;
+        if (!std::filesystem::exists(patch.file, ec) || ec || !std::filesystem::is_regular_file(patch.file, ec)) {
+            errors.push_back("自动修复预检失败：目标源文件不存在或非普通文件：" + core::pathToUtf8(patch.file));
+            return false;
         }
-        out << patch.fixedContent;
-        if (!out) {
-            errors.push_back("自动修复写入文件未完成：" + core::pathToUtf8(patch.file));
-            allOk = false;
+        const std::string key = core::targetIdentityKeyForWrite(patch.file);
+        if (!seenPhysTargets.insert(key).second) {
+            errors.push_back("自动修复预检失败：多个修复补丁指向同一物理源文件：" + core::pathToUtf8(patch.file));
+            return false;
         }
     }
-    return allOk;
+
+    // Atomically write each file; on failure mid-batch, roll back previously modified files!
+    std::vector<std::size_t> appliedIndices;
+    appliedIndices.reserve(plan.patches.size());
+    for (std::size_t i = 0; i < plan.patches.size(); ++i) {
+        const auto& patch = plan.patches[i];
+        std::string writeErr;
+        if (!core::atomicWriteFile(patch.file, patch.fixedContent, writeErr)) {
+            errors.push_back("自动修复写入文件失败（" + core::pathToUtf8(patch.file) + "）：" + writeErr);
+            for (auto it = appliedIndices.rbegin(); it != appliedIndices.rend(); ++it) {
+                const auto& prev = plan.patches[*it];
+                std::string rbErr;
+                if (!core::atomicWriteFile(prev.file, prev.originalContent, rbErr)) {
+                    errors.push_back("自动修复回滚失败（" + core::pathToUtf8(prev.file) + "）：" + rbErr);
+                }
+            }
+            return false;
+        }
+        appliedIndices.push_back(i);
+    }
+    return true;
 }
 
 } // namespace fpga::analysis
