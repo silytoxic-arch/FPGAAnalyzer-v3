@@ -4,6 +4,7 @@
 #include "analysis/standard_profiles.h"
 #include "core/mini_json.h"
 #include "core/platform_path.h"
+#include "parser/design_parser.h"
 #if defined(FPGA_HAS_RUST_KERNEL)
 #include "rust_bridge/fpga_rust_ffi.h"
 #endif
@@ -2415,6 +2416,7 @@ struct ModuleParamSpec {
 
 struct ModuleInstOverride {
     std::string parentModule;
+    std::string parentFileKey;
     std::string childModule;
     std::string instName;
     std::vector<std::pair<std::string, std::string>> namedOverrides;
@@ -2423,6 +2425,7 @@ struct ModuleInstOverride {
 
 struct DefparamOverride {
     std::string parentModule;
+    std::string parentFileKey;
     std::string targetInst;
     std::string paramName;
     std::string expr;
@@ -2581,100 +2584,111 @@ std::optional<std::string> evalVerilogStringExpr(
     return std::nullopt;
 }
 
-void parseParamDeclChunk(std::string_view declBody,
-                         bool isLocalparam,
-                         std::vector<ModuleParamSpec>& out) {
-    const auto items = splitTopLevelCommas(declBody);
-    for (const auto& item : items) {
-        int pDepth = 0, bDepth = 0, sDepth = 0;
-        bool inStr = false;
-        std::size_t eqPos = std::string::npos;
-        for (std::size_t k = 0; k < item.size(); ++k) {
-            const char c = item[k];
-            if (inStr) {
-                if (c == '\\' && k + 1 < item.size()) { ++k; continue; }
-                if (c == '"') inStr = false;
-                continue;
-            }
-            if (c == '"') { inStr = true; continue; }
-            if (c == '(') ++pDepth;
-            else if (c == ')') { if (pDepth > 0) --pDepth; }
-            else if (c == '{') ++bDepth;
-            else if (c == '}') { if (bDepth > 0) --bDepth; }
-            else if (c == '[') ++sDepth;
-            else if (c == ']') { if (sDepth > 0) --sDepth; }
-            else if (c == '=' && pDepth == 0 && bDepth == 0 && sDepth == 0) {
-                eqPos = k;
-                break;
-            }
+// M3-B-CLOSE-01: Token-based module/parameter/instantiation graph extractor reusing
+// `fpga::parser::tokenize(...)`. Eliminates ALL substring `#(` screening and handles
+// arbitrary whitespace, tabs, newlines, `/*...*/` block comments, and `//...\n` line
+// comments while strictly distinguishing code tokens from string literals and comments.
+std::string reconstructTokenExpr(const std::vector<parser::HdlToken>& toks,
+                                 std::size_t beginIdx,
+                                 std::size_t endIdx) {
+    std::string out;
+    for (std::size_t k = beginIdx; k < endIdx; ++k) {
+        const auto& tk = toks[k];
+        if (k > beginIdx) {
+            const auto& prev = toks[k - 1];
+            const bool prevTick = (prev.kind == parser::HdlTokenKind::Symbol && prev.text == "`");
+            const bool needSpace = !prevTick &&
+                (prev.kind == parser::HdlTokenKind::Identifier || prev.kind == parser::HdlTokenKind::Number) &&
+                (tk.kind == parser::HdlTokenKind::Identifier || tk.kind == parser::HdlTokenKind::Number);
+            if (needSpace) out.push_back(' ');
         }
-        if (eqPos == std::string::npos) continue;
-        const std::string lhs = trimAsciiWhitespace(std::string_view(item).substr(0, eqPos));
-        const std::string rhs = trimAsciiWhitespace(std::string_view(item).substr(eqPos + 1));
-        if (lhs.empty() || rhs.empty()) continue;
-        std::size_t end = lhs.size();
-        while (end > 0 && std::isspace(static_cast<unsigned char>(lhs[end - 1]))) --end;
-        std::size_t beg = end;
-        while (beg > 0 && isVerilogIdentChar(static_cast<unsigned char>(lhs[beg - 1]))) --beg;
-        const std::string pName = lhs.substr(beg, end - beg);
-        if (!isPureVerilogIdent(pName)) continue;
-        out.push_back(ModuleParamSpec{pName, rhs, isLocalparam});
+        out += tk.text;
     }
+    return trimAsciiWhitespace(out);
 }
 
-void parseModuleGraphFromStripped(std::string_view text, ModuleParamGraph& graph) {
-    auto skipWs = [&](std::size_t& pos) {
-        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) ++pos;
-    };
-    auto readIdent = [&](std::size_t& pos) -> std::string {
-        skipWs(pos);
-        if (pos >= text.size() || !isVerilogIdentStart(static_cast<unsigned char>(text[pos]))) return {};
-        const std::size_t s = pos++;
-        while (pos < text.size() && isVerilogIdentChar(static_cast<unsigned char>(text[pos]))) ++pos;
-        return std::string(text.substr(s, pos - s));
-    };
-    auto readBalanced = [&](std::size_t& pos, char openC, char closeC) -> std::optional<std::string> {
-        skipWs(pos);
-        if (pos >= text.size() || text[pos] != openC) return std::nullopt;
-        const std::size_t contentStart = ++pos;
-        int depth = 1;
-        bool inStr = false;
-        while (pos < text.size() && depth > 0) {
-            const char c = text[pos];
-            if (inStr) {
-                if (c == '\\' && pos + 1 < text.size()) { pos += 2; continue; }
-                if (c == '"') inStr = false;
-                ++pos;
-                continue;
+void parseParamDeclTokens(const std::vector<parser::HdlToken>& toks,
+                          std::size_t beginIdx,
+                          std::size_t endIdx,
+                          bool isLocalparam,
+                          std::vector<ModuleParamSpec>& out) {
+    // Split top-level comma-separated items within [beginIdx, endIdx).
+    auto processItem = [&](std::size_t itemStart, std::size_t itemEnd) {
+        if (itemStart >= itemEnd) return;
+        int pDepth = 0, bDepth = 0, sDepth = 0;
+        std::size_t eqIdx = itemEnd;
+        for (std::size_t k = itemStart; k < itemEnd; ++k) {
+            if (toks[k].kind == parser::HdlTokenKind::Symbol) {
+                const auto& s = toks[k].text;
+                if (s == "(") ++pDepth;
+                else if (s == ")") { if (pDepth > 0) --pDepth; }
+                else if (s == "{") ++bDepth;
+                else if (s == "}") { if (bDepth > 0) --bDepth; }
+                else if (s == "[") ++sDepth;
+                else if (s == "]") { if (sDepth > 0) --sDepth; }
+                else if (s == "=" && pDepth == 0 && bDepth == 0 && sDepth == 0) {
+                    eqIdx = k;
+                    break;
+                }
             }
-            if (c == '"') { inStr = true; ++pos; continue; }
-            if (c == openC) ++depth;
-            else if (c == closeC) --depth;
-            ++pos;
+        }
+        if (eqIdx == itemEnd || eqIdx == itemStart || eqIdx + 1 >= itemEnd) return;
+        if (toks[eqIdx - 1].kind != parser::HdlTokenKind::Identifier) return;
+        const std::string& pName = toks[eqIdx - 1].text;
+        const std::string rhs = reconstructTokenExpr(toks, eqIdx + 1, itemEnd);
+        if (!pName.empty() && !rhs.empty()) {
+            out.push_back(ModuleParamSpec{pName, rhs, isLocalparam});
+        }
+    };
+
+    int pDepth = 0, bDepth = 0, sDepth = 0;
+    std::size_t curStart = beginIdx;
+    for (std::size_t k = beginIdx; k < endIdx; ++k) {
+        if (toks[k].kind == parser::HdlTokenKind::Symbol) {
+            const auto& s = toks[k].text;
+            if (s == "(") ++pDepth;
+            else if (s == ")") { if (pDepth > 0) --pDepth; }
+            else if (s == "{") ++bDepth;
+            else if (s == "}") { if (bDepth > 0) --bDepth; }
+            else if (s == "[") ++sDepth;
+            else if (s == "]") { if (sDepth > 0) --sDepth; }
+            else if (s == "," && pDepth == 0 && bDepth == 0 && sDepth == 0) {
+                processItem(curStart, k);
+                curStart = k + 1;
+            }
+        }
+    }
+    processItem(curStart, endIdx);
+}
+
+void parseModuleGraphFromTokens(const std::vector<parser::HdlToken>& toks,
+                                const std::string& fileKey,
+                                ModuleParamGraph& graph) {
+    auto isSym = [&](std::size_t idx, std::string_view sym) -> bool {
+        return idx < toks.size() && toks[idx].kind == parser::HdlTokenKind::Symbol && toks[idx].text == sym;
+    };
+    auto isIdent = [&](std::size_t idx) -> bool {
+        return idx < toks.size() && toks[idx].kind == parser::HdlTokenKind::Identifier;
+    };
+    // Match balanced delimiters starting at openIdx; returns index AFTER matching close token, or std::nullopt.
+    auto matchBalanced = [&](std::size_t openIdx, std::string_view openSym, std::string_view closeSym) -> std::optional<std::size_t> {
+        if (!isSym(openIdx, openSym)) return std::nullopt;
+        int depth = 1;
+        std::size_t k = openIdx + 1;
+        while (k < toks.size() && depth > 0) {
+            if (toks[k].kind == parser::HdlTokenKind::Symbol) {
+                if (toks[k].text == openSym) ++depth;
+                else if (toks[k].text == closeSym) --depth;
+            }
+            ++k;
         }
         if (depth != 0) return std::nullopt;
-        return std::string(text.substr(contentStart, (pos - 1) - contentStart));
+        return k;
     };
-    auto readUntilSemicolon = [&](std::size_t& pos) -> std::string {
-        const std::size_t start = pos;
-        bool inStr = false;
-        while (pos < text.size()) {
-            const char c = text[pos];
-            if (inStr) {
-                if (c == '\\' && pos + 1 < text.size()) { pos += 2; continue; }
-                if (c == '"') inStr = false;
-                ++pos;
-                continue;
-            }
-            if (c == '"') { inStr = true; ++pos; continue; }
-            if (c == ';') {
-                const std::string res(text.substr(start, pos - start));
-                ++pos;
-                return res;
-            }
-            ++pos;
-        }
-        return std::string(text.substr(start));
+    auto findSemicolon = [&](std::size_t startIdx) -> std::size_t {
+        std::size_t k = startIdx;
+        while (k < toks.size() && !isSym(k, ";")) ++k;
+        return k;
     };
 
     static const std::unordered_set<std::string> kNonInstKeywords = {
@@ -2692,159 +2706,222 @@ void parseModuleGraphFromStripped(std::string_view text, ModuleParamGraph& graph
 
     std::string curMod;
     std::size_t i = 0;
-    bool inStr = false;
-    while (i < text.size()) {
-        const char c = text[i];
-        if (inStr) {
-            if (c == '\\' && i + 1 < text.size()) { i += 2; continue; }
-            if (c == '"') inStr = false;
+    while (i < toks.size()) {
+        // Skip top-level compiler directives like `define / `include / `timescale / `ifdef
+        if (isSym(i, "`") && isIdent(i + 1)) {
+            const auto& dir = toks[i + 1].text;
+            const std::size_t dirLine = toks[i].line;
+            if (dir == "define" || dir == "undef" || dir == "include" || dir == "timescale" ||
+                dir == "ifdef" || dir == "ifndef" || dir == "elsif" || dir == "else" ||
+                dir == "endif" || dir == "default_nettype" || dir == "pragma" || dir == "resetall") {
+                i += 2;
+                while (i < toks.size() && toks[i].line == dirLine) ++i;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+
+        if (!isIdent(i)) {
             ++i;
             continue;
         }
-        if (c == '"') { inStr = true; ++i; continue; }
-        if (c == '`') {
-            ++i;
-            while (i < text.size() && isVerilogIdentChar(static_cast<unsigned char>(text[i]))) ++i;
-            continue;
-        }
-        if (isVerilogIdentStart(static_cast<unsigned char>(c))) {
-            const std::size_t tokStart = i;
-            const std::string tok = readIdent(i);
-            if (tok == "module") {
-                const std::string modName = readIdent(i);
-                if (!modName.empty()) {
-                    curMod = modName;
-                    (void)graph.moduleParams[curMod];
-                    skipWs(i);
-                    if (i < text.size() && text[i] == '#') {
-                        ++i;
-                        if (auto hdr = readBalanced(i, '(', ')')) {
-                            const auto items = splitTopLevelCommas(*hdr);
-                            bool curLocal = false;
-                            for (const auto& item : items) {
-                                std::size_t p = 0;
-                                const std::string first = [&]() {
-                                    while (p < item.size() && std::isspace(static_cast<unsigned char>(item[p]))) ++p;
-                                    const std::size_t s = p;
-                                    while (p < item.size() && isVerilogIdentChar(static_cast<unsigned char>(item[p]))) ++p;
-                                    return item.substr(s, p - s);
-                                }();
-                                if (first == "localparam") curLocal = true;
-                                else if (first == "parameter") curLocal = false;
-                                parseParamDeclChunk(item, curLocal, graph.moduleParams[curMod]);
+
+        const std::string& tok = toks[i].text;
+        if (tok == "module") {
+            if (isIdent(i + 1)) {
+                curMod = toks[i + 1].text;
+                (void)graph.moduleParams[curMod];
+                i += 2;
+                if (isSym(i, "#") && isSym(i + 1, "(")) {
+                    if (auto afterHdr = matchBalanced(i + 1, "(", ")")) {
+                        // Parse ANSI `#( parameter ..., localparam ... )` list item by item.
+                        const std::size_t hdrBegin = i + 2;
+                        const std::size_t hdrEnd = *afterHdr - 1;
+                        int pD = 0, bD = 0, sD = 0;
+                        std::size_t itemStart = hdrBegin;
+                        bool curLocal = false;
+                        auto flushAnsi = [&](std::size_t sIdx, std::size_t eIdx) {
+                            if (sIdx >= eIdx) return;
+                            if (isIdent(sIdx)) {
+                                if (toks[sIdx].text == "localparam") curLocal = true;
+                                else if (toks[sIdx].text == "parameter") curLocal = false;
+                            }
+                            parseParamDeclTokens(toks, sIdx, eIdx, curLocal, graph.moduleParams[curMod]);
+                        };
+                        for (std::size_t k = hdrBegin; k < hdrEnd; ++k) {
+                            if (toks[k].kind == parser::HdlTokenKind::Symbol) {
+                                const auto& sym = toks[k].text;
+                                if (sym == "(") ++pD;
+                                else if (sym == ")") { if (pD > 0) --pD; }
+                                else if (sym == "{") ++bD;
+                                else if (sym == "}") { if (bD > 0) --bD; }
+                                else if (sym == "[") ++sD;
+                                else if (sym == "]") { if (sD > 0) --sD; }
+                                else if (sym == "," && pD == 0 && bD == 0 && sD == 0) {
+                                    flushAnsi(itemStart, k);
+                                    itemStart = k + 1;
+                                }
                             }
                         }
+                        flushAnsi(itemStart, hdrEnd);
+                        i = *afterHdr;
                     }
                 }
                 continue;
             }
-            if (tok == "endmodule") {
-                curMod.clear();
-                continue;
-            }
-            if (!curMod.empty() && (tok == "parameter" || tok == "localparam")) {
-                const std::string decl = readUntilSemicolon(i);
-                parseParamDeclChunk(decl, tok == "localparam", graph.moduleParams[curMod]);
-                continue;
-            }
-            if (!curMod.empty() && tok == "defparam") {
-                const std::string decl = readUntilSemicolon(i);
-                const auto items = splitTopLevelCommas(decl);
-                for (const auto& item : items) {
-                    const auto eqPos = item.find('=');
-                    if (eqPos == std::string::npos) continue;
-                    const std::string lhs = trimAsciiWhitespace(std::string_view(item).substr(0, eqPos));
-                    const std::string rhs = trimAsciiWhitespace(std::string_view(item).substr(eqPos + 1));
-                    const auto dotPos = lhs.rfind('.');
-                    if (dotPos != std::string::npos && dotPos > 0 && dotPos + 1 < lhs.size()) {
-                        const std::string inst = trimAsciiWhitespace(std::string_view(lhs).substr(0, dotPos));
-                        const std::string pName = trimAsciiWhitespace(std::string_view(lhs).substr(dotPos + 1));
-                        if (!inst.empty() && isPureVerilogIdent(pName) && !rhs.empty()) {
-                            graph.defparams.push_back(DefparamOverride{curMod, inst, pName, rhs});
+            ++i;
+            continue;
+        }
+        if (tok == "endmodule") {
+            curMod.clear();
+            ++i;
+            continue;
+        }
+        if (!curMod.empty() && (tok == "parameter" || tok == "localparam")) {
+            const std::size_t semi = findSemicolon(i + 1);
+            parseParamDeclTokens(toks, i + 1, semi, tok == "localparam", graph.moduleParams[curMod]);
+            i = (semi < toks.size()) ? semi + 1 : toks.size();
+            continue;
+        }
+        if (!curMod.empty() && tok == "defparam") {
+            const std::size_t semi = findSemicolon(i + 1);
+            int pD = 0, bD = 0, sD = 0;
+            std::size_t itemStart = i + 1;
+            auto flushDefp = [&](std::size_t sIdx, std::size_t eIdx) {
+                std::size_t eqIdx = eIdx;
+                int dp = 0, db = 0, ds = 0;
+                for (std::size_t k = sIdx; k < eIdx; ++k) {
+                    if (toks[k].kind == parser::HdlTokenKind::Symbol) {
+                        const auto& sym = toks[k].text;
+                        if (sym == "(") ++dp;
+                        else if (sym == ")") { if (dp > 0) --dp; }
+                        else if (sym == "{") ++db;
+                        else if (sym == "}") { if (db > 0) --db; }
+                        else if (sym == "[") ++ds;
+                        else if (sym == "]") { if (ds > 0) --ds; }
+                        else if (sym == "=" && dp == 0 && db == 0 && ds == 0) {
+                            eqIdx = k;
+                            break;
                         }
                     }
                 }
-                continue;
-            }
-            if (!curMod.empty() && !kNonInstKeywords.contains(tok)) {
-                bool precededByMemberOp = false;
-                if (tokStart > 0) {
-                    std::size_t back = tokStart;
-                    while (back > 0 && std::isspace(static_cast<unsigned char>(text[back - 1]))) --back;
-                    if (back > 0 && (text[back - 1] == '.' || text[back - 1] == ':' || text[back - 1] == '$')) {
-                        precededByMemberOp = true;
+                if (eqIdx == eIdx || eqIdx < sIdx + 3 || eqIdx + 1 >= eIdx) return;
+                // Find last `.` before `=`.
+                std::size_t lastDot = eqIdx;
+                for (std::size_t k = eqIdx; k > sIdx; --k) {
+                    if (isSym(k - 1, ".")) { lastDot = k - 1; break; }
+                }
+                if (lastDot == eqIdx || lastDot == sIdx || !isIdent(lastDot + 1) || lastDot + 2 != eqIdx) return;
+                const std::string inst = reconstructTokenExpr(toks, sIdx, lastDot);
+                const std::string pName = toks[lastDot + 1].text;
+                const std::string rhs = reconstructTokenExpr(toks, eqIdx + 1, eIdx);
+                if (!inst.empty() && !pName.empty() && !rhs.empty()) {
+                    graph.defparams.push_back(DefparamOverride{curMod, fileKey, inst, pName, rhs});
+                }
+            };
+            for (std::size_t k = i + 1; k < semi; ++k) {
+                if (toks[k].kind == parser::HdlTokenKind::Symbol) {
+                    const auto& sym = toks[k].text;
+                    if (sym == "(") ++pD;
+                    else if (sym == ")") { if (pD > 0) --pD; }
+                    else if (sym == "{") ++bD;
+                    else if (sym == "}") { if (bD > 0) --bD; }
+                    else if (sym == "[") ++sD;
+                    else if (sym == "]") { if (sD > 0) --sD; }
+                    else if (sym == "," && pD == 0 && bD == 0 && sD == 0) {
+                        flushDefp(itemStart, k);
+                        itemStart = k + 1;
                     }
                 }
-                if (!precededByMemberOp) {
-                    std::size_t probe = i;
-                    skipWs(probe);
-                    if (probe < text.size() && text[probe] == '#') {
-                        ++probe;
-                        if (auto paramArgs = readBalanced(probe, '(', ')')) {
-                            const std::string instName = readIdent(probe);
-                            skipWs(probe);
-                            if (!instName.empty() && !kNonInstKeywords.contains(instName) &&
-                                probe < text.size() && text[probe] == '(') {
+            }
+            flushDefp(itemStart, semi);
+            i = (semi < toks.size()) ? semi + 1 : toks.size();
+            continue;
+        }
+
+        if (!curMod.empty() && !kNonInstKeywords.contains(tok) && !tok.starts_with('$')) {
+            const bool precededByMemberOp = (i > 0) && toks[i - 1].kind == parser::HdlTokenKind::Symbol &&
+                (toks[i - 1].text == "." || toks[i - 1].text == ":" || toks[i - 1].text == "$" || toks[i - 1].text == "`");
+            if (!precededByMemberOp) {
+                // Case 1: Parameterized instantiation `childMod # ( ... ) instName [optional array] (`
+                if (isSym(i + 1, "#") && isSym(i + 2, "(")) {
+                    if (auto afterParams = matchBalanced(i + 2, "(", ")")) {
+                        std::size_t probe = *afterParams;
+                        if (isIdent(probe) && !kNonInstKeywords.contains(toks[probe].text)) {
+                            const std::string instName = toks[probe].text;
+                            ++probe;
+                            if (isSym(probe, "[")) {
+                                if (auto afterArr = matchBalanced(probe, "[", "]")) probe = *afterArr;
+                            }
+                            if (isSym(probe, "(")) {
                                 ModuleInstOverride ov;
                                 ov.parentModule = curMod;
+                                ov.parentFileKey = fileKey;
                                 ov.childModule = tok;
                                 ov.instName = instName;
-                                for (const auto& arg : splitTopLevelCommas(*paramArgs)) {
-                                    if (arg.empty()) continue;
-                                    if (arg[0] == '.') {
-                                        std::size_t ap = 1;
-                                        while (ap < arg.size() && std::isspace(static_cast<unsigned char>(arg[ap]))) ++ap;
-                                        const std::size_t ns = ap;
-                                        while (ap < arg.size() && isVerilogIdentChar(static_cast<unsigned char>(arg[ap]))) ++ap;
-                                        const std::string pName = arg.substr(ns, ap - ns);
-                                        while (ap < arg.size() && std::isspace(static_cast<unsigned char>(arg[ap]))) ++ap;
-                                        if (!pName.empty() && ap < arg.size() && arg[ap] == '(') {
-                                            std::size_t vs = ++ap;
-                                            int pd = 1;
-                                            bool ins = false;
-                                            while (ap < arg.size() && pd > 0) {
-                                                if (ins) {
-                                                    if (arg[ap] == '\\' && ap + 1 < arg.size()) { ap += 2; continue; }
-                                                    if (arg[ap] == '"') ins = false;
-                                                    ++ap;
-                                                    continue;
-                                                }
-                                                if (arg[ap] == '"') { ins = true; ++ap; continue; }
-                                                if (arg[ap] == '(') ++pd;
-                                                else if (arg[ap] == ')') --pd;
-                                                ++ap;
+
+                                const std::size_t pBegin = i + 3;
+                                const std::size_t pEnd = *afterParams - 1;
+                                int pD = 0, bD = 0, sD = 0;
+                                std::size_t argStart = pBegin;
+                                auto flushArg = [&](std::size_t sIdx, std::size_t eIdx) {
+                                    if (sIdx >= eIdx) return;
+                                    if (isSym(sIdx, ".") && isIdent(sIdx + 1) && isSym(sIdx + 2, "(")) {
+                                        if (auto afterVal = matchBalanced(sIdx + 2, "(", ")")) {
+                                            const std::string pName = toks[sIdx + 1].text;
+                                            const std::string valExpr = reconstructTokenExpr(toks, sIdx + 3, *afterVal - 1);
+                                            if (!pName.empty() && !valExpr.empty()) {
+                                                ov.namedOverrides.emplace_back(pName, valExpr);
                                             }
-                                            if (pd == 0) {
-                                                ov.namedOverrides.emplace_back(
-                                                    pName, trimAsciiWhitespace(std::string_view(arg).substr(vs, (ap - 1) - vs)));
-                                            }
+                                            return;
                                         }
-                                    } else {
-                                        ov.positionalOverrides.push_back(arg);
+                                    }
+                                    const std::string posExpr = reconstructTokenExpr(toks, sIdx, eIdx);
+                                    if (!posExpr.empty()) {
+                                        ov.positionalOverrides.push_back(posExpr);
+                                    }
+                                };
+                                for (std::size_t k = pBegin; k < pEnd; ++k) {
+                                    if (toks[k].kind == parser::HdlTokenKind::Symbol) {
+                                        const auto& sym = toks[k].text;
+                                        if (sym == "(") ++pD;
+                                        else if (sym == ")") { if (pD > 0) --pD; }
+                                        else if (sym == "{") ++bD;
+                                        else if (sym == "}") { if (bD > 0) --bD; }
+                                        else if (sym == "[") ++sD;
+                                        else if (sym == "]") { if (sD > 0) --sD; }
+                                        else if (sym == "," && pD == 0 && bD == 0 && sD == 0) {
+                                            flushArg(argStart, k);
+                                            argStart = k + 1;
+                                        }
                                     }
                                 }
+                                flushArg(argStart, pEnd);
                                 graph.instantiatedModules.insert(tok);
                                 graph.instantiations.push_back(std::move(ov));
                                 i = probe;
                                 continue;
                             }
                         }
-                    } else if (probe < text.size() && isVerilogIdentStart(static_cast<unsigned char>(text[probe]))) {
-                        const std::string instName = readIdent(probe);
-                        skipWs(probe);
-                        if (!instName.empty() && !kNonInstKeywords.contains(instName) &&
-                            probe < text.size() && text[probe] == '(') {
-                            ModuleInstOverride ov;
-                            ov.parentModule = curMod;
-                            ov.childModule = tok;
-                            ov.instName = instName;
-                            graph.instantiatedModules.insert(tok);
-                            graph.instantiations.push_back(std::move(ov));
-                        }
+                    }
+                } else if (isIdent(i + 1) && !kNonInstKeywords.contains(toks[i + 1].text)) {
+                    // Case 2: Unparameterized instantiation `childMod instName [optional array] (`
+                    std::size_t probe = i + 2;
+                    if (isSym(probe, "[")) {
+                        if (auto afterArr = matchBalanced(probe, "[", "]")) probe = *afterArr;
+                    }
+                    if (isSym(probe, "(")) {
+                        ModuleInstOverride ov;
+                        ov.parentModule = curMod;
+                        ov.parentFileKey = fileKey;
+                        ov.childModule = tok;
+                        ov.instName = toks[i + 1].text;
+                        graph.instantiatedModules.insert(tok);
+                        graph.instantiations.push_back(std::move(ov));
                     }
                 }
             }
-            continue;
         }
         ++i;
     }
@@ -2869,7 +2946,9 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
     constexpr std::size_t kMaxIncludeDepth = 64;
 
     std::vector<PendingReadmemCall> pendingReadmems;
-    std::vector<std::string> scannedStrippedSources;
+    std::vector<std::filesystem::path> scannedFilePaths;
+    std::unordered_set<std::string> seenGraphFileKeys;
+    std::unordered_map<std::string, std::unordered_map<std::string, PreprocMacroDef>> macrosByFileKey;
 
     auto initMacroTable = [&]() {
         std::unordered_map<std::string, PreprocMacroDef> macros;
@@ -2933,6 +3012,10 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         }
         ++scannedFilesCount;
         addUniqueDep(res, seenRaw, curFile);
+        const std::string curFileKey = core::pathToUtf8(curFile);
+        if (seenGraphFileKeys.insert(curFileKey).second) {
+            scannedFilePaths.push_back(curFile);
+        }
 
         std::ifstream ifs(curFile, std::ios::binary);
         if (!ifs) return;
@@ -2940,21 +3023,10 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         ss << ifs.rdbuf();
         const std::string rawText = ss.str();
         if (rawText.find('`') == std::string::npos && rawText.find("$readmem") == std::string::npos) {
-            if (rawText.find("#(") != std::string::npos ||
-                rawText.find("defparam") != std::string::npos ||
-                rawText.find("parameter") != std::string::npos) {
-                scannedStrippedSources.push_back(stripVerilogCommentsPreservingStrings(rawText));
-            }
+            macrosByFileKey[curFileKey] = macros;
             return;
         }
         const std::string stripped = stripVerilogCommentsPreservingStrings(rawText);
-        if (stripped.find("$readmem") != std::string::npos ||
-            stripped.find("#(") != std::string::npos ||
-            stripped.find("defparam") != std::string::npos ||
-            stripped.find("parameter") != std::string::npos ||
-            stripped.find("localparam") != std::string::npos) {
-            scannedStrippedSources.push_back(stripped);
-        }
         const auto curDir = curFile.parent_path();
 
         std::vector<PreprocCondFrame> condStack;
@@ -3302,6 +3374,7 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
             }
             ++i;
         }
+        macrosByFileKey[curFileKey] = macros;
         if (!condStack.empty()) {
             res.uncertainDynamicDep = true;
             if (res.uncertainReason.empty()) res.uncertainReason = "unclosed_conditional_directive";
@@ -3316,13 +3389,19 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
 
     if (!pendingReadmems.empty()) {
         ModuleParamGraph graph;
-        for (const auto& srcText : scannedStrippedSources) {
-            parseModuleGraphFromStripped(srcText, graph);
+        for (const auto& sfPath : scannedFilePaths) {
+            std::ifstream gfs(sfPath, std::ios::binary);
+            if (!gfs) continue;
+            std::ostringstream gss;
+            gss << gfs.rdbuf();
+            const core::SourceFile sf(sfPath, core::HdlLanguage::Verilog, gss.str());
+            const auto toks = parser::tokenize(sf);
+            parseModuleGraphFromTokens(toks, core::pathToUtf8(sfPath), graph);
         }
 
-        std::map<std::pair<std::string, std::string>, std::vector<std::pair<std::string, std::string>>> defparamByInst;
+        std::map<std::pair<std::string, std::string>, std::vector<std::tuple<std::string, std::string, std::string>>> defparamByInst;
         for (const auto& dp : graph.defparams) {
-            defparamByInst[{dp.parentModule, dp.targetInst}].emplace_back(dp.paramName, dp.expr);
+            defparamByInst[{dp.parentModule, dp.targetInst}].emplace_back(dp.paramName, dp.expr, dp.parentFileKey);
         }
 
         using ParamEnv = std::unordered_map<std::string, std::string>;
@@ -3366,9 +3445,13 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         };
 
         const auto baseMacros = initMacroTable();
-        auto resolveInParent = [&](const std::string& expr, const ParamEnv& parentEnv) -> std::string {
+        auto resolveInParent = [&](const std::string& expr,
+                                   const ParamEnv& parentEnv,
+                                   const std::string& parentFileKey) -> std::string {
+            const auto mit = macrosByFileKey.find(parentFileKey);
+            const auto& parentMacros = (mit != macrosByFileKey.end()) ? mit->second : baseMacros;
             std::unordered_set<std::string> vis;
-            if (auto v = evalVerilogStringExpr(expr, parentEnv, baseMacros, vis, 0)) {
+            if (auto v = evalVerilogStringExpr(expr, parentEnv, parentMacros, vis, 0)) {
                 std::string quoted = "\"";
                 for (char ch : *v) {
                     if (ch == '\\' || ch == '"') quoted.push_back('\\');
@@ -3413,16 +3496,17 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                     for (const auto& spec : childSpecs) {
                         if (spec.isLocalparam) continue;
                         if (posIdx >= inst.positionalOverrides.size()) break;
-                        childEnv[spec.name] = resolveInParent(inst.positionalOverrides[posIdx++], parentEnv);
+                        childEnv[spec.name] = resolveInParent(
+                            inst.positionalOverrides[posIdx++], parentEnv, inst.parentFileKey);
                     }
                 }
                 for (const auto& [pName, pExpr] : inst.namedOverrides) {
-                    childEnv[pName] = resolveInParent(pExpr, parentEnv);
+                    childEnv[pName] = resolveInParent(pExpr, parentEnv, inst.parentFileKey);
                 }
                 if (const auto dpit = defparamByInst.find({parentMod, inst.instName});
                     dpit != defparamByInst.end()) {
-                    for (const auto& [pName, pExpr] : dpit->second) {
-                        childEnv[pName] = resolveInParent(pExpr, parentEnv);
+                    for (const auto& [pName, pExpr, dpFileKey] : dpit->second) {
+                        childEnv[pName] = resolveInParent(pExpr, parentEnv, dpFileKey);
                     }
                 }
                 if (addEnv(inst.childModule, childEnv)) {
@@ -3448,6 +3532,20 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                     }
                 } else {
                     recordResolvedRomPath(*resolved);
+                }
+            }
+            // Also conservatively protect an existing default-parameter ROM file (e.g. `default.hex`)
+            // without marking uncertain if an overridden module's unused default does not exist.
+            if (!call.moduleName.empty() && graph.moduleParams.contains(call.moduleName)) {
+                const auto defEnv = makeDefaultEnv(call.moduleName);
+                std::unordered_set<std::string> visDef;
+                if (auto defResolved = evalVerilogStringExpr(call.argExpr, defEnv, call.macros, visDef, 0);
+                    defResolved && !defResolved->empty()) {
+                    const auto defPath = joinPreservingSymlinkDotDot(cwd, core::pathFromUtf8(*defResolved));
+                    std::error_code defEc;
+                    if (std::filesystem::is_regular_file(defPath, defEc) && !defEc) {
+                        addUniqueDep(res, seenRaw, defPath);
+                    }
                 }
             }
         }

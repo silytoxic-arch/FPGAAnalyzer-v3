@@ -792,6 +792,69 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         outputPath.has_value() || writeBaselinePath.has_value() ||
         exportHierarchyXmlPath.has_value() || exportRulesetPath.has_value();
 
+#if defined(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK)
+    // M3-B-CLOSE-03: Isolated test-only build hook (NEVER compiled into formal Release binaries).
+    // Enables controlling precheck visibility and recording real CLI cache-hit / dependency-merge /
+    // secondary-check / write-call sequence, plus optional mutant verification of test sensitivity.
+    struct TestCacheSecondaryTrace {
+        std::string traceFilePath;
+        std::string omitBasename;
+        bool mutantSkipSecondary{false};
+        std::vector<std::string> events;
+        std::string cacheEntryPath;
+        std::vector<std::string> mergedDeps;
+        std::size_t writeCalls{0};
+        int exitCode{-1};
+
+        TestCacheSecondaryTrace() {
+            if (const char* tf = std::getenv("FPGA_TEST_CACHE_TRACE_FILE"); tf && *tf) {
+                traceFilePath = tf;
+            }
+            if (const char* ob = std::getenv("FPGA_TEST_OMIT_PRECHECK_DEP_BASENAME"); ob && *ob) {
+                omitBasename = ob;
+            }
+            if (const char* ms = std::getenv("FPGA_TEST_MUTANT_SKIP_CACHE_SECONDARY_CHECK");
+                ms && std::string_view(ms) == "1") {
+                mutantSkipSecondary = true;
+            }
+        }
+        static std::string esc(std::string_view s) {
+            std::string out;
+            out.reserve(s.size() + 4);
+            for (char c : s) {
+                if (c == '\\') out += "\\\\";
+                else if (c == '"') out += "\\\"";
+                else if (c == '\n') out += "\\n";
+                else if (c == '\r') out += "\\r";
+                else out.push_back(c);
+            }
+            return out;
+        }
+        ~TestCacheSecondaryTrace() {
+            if (traceFilePath.empty()) return;
+            std::ofstream ofs(core::pathFromUtf8(traceFilePath), std::ios::binary | std::ios::trunc);
+            if (!ofs) return;
+            ofs << "{\"precheck_omitted_basename\":\"" << esc(omitBasename) << "\","
+                << "\"mutant_skip_secondary_check\":" << (mutantSkipSecondary ? "true" : "false") << ","
+                << "\"cache_entry_path\":\"" << esc(cacheEntryPath) << "\","
+                << "\"cache_merged_deps_count\":" << mergedDeps.size() << ","
+                << "\"cache_merged_deps\":[";
+            for (std::size_t idx = 0; idx < mergedDeps.size(); ++idx) {
+                if (idx > 0) ofs << ",";
+                ofs << "\"" << esc(mergedDeps[idx]) << "\"";
+            }
+            ofs << "],\"write_calls\":" << writeCalls
+                << ",\"exit_code\":" << exitCode
+                << ",\"events\":[";
+            for (std::size_t idx = 0; idx < events.size(); ++idx) {
+                if (idx > 0) ofs << ",";
+                ofs << "\"" << esc(events[idx]) << "\"";
+            }
+            ofs << "]}\n";
+        }
+    } testCacheTrace;
+#endif
+
     auto validateAllOutputTargets = [&](const std::vector<std::filesystem::path>& curInputs,
                                         const std::vector<std::filesystem::path>& extraResolvedDeps,
                                         std::vector<std::filesystem::path>* activeProtectedOut = nullptr,
@@ -802,7 +865,14 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         }
         bool incFlag = false;
         std::string incReason;
-        const auto prot = buildProtectedPaths(curInputs, extraResolvedDeps, &incFlag, &incReason);
+        auto prot = buildProtectedPaths(curInputs, extraResolvedDeps, &incFlag, &incReason);
+#if defined(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK)
+        if (!testCacheTrace.omitBasename.empty()) {
+            prot.erase(std::remove_if(prot.begin(), prot.end(), [&](const std::filesystem::path& p) {
+                return core::pathToUtf8(p.filename()) == testCacheTrace.omitBasename;
+            }), prot.end());
+        }
+#endif
         activeDiscoveryIncomplete = activeDiscoveryIncomplete || incFlag;
         if (activeDiscoveryIncompleteReason.empty() && !incReason.empty()) {
             activeDiscoveryIncompleteReason = incReason;
@@ -812,7 +882,11 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         // When Yosys is OFF, enforce fail-closed immediately at pre-check; when Yosys is ON, allow Yosys -E deps.d
         // to first discover exact physical runtime dependencies (ZERO files are written before post-check!),
         // and then enforce BOTH exact collision AND fail-closed before ANY disk write.
-        return checkNamedOutputsAgainstProtected(prot, !analysisOptions.enableYosysBackend);
+        const bool ok = checkNamedOutputsAgainstProtected(prot, !analysisOptions.enableYosysBackend);
+#if defined(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK)
+        testCacheTrace.events.push_back(ok ? "precheck_passed" : "precheck_rejected");
+#endif
+        return ok;
     };
 
     std::vector<std::filesystem::path> activeProtectedPaths;
@@ -885,18 +959,28 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         if (outputPath) {
             // M3-B-R01 / M3-B-R-F01: Re-verify OS physical file identity and incomplete-discovery
             // fail-closed guard right before atomic replacement!
-            if (const auto hit = core::findProtectedPathCollision(*outputPath, activeProtectedPaths)) {
-                err << "拒绝覆盖受保护文件（写前复核）：--output 目标（" << core::pathToUtf8(*outputPath)
-                    << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
-                return false;
+            bool skipEmitGuard = false;
+#if defined(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK)
+            skipEmitGuard = testCacheTrace.mutantSkipSecondary;
+#endif
+            if (!skipEmitGuard) {
+                if (const auto hit = core::findProtectedPathCollision(*outputPath, activeProtectedPaths)) {
+                    err << "拒绝覆盖受保护文件（写前复核）：--output 目标（" << core::pathToUtf8(*outputPath)
+                        << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
+                    return false;
+                }
+                if (activeDiscoveryIncomplete && pathExistsOrSymlink(*outputPath)) {
+                    err << "拒绝覆盖已存在文件（写前复核，依赖发现不完整，原因："
+                        << (activeDiscoveryIncompleteReason.empty() ? "unresolved_dynamic_dependency" : activeDiscoveryIncompleteReason)
+                        << "）：--output 目标（" << core::pathToUtf8(*outputPath)
+                        << "）可能为工程隐式依赖。请改用尚不存在的新文件路径、独立输出目录或标准输出。\n";
+                    return false;
+                }
             }
-            if (activeDiscoveryIncomplete && pathExistsOrSymlink(*outputPath)) {
-                err << "拒绝覆盖已存在文件（写前复核，依赖发现不完整，原因："
-                    << (activeDiscoveryIncompleteReason.empty() ? "unresolved_dynamic_dependency" : activeDiscoveryIncompleteReason)
-                    << "）：--output 目标（" << core::pathToUtf8(*outputPath)
-                    << "）可能为工程隐式依赖。请改用尚不存在的新文件路径、独立输出目录或标准输出。\n";
-                return false;
-            }
+#if defined(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK)
+            ++testCacheTrace.writeCalls;
+            testCacheTrace.events.push_back("atomic_write_called");
+#endif
             std::string writeErr;
             if (!core::atomicWriteFile(*outputPath, payload, writeErr)) {
                 err << "无法写入报告文件：" << writeErr << '\n';
@@ -998,9 +1082,12 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             inputs, analysisOptions, format, failOn, failOnRegression, baselinePath, compareReportPath,
             requireCompleteAnalysis);
         if (diskCacheFingerprint) {
+#if defined(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK)
+            testCacheTrace.events.push_back("cache_lookup");
+#endif
             if (const auto hit = analysis::tryLoadDiskReportCache(*cacheDirPath, *diskCacheFingerprint, format)) {
                 if (hit->completenessStatus == "complete") {
-                    // M3-B-R01: Re-validate ALL outputs against cached resolved dependencies BEFORE writing!
+                    // M3-B-R01 / M3-B-CLOSE-03: Re-validate ALL outputs against cached resolved dependencies BEFORE writing!
                     std::vector<std::filesystem::path> cachedDepPaths;
                     cachedDepPaths.reserve(hit->dependencies.size());
                     for (const auto& dep : hit->dependencies) {
@@ -1008,13 +1095,42 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
                             cachedDepPaths.push_back(core::pathFromUtf8(dep.normalizedPath));
                         }
                     }
+#if defined(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK)
+                    testCacheTrace.events.push_back("cache_hit");
+                    testCacheTrace.cacheEntryPath = core::pathToUtf8(hit->cacheFilePath);
+                    for (const auto& dep : hit->dependencies) {
+                        if (!dep.normalizedPath.empty()) testCacheTrace.mergedDeps.push_back(dep.normalizedPath);
+                    }
+                    testCacheTrace.events.push_back("deps_merged");
+                    if (!testCacheTrace.mutantSkipSecondary) {
+                        if (!revalidateOutputsWithExtraDeps(cachedDepPaths)) {
+                            testCacheTrace.events.push_back("secondary_check_rejected");
+                            testCacheTrace.exitCode = 2;
+                            return 2;
+                        }
+                        testCacheTrace.events.push_back("secondary_check_passed");
+                    } else {
+                        testCacheTrace.events.push_back("mutant_secondary_check_skipped");
+                    }
+#else
                     if (!revalidateOutputsWithExtraDeps(cachedDepPaths)) {
                         return 2;
                     }
-                    if (!emitRenderedPayload(hit->payload)) return 2;
+#endif
+                    if (!emitRenderedPayload(hit->payload)) {
+#if defined(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK)
+                        testCacheTrace.exitCode = 2;
+#endif
+                        return 2;
+                    }
                     // Recompute exit code per M3-B03 / M3-B04 priority (2 > 3 > 1 > 0)
-                    if (requireCompleteAnalysis && hit->completenessStatus != "complete") return 3;
-                    return hit->hasGateViolation ? 1 : 0;
+                    const int hitRc = (requireCompleteAnalysis && hit->completenessStatus != "complete")
+                        ? 3
+                        : (hit->hasGateViolation ? 1 : 0);
+#if defined(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK)
+                    testCacheTrace.exitCode = hitRc;
+#endif
+                    return hitRc;
                 }
             }
         }

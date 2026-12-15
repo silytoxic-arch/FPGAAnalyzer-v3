@@ -294,7 +294,7 @@ void extractPreviousReportMetadata(std::string_view jsonText, PreviousReportLoad
         }
     }
 
-    // 1e. Extract summary.filesAnalyzed if present (to verify real project inputs never mark discovery not_applicable)
+    // 1e. Extract summary.filesAnalyzed & yosysBackend/comparison cross-check context
     std::optional<std::size_t> summaryFilesAnalyzed;
     if (const auto* sumObj = root.field("summary")) {
         if (!sumObj->isObject()) {
@@ -310,6 +310,26 @@ void extractPreviousReportMetadata(std::string_view jsonText, PreviousReportLoad
             }
         }
     }
+    StageCrossCheckContext stageCrossCtx;
+    if (const auto* ybObj = root.field("yosysBackend")) {
+        if (!ybObj->isObject()) {
+            failContradiction("yosysBackend 字段类型错误（应为对象）");
+            return;
+        }
+        if (const auto* req = ybObj->field("requested")) {
+            if (const auto* b = req->asBool()) stageCrossCtx.yosysBackendRequested = *b;
+            else { failContradiction("yosysBackend.requested 类型错误（应为布尔值）"); return; }
+        }
+        if (const auto* st = ybObj->field("state")) {
+            if (const auto* s = st->asString()) stageCrossCtx.yosysBackendState = *s;
+            else { failContradiction("yosysBackend.state 类型错误（应为字符串）"); return; }
+        }
+        if (const auto* ns = ybObj->field("netlistSource")) {
+            if (const auto* s = ns->asString()) stageCrossCtx.yosysNetlistSource = *s;
+            else { failContradiction("yosysBackend.netlistSource 类型错误（应为字符串）"); return; }
+        }
+    }
+    stageCrossCtx.hasComparisonSection = (root.field("comparison") != nullptr);
 
     // 2. Extract top-level errors array if present
     if (const auto* errsVal = root.field("errors")) {
@@ -562,12 +582,39 @@ void extractPreviousReportMetadata(std::string_view jsonText, PreviousReportLoad
     }
     // Verify every requested stage exists and is not marked not_requested
     for (const auto& reqStg : requestedStageSet) {
+        if (!isKnownCompletenessStage(reqStg)) {
+            failContradiction("analysisCompleteness.requestedStages 包含未知阶段：" + reqStg);
+            continue;
+        }
         const auto it = stageMap.find(reqStg);
         if (it == stageMap.end()) {
             failContradiction("analysisCompleteness.requestedStages 包含阶段 " + reqStg +
                 "，但 stages 列表中缺失该阶段");
         } else if (it->second.first == "not_requested") {
             failContradiction("阶段 " + reqStg + " 位于 requestedStages 但状态为 not_requested");
+        }
+    }
+
+    // M3-B-CLOSE-02: Validate EVERY stage against the production-shared legal
+    // (stage, requested, applicability, state, evidenceSource) combination table
+    // and cross-stage coherence rules (whole-report disk cache vs single-stage L2 reuse,
+    // yosysBackend requested/state/netlistSource, and comparison section consistency).
+    {
+        std::vector<StageEvidenceObservation> observations;
+        observations.reserve(stageMap.size());
+        for (const auto& [stName, pairVal] : stageMap) {
+            observations.push_back(StageEvidenceObservation{
+                stName,
+                requestedStageSet.contains(stName),
+                pairVal.first,
+                pairVal.second
+            });
+        }
+        std::vector<std::string> comboErrors;
+        if (!validateAllStageEvidenceCombinations(effectiveScope, observations, stageCrossCtx, comboErrors)) {
+            for (const auto& ce : comboErrors) {
+                failContradiction(ce);
+            }
         }
     }
     // M3-B-R-F02: Real project inputs MUST NOT mark discovery (or any core project stage) as not_applicable/not_requested!

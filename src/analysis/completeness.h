@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,9 +55,51 @@ struct AnalysisCompleteness {
     bool operator==(const AnalysisCompleteness&) const = default;
 };
 
+// M3-B-CLOSE-02: Authoritative production-shared legal stage/request/applicability/state/evidence
+// combination table. Shared by completeness reduction and historical previous-report validation
+// (identical contract on Rust ON and Rust OFF).
+struct StageEvidenceRuleEntry {
+    std::string_view stage;            // Canonical stage name
+    bool requested;                    // Must be present in requestedStages
+    bool applicable;                   // Whether stage is applicable to the workload/scope
+    std::string_view state;            // Execution state enum
+    std::string_view evidenceSource;   // Evidence source enum
+    std::string_view scopeConstraint;  // "any", "project", "project_or_count_only", "non_project", "no_work"
+    std::string_view cacheGranularity; // "none", "whole_report_cache", "single_stage_reuse", "live_or_external"
+};
+
+struct StageEvidenceObservation {
+    std::string stage;
+    bool requested{false};
+    std::string state;
+    std::string evidenceSource;
+};
+
+struct StageCrossCheckContext {
+    std::optional<bool> yosysBackendRequested;
+    std::optional<std::string> yosysBackendState;
+    std::optional<std::string> yosysNetlistSource;
+    std::optional<bool> hasComparisonSection;
+};
+
 [[nodiscard]] std::string_view completenessStatusName(CompletenessStatus status) noexcept;
 [[nodiscard]] std::string_view stageCompletenessStateName(StageCompletenessState state) noexcept;
 [[nodiscard]] bool parseCompletenessStatus(std::string_view text, CompletenessStatus& out) noexcept;
+
+[[nodiscard]] std::span<const StageEvidenceRuleEntry> stageEvidenceLegalCombinations() noexcept;
+[[nodiscard]] bool isKnownCompletenessStage(std::string_view stage) noexcept;
+[[nodiscard]] bool validateStageEvidenceCombination(
+    std::string_view stage,
+    bool requested,
+    std::string_view scope,
+    std::string_view state,
+    std::string_view evidenceSource,
+    std::string& errorDetailOut);
+[[nodiscard]] bool validateAllStageEvidenceCombinations(
+    std::string_view scope,
+    std::span<const StageEvidenceObservation> observations,
+    const StageCrossCheckContext& context,
+    std::vector<std::string>& errorsOut);
 
 // Single authoritative completeness reducer shared by Analyzer, CLI, GUI, ReportWriter, and Cache.
 // Must be re-invoked after CLI attaches historical comparison or cache metadata, prior to

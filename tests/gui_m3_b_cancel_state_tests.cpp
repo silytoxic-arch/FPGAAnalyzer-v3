@@ -244,6 +244,35 @@ int main(int argc, char* argv[]) {
               "GUI state 6 (Success recovery): switching project mid-run recovers cleanly to Complete");
         check(autoFixAction->isEnabled(), "GUI state 6: autoFixAction re-enabled on clean Complete");
 
+        // 6b. M3-B-CLOSE-01: Cross-file `# (.FILE("init.hex"))` & `#/*foo*/(` ROM export protection in GUI
+        {
+            const fs::path projClose01 = tmpRoot / "proj_close01_gui";
+            fs::create_directories(projClose01);
+            writeFile(projClose01 / "default.hex", "11\n22\n");
+            writeFile(projClose01 / "init.hex", "AA\nBB\n");
+            writeFile(projClose01 / "child.v",
+                "module child(input wire a, output wire [7:0] q);\n"
+                "  parameter FILE = \"default.hex\";\n"
+                "  reg [7:0] mem [0:1];\n"
+                "  initial $readmemh(FILE, mem);\n"
+                "  assign q = mem[a];\n"
+                "endmodule\n");
+            writeFile(projClose01 / "main.v",
+                "module top(input wire a, output wire [7:0] q);\n"
+                "  child # /*gui*/ (.FILE(\"init.hex\")) u(a,q);\n"
+                "endmodule\n");
+            win.openProjectPath(QString::fromStdString(core::pathToUtf8(projClose01)));
+            waitUntilIdle(win);
+            QString exportErr;
+            const bool initBlocked = !win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(projClose01 / "init.hex")),
+                QByteArray("SHOULD_NOT_OVERWRITE"), exportErr);
+            std::ifstream ifsInit(projClose01 / "init.hex", std::ios::binary);
+            const std::string initAfter((std::istreambuf_iterator<char>(ifsInit)), {});
+            check(initBlocked && initAfter == "AA\nBB\n",
+                  "GUI CLOSE-01: exportReportBytesToPath blocks overwriting cross-file #/*gui*/( ROM init.hex");
+        }
+
         // 7. Close window while running -> no hang / no use-after-free on destructor!
         win.triggerAnalysis();
         win.close();

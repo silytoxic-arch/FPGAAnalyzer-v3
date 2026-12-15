@@ -4,10 +4,244 @@
 #include "core/platform_path.h"
 
 #include <algorithm>
+#include <array>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 
 namespace fpga::analysis {
+
+namespace {
+
+// M3-B-CLOSE-02: Single authoritative production table enumerating every legal
+// (stage, requested, applicable, state, evidenceSource, scopeConstraint, cacheGranularity)
+// combination actually emitted by reduceAnalysisCompleteness().
+// Whole-report cache (`disk_report_cache`) is explicitly separated from single-stage reuse
+// (`l2_netlist_cache` for yosys only; `incremental_file_cache` for parse/semantic only).
+constexpr std::array<StageEvidenceRuleEntry, 44> kStageEvidenceLegalTable{{
+    // --- Stage 1: discovery (always requested & applicable in all scopes) ---
+    {"discovery",  true,  true,  "succeeded",       "live_execution",         "any",                  "live_or_external"},
+    {"discovery",  true,  true,  "reused_verified", "disk_report_cache",      "any",                  "whole_report_cache"},
+    {"discovery",  true,  true,  "partial",         "live_execution",         "any",                  "live_or_external"},
+    {"discovery",  true,  true,  "failed",          "live_execution",         "any",                  "live_or_external"},
+    {"discovery",  true,  true,  "cancelled",       "live_execution",         "any",                  "live_or_external"},
+
+    // --- Stage 2: preprocess ---
+    {"preprocess", false, false, "not_requested",   "none",                   "non_project",          "none"},
+    {"preprocess", true,  true,  "succeeded",       "live_execution",         "project",              "live_or_external"},
+    {"preprocess", true,  true,  "reused_verified", "disk_report_cache",      "project",              "whole_report_cache"},
+    {"preprocess", true,  true,  "partial",         "live_execution",         "project",              "live_or_external"},
+    {"preprocess", true,  true,  "failed",          "live_execution",         "project",              "live_or_external"},
+    {"preprocess", true,  true,  "failed",          "none",                   "project",              "none"},
+    {"preprocess", true,  true,  "cancelled",       "live_execution",         "project",              "live_or_external"},
+
+    // --- Stage 3: parse ---
+    {"parse",      false, false, "not_requested",   "none",                   "no_work",              "none"},
+    {"parse",      true,  true,  "succeeded",       "live_execution",         "project_or_count_only","live_or_external"},
+    {"parse",      true,  true,  "reused_verified", "disk_report_cache",      "project_or_count_only","whole_report_cache"},
+    {"parse",      true,  true,  "reused_verified", "incremental_file_cache", "project_or_count_only","single_stage_reuse"},
+    {"parse",      true,  true,  "partial",         "live_execution",         "project_or_count_only","live_or_external"},
+    {"parse",      true,  true,  "failed",          "live_execution",         "project_or_count_only","live_or_external"},
+    {"parse",      true,  true,  "failed",          "none",                   "project_or_count_only","none"},
+    {"parse",      true,  true,  "cancelled",       "live_execution",         "project_or_count_only","live_or_external"},
+
+    // --- Stage 4: semantic ---
+    {"semantic",   false, false, "not_requested",   "none",                   "non_project",          "none"},
+    {"semantic",   true,  true,  "succeeded",       "live_execution",         "project",              "live_or_external"},
+    {"semantic",   true,  true,  "reused_verified", "disk_report_cache",      "project",              "whole_report_cache"},
+    {"semantic",   true,  true,  "reused_verified", "incremental_file_cache", "project",              "single_stage_reuse"},
+    {"semantic",   true,  true,  "partial",         "live_execution",         "project",              "live_or_external"},
+    {"semantic",   true,  true,  "failed",          "live_execution",         "project",              "live_or_external"},
+    {"semantic",   true,  true,  "failed",          "none",                   "project",              "none"},
+    {"semantic",   true,  true,  "cancelled",       "live_execution",         "project",              "live_or_external"},
+
+    // --- Stage 5: rules ---
+    {"rules",      false, false, "not_requested",   "none",                   "non_project",          "none"},
+    {"rules",      true,  true,  "succeeded",       "live_execution",         "project",              "live_or_external"},
+    {"rules",      true,  true,  "reused_verified", "disk_report_cache",      "project",              "whole_report_cache"},
+    {"rules",      true,  true,  "partial",         "live_execution",         "project",              "live_or_external"},
+    {"rules",      true,  true,  "failed",          "live_execution",         "project",              "live_or_external"},
+    {"rules",      true,  true,  "failed",          "none",                   "project",              "none"},
+    {"rules",      true,  true,  "cancelled",       "live_execution",         "project",              "live_or_external"},
+
+    // --- Stage 6: yosys (l2_netlist_cache is EXCLUSIVELY valid here, and ONLY when requested in project scope) ---
+    {"yosys",      false, false, "not_requested",   "none",                   "any",                  "none"},
+    {"yosys",      true,  true,  "succeeded",       "live_execution",         "project",              "live_or_external"},
+    {"yosys",      true,  true,  "reused_verified", "l2_netlist_cache",       "project",              "single_stage_reuse"},
+    {"yosys",      true,  false, "not_applicable",  "live_execution",         "project",              "live_or_external"},
+    {"yosys",      true,  true,  "partial",         "live_execution",         "project",              "live_or_external"},
+    {"yosys",      true,  true,  "partial",         "l2_netlist_cache",       "project",              "single_stage_reuse"},
+    {"yosys",      true,  true,  "failed",          "live_execution",         "project",              "live_or_external"},
+    {"yosys",      true,  true,  "failed",          "none",                   "project",              "none"},
+    {"yosys",      true,  true,  "cancelled",       "live_execution",         "project",              "live_or_external"},
+}};
+
+constexpr std::array<StageEvidenceRuleEntry, 5> kComparisonLegalTable{{
+    // --- Stage 7: comparison (previous_report is EXCLUSIVELY valid here; NEVER any netlist/report cache) ---
+    {"comparison", false, false, "not_requested",   "none",                   "any",                  "none"},
+    {"comparison", true,  true,  "succeeded",       "previous_report",        "any",                  "live_or_external"},
+    {"comparison", true,  true,  "partial",         "previous_report",        "any",                  "live_or_external"},
+    {"comparison", true,  true,  "failed",          "previous_report",        "any",                  "live_or_external"},
+    {"comparison", true,  true,  "cancelled",       "previous_report",        "any",                  "live_or_external"},
+}};
+
+// Combined single contiguous table returned by stageEvidenceLegalCombinations().
+constexpr std::array<StageEvidenceRuleEntry, 49> buildCombinedLegalTable() {
+    std::array<StageEvidenceRuleEntry, 49> out{};
+    std::size_t idx = 0;
+    for (const auto& e : kStageEvidenceLegalTable) out[idx++] = e;
+    for (const auto& e : kComparisonLegalTable) out[idx++] = e;
+    return out;
+}
+
+constexpr auto kAllLegalStageEvidenceRules = buildCombinedLegalTable();
+
+bool matchesScopeConstraint(std::string_view scope, std::string_view constraint) noexcept {
+    if (constraint == "any") return true;
+    if (constraint == "project") return scope == "project";
+    if (constraint == "project_or_count_only") return scope == "project" || scope == "count_only";
+    if (constraint == "non_project") return scope == "count_only" || scope == "no_work";
+    if (constraint == "no_work") return scope == "no_work";
+    return false;
+}
+
+} // namespace
+
+std::span<const StageEvidenceRuleEntry> stageEvidenceLegalCombinations() noexcept {
+    return kAllLegalStageEvidenceRules;
+}
+
+bool isKnownCompletenessStage(std::string_view stage) noexcept {
+    return stage == "discovery" || stage == "preprocess" || stage == "parse" ||
+           stage == "semantic" || stage == "rules" || stage == "yosys" ||
+           stage == "comparison";
+}
+
+bool validateStageEvidenceCombination(
+    std::string_view stage,
+    bool requested,
+    std::string_view scope,
+    std::string_view state,
+    std::string_view evidenceSource,
+    std::string& errorDetailOut) {
+    if (!isKnownCompletenessStage(stage)) {
+        errorDetailOut = "未知分析阶段名称：" + std::string(stage);
+        return false;
+    }
+    for (const auto& rule : kAllLegalStageEvidenceRules) {
+        if (rule.stage == stage &&
+            rule.requested == requested &&
+            rule.state == state &&
+            rule.evidenceSource == evidenceSource &&
+            matchesScopeConstraint(scope, rule.scopeConstraint)) {
+            return true;
+        }
+    }
+    errorDetailOut = "阶段 " + std::string(stage) +
+        " 的状态与执行证据组合非法（scope=" + std::string(scope) +
+        ", requested=" + std::string(requested ? "true" : "false") +
+        ", state=" + std::string(state) +
+        ", evidenceSource=" + std::string(evidenceSource) + "）";
+    return false;
+}
+
+bool validateAllStageEvidenceCombinations(
+    std::string_view scope,
+    std::span<const StageEvidenceObservation> observations,
+    const StageCrossCheckContext& context,
+    std::vector<std::string>& errorsOut) {
+    const std::size_t initialErrors = errorsOut.size();
+    std::unordered_map<std::string_view, const StageEvidenceObservation*> byStage;
+    bool anyWholeReportCache = false;
+
+    for (const auto& obs : observations) {
+        std::string err;
+        if (!validateStageEvidenceCombination(
+                obs.stage, obs.requested, scope, obs.state, obs.evidenceSource, err)) {
+            errorsOut.push_back(std::move(err));
+        }
+        byStage[obs.stage] = &obs;
+        if (obs.evidenceSource == "disk_report_cache") {
+            anyWholeReportCache = true;
+        }
+    }
+
+    // Whole-report disk cache coherence:
+    // Whole-report `disk_report_cache` is ONLY valid for pure-static cached reports; every
+    // requested core static stage must uniformly carry (reused_verified, disk_report_cache),
+    // and yosys must remain not_requested.
+    if (anyWholeReportCache) {
+        for (const std::string_view coreStg : {"discovery", "preprocess", "parse", "semantic", "rules"}) {
+            if (const auto it = byStage.find(coreStg); it != byStage.end() && it->second->requested) {
+                if (it->second->state != "reused_verified" ||
+                    it->second->evidenceSource != "disk_report_cache") {
+                    errorsOut.push_back(
+                        "整份报告缓存（disk_report_cache）跨阶段不一致：阶段 " + std::string(coreStg) +
+                        " 实际为 state=" + it->second->state + ", evidenceSource=" + it->second->evidenceSource);
+                }
+            }
+        }
+        if (const auto yit = byStage.find("yosys"); yit != byStage.end()) {
+            if (yit->second->requested || yit->second->state != "not_requested" ||
+                yit->second->evidenceSource != "none") {
+                errorsOut.push_back(
+                    "整份静态报告缓存（disk_report_cache）禁止与已请求/已执行的 yosys 阶段混用（yosys state=" +
+                    yit->second->state + ", evidenceSource=" + yit->second->evidenceSource + "）");
+            }
+        }
+    }
+
+    // Cross-check yosys stage against yosysBackend report section when present
+    if (const auto yit = byStage.find("yosys"); yit != byStage.end()) {
+        const auto& yObs = *yit->second;
+        if (context.yosysBackendRequested.has_value()) {
+            const bool ybReq = *context.yosysBackendRequested;
+            if (!ybReq && (yObs.requested || yObs.state != "not_requested" || yObs.evidenceSource != "none")) {
+                errorsOut.push_back(
+                    "yosysBackend.requested=false（未请求 Yosys），但阶段 yosys 声明 requested=" +
+                    std::string(yObs.requested ? "true" : "false") +
+                    ", state=" + yObs.state + ", evidenceSource=" + yObs.evidenceSource);
+            }
+            if (ybReq && scope == "project" && !yObs.requested) {
+                errorsOut.push_back(
+                    "yosysBackend.requested=true，但阶段 yosys 未列入 requestedStages");
+            }
+        }
+        if (context.yosysBackendState.has_value()) {
+            const auto& ybState = *context.yosysBackendState;
+            const bool ybInapplicable = (ybState == "skipped" || ybState == "skipped-no-verilog");
+            if (ybInapplicable && (yObs.state == "succeeded" || yObs.state == "reused_verified")) {
+                errorsOut.push_back(
+                    "yosysBackend.state=" + ybState + "（阶段不适用），禁止阶段 yosys 声明 " +
+                    yObs.state + "（evidenceSource=" + yObs.evidenceSource + "）");
+            }
+            if ((ybState == "failed" || ybState == "unavailable") &&
+                (yObs.state == "succeeded" || yObs.state == "reused_verified" || yObs.state == "not_applicable")) {
+                errorsOut.push_back(
+                    "yosysBackend.state=" + ybState + "，与阶段 yosys state=" + yObs.state + " 矛盾");
+            }
+        }
+        if (context.yosysNetlistSource.has_value() && yObs.evidenceSource == "l2_netlist_cache") {
+            if (*context.yosysNetlistSource != "l2_cache") {
+                errorsOut.push_back(
+                    "阶段 yosys 声明 evidenceSource=l2_netlist_cache，但 yosysBackend.netlistSource=" +
+                    *context.yosysNetlistSource + "（非 l2_cache）");
+            }
+        }
+    }
+
+    // Cross-check comparison stage against top-level comparison section when present
+    if (const auto cit = byStage.find("comparison"); cit != byStage.end() && context.hasComparisonSection.has_value()) {
+        const auto& cObs = *cit->second;
+        if (!*context.hasComparisonSection && cObs.requested) {
+            errorsOut.push_back(
+                "阶段 comparison 声明已请求（state=" + cObs.state + ", evidenceSource=" +
+                cObs.evidenceSource + "），但报告缺少 comparison 对象");
+        }
+    }
+
+    return errorsOut.size() == initialErrors;
+}
 
 std::string_view completenessStatusName(CompletenessStatus status) noexcept {
     switch (status) {

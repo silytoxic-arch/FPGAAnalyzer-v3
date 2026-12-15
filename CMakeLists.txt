@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(FPGA_ANALYZER_BUILD_GUI "Build the Qt desktop application" ON)
 option(FPGA_ENABLE_RUST "Build and link the Rust static analysis kernel (fpga_ffi)" ON)
 option(FPGA_ENABLE_TEST_FFI_PANIC_INJECTION "Test-only Rust FFI panic injection (MUST remain OFF for formal Release builds)" OFF)
+option(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK "Test-only CLI cache-hit secondary-check integration hook (MUST remain OFF for formal Release builds)" OFF)
 option(FPGA_BUILD_BENCHMARKS "Build optional M0 benchmark and spy test targets (excluded from release packages)" OFF)
 include(CTest)
 include(GNUInstallDirs)
@@ -14,6 +15,7 @@ include(GNUInstallDirs)
 add_library(fpga_build_options INTERFACE)
 target_compile_definitions(fpga_build_options INTERFACE
     FPGA_ANALYZER_VERSION="${PROJECT_VERSION}"
+    $<$<BOOL:${FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK}>:FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK=1>
     $<$<PLATFORM_ID:Windows>:NOMINMAX>
     $<$<CXX_COMPILER_ID:MSVC>:_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR>)
 target_compile_options(fpga_build_options INTERFACE
