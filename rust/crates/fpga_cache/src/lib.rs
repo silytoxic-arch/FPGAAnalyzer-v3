@@ -2007,13 +2007,15 @@ mod tests {
         let root = mk_temp_dir("m3a_win_junc_probe");
         let proj = root.join("project");
         let inc_dir = proj.join("inc");
-        let real_a_next = proj.join("real_a").join("next");
-        let real_b_next = proj.join("real_b").join("next");
+        let real_a = proj.join("real_a");
+        let real_b = proj.join("real_b");
         let cache_dir = root.join("cache");
         fs::create_dir_all(&inc_dir).unwrap();
-        fs::create_dir_all(&real_a_next).unwrap();
-        fs::create_dir_all(&real_b_next).unwrap();
-        create_windows_junction(&proj.join("alias"), &real_a_next);
+        fs::create_dir_all(&real_a).unwrap();
+        fs::create_dir_all(&real_b).unwrap();
+        // On Windows, Win32 resolves `alias\hidden.vh` through NTFS Junction `alias -> real_a`,
+        // while `alias\..\hidden.vh` collapses lexically per Win32 GetFullPathNameW to `proj\hidden.vh`.
+        create_windows_junction(&proj.join("alias"), &real_a);
 
         let v2_ns = cache_dir.join("fpga_analyzer_yosys_l2_v2");
         fs::create_dir_all(v2_ns.join("entries")).unwrap();
@@ -2025,9 +2027,9 @@ mod tests {
         fs::write(&inc_hdr, b"`define A 1\n").unwrap();
         let dep = snapshot_dependency(&inc_hdr.to_string_lossy(), &inc_hdr).unwrap();
 
-        let uncollapsed_probe = proj.join("alias").join("..").join("hidden.vh");
+        let junc_probe = proj.join("alias").join("hidden.vh");
         let cfg = CacheConfig::new(&cache_dir);
-        let key = sha256_hex(b"m3a_win_junc_dotdot_key");
+        let key = sha256_hex(b"m3a_win_junc_probe_key");
         let tool = sha256_hex(b"m3a_win_tool");
         let payload = b"{\"modules\":{\"t\":{}}}".to_vec();
         let manifest = EntryManifest {
@@ -2043,7 +2045,7 @@ mod tests {
             last_accessed_unix_ms: now_unix_ms(),
             dependencies: vec![dep],
             negative_probes: vec![NegProbe {
-                candidate_path: uncollapsed_probe.to_string_lossy().into_owned(),
+                candidate_path: junc_probe.to_string_lossy().into_owned(),
             }],
         };
 
@@ -2051,16 +2053,18 @@ mod tests {
         assert_eq!(sha256_file_hex(&v2_sentinel).unwrap().0, v2_sha_before);
         assert_eq!(entry_lookup(&cfg, &key, &tool).status, LookupStatus::Hit);
 
-        let real_a_hdr = proj.join("real_a").join("hidden.vh");
+        // Add real_a\hidden.vh -> probe `project\alias\hidden.vh` MUST trigger StaleNegativeProbeHit!
+        let real_a_hdr = real_a.join("hidden.vh");
         fs::write(&real_a_hdr, b"`define A 2\n").unwrap();
         assert_eq!(entry_lookup(&cfg, &key, &tool).status, LookupStatus::StaleNegativeProbeHit);
 
         fs::remove_file(&real_a_hdr).unwrap();
         assert_eq!(entry_lookup(&cfg, &key, &tool).status, LookupStatus::Hit);
 
-        fs::write(proj.join("real_b").join("hidden.vh"), b"`define A 3\n").unwrap();
+        // Repoint NTFS Junction `alias` -> `real_b` where `real_b\hidden.vh` exists -> MUST invalidate!
+        fs::write(real_b.join("hidden.vh"), b"`define A 3\n").unwrap();
         fs::remove_dir(proj.join("alias")).unwrap();
-        create_windows_junction(&proj.join("alias"), &real_b_next);
+        create_windows_junction(&proj.join("alias"), &real_b);
         assert_eq!(entry_lookup(&cfg, &key, &tool).status, LookupStatus::StaleNegativeProbeHit);
 
         assert_eq!(sha256_file_hex(&v2_sentinel).unwrap().0, v2_sha_before);

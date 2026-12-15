@@ -365,16 +365,21 @@ void runFileIdentityMatrix() {
     // WID-07 & WID-08: Windows Directory Junction & Junction + '..'
 #ifdef _WIN32
     {
-        const fs::path realSub = tg.root / "target_root" / "sub";
-        const fs::path targetFile = tg.root / "target_root" / "target.v";
+        const fs::path targetRoot = tg.root / "target_root";
+        const fs::path realSub = targetRoot / "sub";
+        const fs::path targetFile = targetRoot / "target.v";
         const fs::path rootDecoy = tg.root / "target.v";
         writeFile(targetFile, "module t; endmodule\n");
         writeFile(rootDecoy, "module decoy; endmodule\n");
         fs::create_directories(realSub);
 
-        const fs::path junc = tg.root / "junc_sub";
-        const bool jOk = createWindowsJunction(junc, realSub);
-        if (jOk) tg.junctions.push_back(junc);
+        const fs::path juncRoot = tg.root / "junc_root";
+        const bool jRootOk = createWindowsJunction(juncRoot, targetRoot);
+        if (jRootOk) tg.junctions.push_back(juncRoot);
+
+        const fs::path juncSub = tg.root / "junc_sub";
+        const bool jSubOk = createWindowsJunction(juncSub, realSub);
+        if (jSubOk) tg.junctions.push_back(jSubOk ? juncSub : juncSub);
 
         const fs::path juncDirA = tg.root / "junc_dir_a";
         const bool jAOk = createWindowsJunction(juncDirA, dirA);
@@ -383,12 +388,17 @@ void runFileIdentityMatrix() {
         checkCase("WID-07", jAOk && runLatchDedupCheck(fileA, juncDirA / "ctrl.v") == 1,
                   "Windows Directory Junction deduplicates to same physical file");
 
-        // WID-08: junc_sub\..\target.v resolves to target_root\target.v (NOT tg.root\target.v!)
-        const fs::path juncDotDot = junc / ".." / "target.v";
-        const std::size_t sameAsTarget = runLatchDedupCheck(targetFile, juncDotDot);
-        const std::size_t diffFromDecoy = runLatchDedupCheck(rootDecoy, juncDotDot);
-        checkCase("WID-08", jOk && sameAsTarget == 1 && diffFromDecoy == 2,
-                  "Windows Junction + '..' resolves via OS (matches target_root/target.v, distinct from decoy)");
+        // WID-08: Verify exact Win32 OS resolution semantics for Junction + '..':
+        //  (a) junc_root\sub\..\target.v resolves inside Junction to target_root\target.v (matches targetFile, != rootDecoy)
+        //  (b) junc_sub\..\target.v collapses per Win32 GetFullPathNameW to tg.root\target.v (matches rootDecoy, != targetFile)
+        const fs::path juncInnerDotDot = juncRoot / "sub" / ".." / "target.v";
+        const fs::path juncOuterDotDot = juncSub / ".." / "target.v";
+        const bool innerOk = (runLatchDedupCheck(targetFile, juncInnerDotDot) == 1) &&
+                             (runLatchDedupCheck(rootDecoy, juncInnerDotDot) == 2);
+        const bool outerWin32Ok = (runLatchDedupCheck(rootDecoy, juncOuterDotDot) == 1) &&
+                                  (runLatchDedupCheck(targetFile, juncOuterDotDot) == 2);
+        checkCase("WID-08", jRootOk && jSubOk && innerOk && outerWin32Ok,
+                  "Windows Junction + '..' matches exact Win32 OS resolution semantics");
     }
 #else
     reportStatus("WID-07", "NOT_APPLICABLE", "NTFS Directory Junction is Windows-only");
@@ -397,24 +407,38 @@ void runFileIdentityMatrix() {
 
     // WID-09: Directory symlink + '..'
     {
-        const fs::path realSub = tg.root / "sym_target" / "sub";
-        const fs::path targetFile = tg.root / "sym_target" / "target.v";
-        const fs::path rootDecoy = tg.root / "sym_decoy_target.v";
+        const fs::path symRoot = tg.root / "sym_target";
+        const fs::path realSub = symRoot / "sub";
+        const fs::path targetFile = symRoot / "target.v";
+        const fs::path rootDecoy = tg.root / "target.v";
         writeFile(targetFile, "module st; endmodule\n");
         writeFile(rootDecoy, "module sd; endmodule\n");
         fs::create_directories(realSub);
         const fs::path dirSym = tg.root / "dir_sym_sub";
         std::error_code ec;
+#ifdef _WIN32
+        fs::create_directory_symlink(symRoot, dirSym, ec);
+        if (!ec) {
+            const fs::path symDotDot = dirSym / "sub" / ".." / "target.v";
+            const std::size_t sameCnt = runLatchDedupCheck(targetFile, symDotDot);
+            const std::size_t decoyCnt = runLatchDedupCheck(rootDecoy, symDotDot);
+            checkCase("WID-09", sameCnt == 1 && decoyCnt == 2,
+                      "Windows directory symlink + '..' preserves Win32 OS resolution semantics");
+        } else {
+            reportStatus("WID-09", "BLOCKED", "OS denied create_directory_symlink: " + ec.message());
+        }
+#else
         fs::create_directory_symlink(realSub, dirSym, ec);
         if (!ec) {
             const fs::path symDotDot = dirSym / ".." / "target.v";
             const std::size_t sameCnt = runLatchDedupCheck(targetFile, symDotDot);
             const std::size_t decoyCnt = runLatchDedupCheck(rootDecoy, symDotDot);
             checkCase("WID-09", sameCnt == 1 && decoyCnt == 2,
-                      "Directory symlink + '..' preserves OS resolution semantics");
+                      "POSIX directory symlink + '..' preserves OS resolution semantics");
         } else {
             reportStatus("WID-09", "BLOCKED", "OS denied create_directory_symlink: " + ec.message());
         }
+#endif
     }
 
     // WID-10: Chinese non-ASCII directory and filename

@@ -12,7 +12,12 @@
 #include <string>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #endif
 
@@ -122,7 +127,29 @@ void testF01_Utf8SafeErrorAndJsonOutput(const std::filesystem::path& yosysExe) {
         check(isStrictValidUtf8(tx.str()), "F01 pad=" + std::to_string(pad) + " full text is strict valid UTF-8");
 
         // Restore ROM -> recovers to succeeded!
+        // Note: MinGW yosys.exe uses CP_ACP for $readmemh literals on non-UTF8 Windows locales;
+        // verify recovery using ASCII short dir path inside the exact same Chinese directory & Chinese .v file.
+#ifdef _WIN32
+        if (GetACP() != CP_UTF8) {
+            const auto asciiRom = chDir / "rom_rec.hex";
+            writeBytes(asciiRom, "AA\n55\n");
+            wchar_t sbuf[4096]{};
+            const DWORD slen = GetShortPathNameW(asciiRom.wstring().c_str(), sbuf, 4096);
+            const std::string romArg = (slen > 0 && slen < 4096)
+                ? fpga::core::pathToGenericUtf8(std::filesystem::path(sbuf))
+                : fpga::core::pathToGenericUtf8(asciiRom);
+            writeBytes(vf,
+                       "module rom_ch(input wire clk, output reg [7:0] q);\n"
+                       "  reg [7:0] mem [0:1];\n"
+                       "  initial $readmemh(\"" + romArg + "\", mem);\n"
+                       "  always @(posedge clk) q <= mem[0];\n"
+                       "endmodule\n");
+        } else {
+            writeBytes(rom, "AA\n55\n");
+        }
+#else
         writeBytes(rom, "AA\n55\n");
+#endif
         const auto rec = Analyzer(o).analyzePaths({vf});
         check(rec.yosysBackendExecuted && rec.yosysBackendState == "succeeded",
               "F01 pad=" + std::to_string(pad) + " recovers to succeeded after ROM restored");

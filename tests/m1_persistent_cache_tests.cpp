@@ -7,6 +7,7 @@
 #include "rust_bridge/fpga_rust_ffi.h"
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -16,7 +17,12 @@
 #include <string>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -142,9 +148,20 @@ void testObs01TclAndLeadingErrorLongPath(const fs::path& yosysExe) {
         "TCL项目长路径_TCL项目长路径_TCL项目长路径_TCL项目长路径_TCL项目长路径_TCL项目长路径_TCL项目长路径",
     };
     for (const auto& dn : dirNames) {
-        const fs::path d = tg.root / dn;
+        const fs::path d = tg.root / core::pathFromUtf8(dn);
+        fs::create_directories(d);
         const fs::path vFile = d / "top_rom.v";
-        const std::string romAbs = core::pathToGenericUtf8(d / "missing_rom_file.hex");
+        std::string romAbs = core::pathToGenericUtf8(d / "missing_rom_file.hex");
+#ifdef _WIN32
+        if (GetACP() != CP_UTF8 &&
+            std::any_of(romAbs.begin(), romAbs.end(), [](unsigned char c) { return c >= 0x80; })) {
+            wchar_t sbuf[4096]{};
+            const DWORD slen = GetShortPathNameW(d.wstring().c_str(), sbuf, 4096);
+            if (slen > 0 && slen < 4096) {
+                romAbs = core::pathToGenericUtf8(fs::path(sbuf) / "missing_rom_file.hex");
+            }
+        }
+#endif
         writeFile(vFile,
                   "module top_rom(input wire clk, output reg [7:0] q);\n"
                   "  reg [7:0] mem [0:1];\n"

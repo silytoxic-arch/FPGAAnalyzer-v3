@@ -162,7 +162,13 @@ void testCounterexampleA_R52_SymlinkDotDot(const fs::path& yosysBin) {
     fs::create_directories(proj / "inc");
     fs::create_directories(proj / "real/next");
     fs::create_directories(cwd);
+#ifdef _WIN32
+    // On Windows Win32, `alias\..` collapses lexically before Junction traversal;
+    // point Junction `alias` directly to `real` and pass `-I proj/alias` to test real NTFS Junction shadowing.
+    check(createDirAlias(proj / "real", proj / "alias"), "CE-A create dir alias");
+#else
     check(createDirAlias(proj / "real/next", proj / "alias"), "CE-A create dir alias");
+#endif
 
     const fs::path topV = proj / "src/top.v";
     writeFile(topV,
@@ -180,7 +186,11 @@ void testCounterexampleA_R52_SymlinkDotDot(const fs::path& yosysBin) {
     writeFile(proj / "inc/hidden.vh", "`define RST_EDGE negedge rst_n\n`define RST_COND !rst_n\n");
 
     CwdGuard cg(cwd);
+#ifdef _WIN32
+    const std::vector<fs::path> incs = {proj / "alias", proj / "inc"};
+#else
     const std::vector<fs::path> incs = {proj / "alias/..", proj / "inc"};
+#endif
 
     const auto r1 = runAnalyze(topV, incs, yosysBin, cacheDir);
     const auto r1Truth = runAnalyze(topV, incs, yosysBin, {});
@@ -234,7 +244,11 @@ void testCounterexampleB_R71_SymlinkDotDot(const fs::path& yosysBin) {
     fs::create_directories(proj / "inc");
     fs::create_directories(proj / "real/next");
     fs::create_directories(cwd);
+#ifdef _WIN32
+    check(createDirAlias(proj / "real", proj / "alias"), "CE-B create dir alias");
+#else
     check(createDirAlias(proj / "real/next", proj / "alias"), "CE-B create dir alias");
+#endif
 
     const fs::path topV = proj / "src/top.v";
     writeFile(topV,
@@ -249,7 +263,11 @@ void testCounterexampleB_R71_SymlinkDotDot(const fs::path& yosysBin) {
     writeFile(proj / "inc/hidden.vh", "`define ELSE_BRANCH\n");
 
     CwdGuard cg(cwd);
+#ifdef _WIN32
+    const std::vector<fs::path> incs = {proj / "alias", proj / "inc"};
+#else
     const std::vector<fs::path> incs = {proj / "alias/..", proj / "inc"};
+#endif
 
     const auto r1 = runAnalyze(topV, incs, yosysBin, cacheDir);
     const auto r1Truth = runAnalyze(topV, incs, yosysBin, {});
@@ -285,18 +303,29 @@ void testSymlinkRepointingNestedAndReadmem(const fs::path& yosysBin) {
     const fs::path cacheDir = tg.root / "cache_root";
     fs::create_directories(proj / "dir_a/next");
     fs::create_directories(proj / "dir_b/next");
+#ifdef _WIN32
+    check(createDirAlias(proj / "dir_a", proj / "alias"), "T08 create initial dir alias");
+#else
     check(createDirAlias(proj / "dir_a/next", proj / "alias"), "T08 create initial dir alias");
+#endif
 
-    // Nested include via symlink + `..`: top.v -> "alias/../outer.vh" -> "inner.vh"
+    // Nested include via dir alias: top.v -> outer.vh -> inner.vh
     writeFile(proj / "dir_a/outer.vh", "`include \"inner.vh\"\n");
     writeFile(proj / "dir_a/inner.vh", "`define ELSE_BRANCH\n");
     writeFile(proj / "dir_b/outer.vh", "`include \"inner.vh\"\n");
     writeFile(proj / "dir_b/inner.vh", "`define ELSE_BRANCH else begin q_o = 1'b0; end\n");
 
     const fs::path topNested = proj / "top_nested.v";
+#ifdef _WIN32
+    const std::string outerInc = "alias/outer.vh";
+    const std::string romRelStr = "alias/rom.hex";
+#else
+    const std::string outerInc = "alias/../outer.vh";
+    const std::string romRelStr = "alias/../rom.hex";
+#endif
     writeFile(topNested,
               "`timescale 1ns/1ps\n"
-              "`include \"alias/../outer.vh\"\n"
+              "`include \"" + outerInc + "\"\n"
               "module top_nested(input wire sel_i, input wire d_i, output reg q_o);\n"
               "  always @(*) begin if (sel_i) begin q_o = d_i; end `ELSE_BRANCH end\n"
               "endmodule\n");
@@ -309,23 +338,27 @@ void testSymlinkRepointingNestedAndReadmem(const fs::path& yosysBin) {
     const auto n2 = runAnalyze(topNested, {}, yosysBin, cacheDir);
     check(n2.yosysCache.outcome == "hit" && !n2.yosysProcessSpawned, "Nested alias/.. hit");
 
-    // Re-point alias from dir_a/next -> dir_b/next (NOTE: alias is NOT in -I, only inside `include!)
+    // Re-point alias from dir_a -> dir_b (NOTE: alias is NOT in -I, only inside `include!)
     removeDirAlias(proj / "alias");
+#ifdef _WIN32
+    check(createDirAlias(proj / "dir_b", proj / "alias"), "T08 repoint dir alias");
+#else
     check(createDirAlias(proj / "dir_b/next", proj / "alias"), "T08 repoint dir alias");
+#endif
     const auto n3 = runAnalyze(topNested, {}, yosysBin, cacheDir);
     const auto n3Truth = runAnalyze(topNested, {}, yosysBin, {});
     check(n3.yosysCache.outcome != "hit" && countRule(n3, "GJB10157.7.2.1") == 0,
           "T08 symlink repointing MUST invalidate nested include cache");
     check(violationMultiset(n3) == violationMultiset(n3Truth), "T08 exact business equiv");
 
-    // T10: $readmemh through alias/../rom.hex
+    // T10: $readmemh through alias
     writeFile(proj / "dir_b/rom.hex", "AA\n55\n");
     const fs::path topRom = proj / "top_rom.v";
     writeFile(topRom,
               "`timescale 1ns/1ps\n"
               "module top_rom(input wire a_i, output wire [7:0] y_o);\n"
               "  reg [7:0] mem [0:1];\n"
-              "  initial $readmemh(\"alias/../rom.hex\", mem);\n"
+              "  initial $readmemh(\"" + romRelStr + "\", mem);\n"
               "  assign y_o = mem[a_i];\n"
               "endmodule\n");
     const auto rm1 = runAnalyze(topRom, {}, yosysBin, cacheDir);

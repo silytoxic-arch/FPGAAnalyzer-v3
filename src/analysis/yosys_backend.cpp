@@ -1028,7 +1028,13 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
             }
             color[node] = 2;
         };
+        std::vector<std::int64_t> startNodes;
+        startNodes.reserve(combAdj.size());
         for (const auto& [node, _] : combAdj) {
+            if (node >= 0) startNodes.push_back(node);
+        }
+        std::sort(startNodes.begin(), startNodes.end());
+        for (const auto node : startNodes) {
             if (loopReported) break;
             if (color[node] == 0) dfs(node);
         }
@@ -1600,8 +1606,33 @@ bool logIndicatesNoTclSupport(const std::filesystem::path& logPath) {
            lowerText.find("not compiled with tcl") != std::string::npos;
 }
 
-std::string normalizeYosysInputPathArg(const std::filesystem::path& p) {
+std::string winYosysPathArg(const std::filesystem::path& p) {
     std::string s = core::pathToGenericUtf8(p);
+#ifdef _WIN32
+    const bool hasNonAscii = std::any_of(s.begin(), s.end(), [](unsigned char c) { return c >= 0x80; });
+    if (hasNonAscii) {
+        const std::wstring w = p.wstring();
+        const DWORD needed = GetShortPathNameW(w.c_str(), nullptr, 0);
+        if (needed > 0) {
+            std::wstring shortBuf(needed, L'\0');
+            const DWORD written = GetShortPathNameW(w.c_str(), shortBuf.data(), needed);
+            if (written > 0 && written < needed) {
+                shortBuf.resize(written);
+                std::string shortUtf8 = core::pathToGenericUtf8(std::filesystem::path(shortBuf));
+                const bool pureAscii = std::all_of(shortUtf8.begin(), shortUtf8.end(),
+                                                   [](unsigned char c) { return c < 0x80; });
+                if (pureAscii) {
+                    s = std::move(shortUtf8);
+                }
+            }
+        }
+    }
+#endif
+    return s;
+}
+
+std::string normalizeYosysInputPathArg(const std::filesystem::path& p) {
+    std::string s = winYosysPathArg(p);
     // Prevent a relative filename starting with '-' from being parsed as a Yosys option.
     if (!s.empty() && s.front() == '-') {
         s = "./" + s;
@@ -2953,7 +2984,7 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         tcl << "yosys -import\n";
         tcl << "set rv_common [list -sv -defer";
         for (const auto& inc : options.includeDirectories) {
-            tcl << " " << tclEscapeWord("-I" + core::pathToGenericUtf8(inc));
+            tcl << " " << tclEscapeWord("-I" + winYosysPathArg(inc));
         }
         for (const auto& def : options.defines) {
             tcl << " " << tclEscapeWord("-D" + def);
