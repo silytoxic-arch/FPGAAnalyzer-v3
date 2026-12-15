@@ -848,10 +848,6 @@ int main(int argc, char** argv) {
                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                             res, *validatedRoot);
         }
-#else
-        std::cerr << "[OP FAILED] R1-F08: FD-bound evict unverified on Windows\n";
-        return 4;
-#endif
         for (int idx : {0, 17}) {
             const auto t0 = Clock::now();
             const auto res = analyzer.analyzePaths({projFiles[static_cast<std::size_t>(idx)]});
@@ -860,6 +856,10 @@ int main(int argc, char** argv) {
                             res, *validatedRoot);
         }
         return 0;
+#else
+        std::cerr << "[OP FAILED] R1-F08: FD-bound evict unverified on Windows\n";
+        return 4;
+#endif
     }
 
     std::cerr << "[CLI ERROR] Unknown mode: " << mode << "\n";
