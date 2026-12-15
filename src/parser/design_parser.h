@@ -17,19 +17,30 @@ struct ParseCacheStats {
 
 struct ParseCacheState;
 
+struct ParseCacheStateDeleter {
+    void operator()(ParseCacheState* ptr) const noexcept;
+};
+using ParseCacheStatePtr = std::unique_ptr<ParseCacheState, ParseCacheStateDeleter>;
+
 // Thread-local RAII scope that caches lexed tokens and parsed design units for
 // identical immutable SourceFile snapshots within one analysis run.
+// Optionally attaches an immutable read-only parent cache populated on another
+// thread so parallel worker passes share parsed snapshots with zero locking.
 class ParseCacheScope {
 public:
     ParseCacheScope();
+    explicit ParseCacheScope(const ParseCacheState* readOnlyParent);
     ~ParseCacheScope();
     ParseCacheScope(const ParseCacheScope&) = delete;
     ParseCacheScope& operator=(const ParseCacheScope&) = delete;
 
     [[nodiscard]] ParseCacheStats stats() const noexcept;
+    [[nodiscard]] const ParseCacheState* state() const noexcept;
+    [[nodiscard]] ParseCacheStatePtr extractState();
+    void mergeState(ParseCacheStatePtr other);
 
 private:
-    std::unique_ptr<ParseCacheState> impl_;
+    ParseCacheStatePtr impl_;
     ParseCacheState* previous_{nullptr};
 };
 

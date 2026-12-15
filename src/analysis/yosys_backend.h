@@ -15,6 +15,7 @@ namespace fpga::analysis {
 struct YosysBackendReport {
     bool available{false};
     bool executed{false};
+    bool skipped{false};
     bool cacheHit{false};
     std::string executablePath;
     std::string statusMessage;
@@ -28,6 +29,11 @@ struct YosysBackendReport {
     double netlistMs{0.0};
     double cleanupMs{0.0};
     std::size_t jsonBytes{0};
+    std::string netlistSource{"none"};
+    bool processSpawned{false};
+    std::string parseStatus{"not_run"};
+    std::string analysisStatus{"not_run"};
+    YosysCacheTelemetry cacheTelemetry;
 };
 
 // Locate a native `yosys` or `yowasp-yosys` executable (optional user hint checked first).

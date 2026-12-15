@@ -12,6 +12,7 @@
 #include "parser/design_parser.h"
 
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -43,6 +44,14 @@ parseFsmOptimizationPriority(std::string_view value) {
 struct StandardRuleAssessment {
     std::string clauseId;
     StandardRuleState state{StandardRuleState::ManualReviewRequired};
+    bool incomplete{false};
+    std::string incompleteReasonCode;
+    std::string incompleteDetail;
+};
+
+struct RuleIncompleteNote {
+    std::string reasonCode;
+    std::string detail;
 };
 
 struct CdcCrossingSummary {
@@ -106,6 +115,40 @@ struct AnalysisOptions {
     bool enableIncrementalCache{false};
     bool enableYosysBackend{false};
     std::optional<std::filesystem::path> yosysPath;
+    // M1 Persistent L2 Yosys RTLIL JSON cache (explicit opt-in, default OFF).
+    std::optional<std::filesystem::path> yosysCacheDir;
+    bool disableYosysCache{false};
+    bool refreshYosysCache{false};
+    std::uint64_t yosysCacheMaxTotalBytes{2ULL * 1024ULL * 1024ULL * 1024ULL};
+    std::uint64_t yosysCacheMaxEntryBytes{256ULL * 1024ULL * 1024ULL};
+    std::uint64_t yosysCacheLockTimeoutMs{30000ULL};
+};
+
+struct YosysCacheTelemetry {
+    bool enabled{false};
+    std::string mode{"disabled"};      // "disabled", "normal", "refresh"
+    std::string outcome{"disabled"};   // "disabled", "hit", "miss_committed", "miss_learned_hint",
+                                       // "stale_resynthesized_committed", "corrupt_fallback_committed",
+                                       // "refresh_committed", "bypassed", "skipped_budget",
+                                       // "write_failed", "synthesis_failed", "unsupported_rust_off"
+    std::string reason;
+    std::string synthKeySha256;
+    std::string toolKeySha256;
+    std::string payloadSha256;
+    std::size_t dependencyCount{0};
+    std::size_t negativeProbeCount{0};
+    std::size_t toolProbeSpawns{0};
+    std::size_t synthesisSpawns{0};
+    std::uint64_t readBytes{0};
+    std::uint64_t writtenBytes{0};
+    std::uint64_t totalCacheBytes{0};
+    std::uint64_t evictedEntries{0};
+    double lookupMs{0.0};
+    double depVerifyMs{0.0};
+    double hashMs{0.0};
+    double lockWaitMs{0.0};
+    double readMs{0.0};
+    double writeMs{0.0};
 };
 
 struct AnalysisTimingStats {
@@ -121,6 +164,12 @@ struct AnalysisTimingStats {
     double yosysParseJsonMs{0.0};
     double yosysNetlistMs{0.0};
     double yosysCleanupMs{0.0};
+    double yosysCacheLookupMs{0.0};
+    double yosysCacheDepVerifyMs{0.0};
+    double yosysCacheHashMs{0.0};
+    double yosysCacheLockWaitMs{0.0};
+    double yosysCacheReadMs{0.0};
+    double yosysCacheWriteMs{0.0};
     std::size_t yosysJsonBytes{0};
     bool yosysCacheHit{false};
     double totalMs{0.0};
@@ -145,11 +194,19 @@ struct AnalysisResult {
     std::size_t baselinedViolations{0};
     std::size_t cacheHits{0};
     std::size_t cacheMisses{0};
+    bool yosysBackendRequested{false};
     bool yosysBackendExecuted{false};
+    std::string yosysBackendState{"not-requested"};
     std::string yosysBackendStatus;
+    std::string yosysNetlistSource{"none"};       // "none", "fresh_synthesis", "l2_cache"
+    bool yosysProcessSpawned{false};
+    std::string yosysParseStatus{"not_requested"};    // "not_requested", "not_run", "ok", "failed"
+    std::string yosysAnalysisStatus{"not_requested"}; // "not_requested", "not_run", "ok", "failed", "skipped"
+    YosysCacheTelemetry yosysCache;
     std::vector<RuleSeverityOverride> severityOverrides;
     std::string standardId;
     std::vector<StandardRuleAssessment> standardAssessments;
+    std::map<std::string, RuleIncompleteNote> incompleteRuleNotes;
     PowerOnPolicy powerOnPolicy;
     VerilogHeaderPolicy verilogHeaderPolicy;
     VerilogKeywordPolicy verilogKeywordPolicy;

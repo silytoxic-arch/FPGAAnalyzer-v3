@@ -169,20 +169,18 @@ void filterViolations(AnalysisResult& result, std::span<const core::SourceFile* 
         sourceByNormPath.emplace(core::pathToGenericUtf8(candidate->path().lexically_normal()), candidate);
     }
     std::unordered_map<const core::SourceFile*, WaiverSource> waiverSources;
-    std::filesystem::path lastViolationPath;
-    const core::SourceFile* lastMatchedSource = nullptr;
-    bool hasLastLookup = false;
+    std::unordered_map<std::filesystem::path::string_type, const core::SourceFile*> nativeLookupCache;
+    nativeLookupCache.reserve(sources.size() * 2 + 16);
     const auto suppressed = [&](const Violation& violation) {
         if (globallyDisabled(violation.ruleId, options)) return true;
         const core::SourceFile* matched = nullptr;
-        if (hasLastLookup && violation.file == lastViolationPath) {
-            matched = lastMatchedSource;
+        const auto& nativeFile = violation.file.native();
+        if (const auto nit = nativeLookupCache.find(nativeFile); nit != nativeLookupCache.end()) {
+            matched = nit->second;
         } else {
             const auto it = sourceByNormPath.find(core::pathToGenericUtf8(violation.file.lexically_normal()));
             matched = (it == sourceByNormPath.end()) ? nullptr : it->second;
-            lastViolationPath = violation.file;
-            lastMatchedSource = matched;
-            hasLastLookup = true;
+            nativeLookupCache.emplace(nativeFile, matched);
         }
         if (!matched) return false;
         auto cached = waiverSources.find(matched);
@@ -1292,9 +1290,8 @@ void filterCommentedCodeViolations(AnalysisResult& result,
     for (const auto& source : sources) {
         masks.emplace(core::pathToGenericUtf8(source.path().lexically_normal()), classifySourceLines(source));
     }
-    std::filesystem::path lastFile;
-    const std::vector<SourceLineKind>* lastMask = nullptr;
-    bool hasLast = false;
+    std::unordered_map<std::filesystem::path::string_type, const std::vector<SourceLineKind>*> nativeMaskCache;
+    nativeMaskCache.reserve(sources.size() * 2 + 16);
     std::erase_if(result.violations, [&](const Violation& v) {
         if (v.line == 0 || v.file.empty()) return false;
         // File-level / comment-syntax / comment-ratio / genuine synthesis-pragma rules stay intact.
@@ -1306,14 +1303,13 @@ void filterCommentedCodeViolations(AnalysisResult& result,
             return false;
         }
         const std::vector<SourceLineKind>* mask = nullptr;
-        if (hasLast && v.file == lastFile) {
-            mask = lastMask;
+        const auto& nativeFile = v.file.native();
+        if (const auto nit = nativeMaskCache.find(nativeFile); nit != nativeMaskCache.end()) {
+            mask = nit->second;
         } else {
             const auto it = masks.find(core::pathToGenericUtf8(v.file.lexically_normal()));
             mask = (it == masks.end()) ? nullptr : &it->second;
-            lastFile = v.file;
-            lastMask = mask;
-            hasLast = true;
+            nativeMaskCache.emplace(nativeFile, mask);
         }
         if (!mask) return false;
         const std::size_t idx = v.line - 1;
@@ -1764,7 +1760,14 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
     };
 
     std::vector<PerFileWork> perFile(sources.size());
-    const unsigned hwThreads = std::max(1u, std::thread::hardware_concurrency());
+    unsigned hwThreads = std::max(1u, std::thread::hardware_concurrency());
+    if (const char* envThreads = std::getenv("FPGA_ANALYZER_THREADS"); envThreads && *envThreads) {
+        char* endPtr = nullptr;
+        const long parsed = std::strtol(envThreads, &endPtr, 10);
+        if (endPtr != envThreads && parsed >= 1) {
+            hwThreads = std::min<unsigned>(hwThreads, static_cast<unsigned>(parsed));
+        }
+    }
     const std::size_t workerCount = std::min<std::size_t>(sources.size(), hwThreads);
     if (workerCount >= 2) {
         std::atomic<std::size_t> nextIndex{0};
@@ -1868,6 +1871,7 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         populateGenericVisualSummaries(sources, projectConstraintsPtr, combined);
     }
     if (options_.enableYosysBackend) {
+        combined.yosysBackendRequested = true;
         const auto tYosysStart = Clock::now();
         const auto yosysReport = runYosysNetlistEnhancement(sources, options_, combined);
         combined.timings.yosysMs = elapsedMs(tYosysStart, Clock::now());
@@ -1877,17 +1881,70 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         combined.timings.yosysParseJsonMs = yosysReport.parseJsonMs;
         combined.timings.yosysNetlistMs = yosysReport.netlistMs;
         combined.timings.yosysCleanupMs = yosysReport.cleanupMs;
+        combined.timings.yosysCacheLookupMs = yosysReport.cacheTelemetry.lookupMs;
+        combined.timings.yosysCacheDepVerifyMs = yosysReport.cacheTelemetry.depVerifyMs;
+        combined.timings.yosysCacheHashMs = yosysReport.cacheTelemetry.hashMs;
+        combined.timings.yosysCacheLockWaitMs = yosysReport.cacheTelemetry.lockWaitMs;
+        combined.timings.yosysCacheReadMs = yosysReport.cacheTelemetry.readMs;
+        combined.timings.yosysCacheWriteMs = yosysReport.cacheTelemetry.writeMs;
         combined.timings.yosysJsonBytes = yosysReport.jsonBytes;
         combined.timings.yosysCacheHit = yosysReport.cacheHit;
         combined.yosysBackendExecuted = yosysReport.executed;
+        if (yosysReport.executed) {
+            combined.yosysBackendState = "succeeded";
+        } else if (yosysReport.skipped) {
+            combined.yosysBackendState = "skipped";
+        } else {
+            combined.yosysBackendState = "failed";
+        }
         combined.yosysBackendStatus = yosysReport.statusMessage;
+        combined.yosysNetlistSource = yosysReport.netlistSource;
+        combined.yosysProcessSpawned = yosysReport.processSpawned;
+        combined.yosysParseStatus = yosysReport.parseStatus;
+        combined.yosysAnalysisStatus = yosysReport.analysisStatus;
+        combined.yosysCache = yosysReport.cacheTelemetry;
     }
     filterCommentedCodeViolations(combined, sources);
     applyPostStandardFilters(combined, options_);
-    std::ranges::sort(combined.violations, [](const Violation& a, const Violation& b) {
-        return std::tie(a.file, a.line, a.column, a.ruleId) <
-               std::tie(b.file, b.line, b.column, b.ruleId);
-    });
+    // M2-02: Precompute exact std::filesystem::path order ranks once over unique paths
+    // so sorting 10k-100k+ violations never invokes PathParser::increment() per comparison.
+    {
+        std::unordered_map<std::filesystem::path::string_type, std::uint32_t> pathToRank;
+        std::vector<std::filesystem::path> uniquePaths;
+        uniquePaths.reserve(sources.size() * 2 + 16);
+        for (const auto& v : combined.violations) {
+            if (pathToRank.try_emplace(v.file.native(), 0U).second) {
+                uniquePaths.push_back(v.file);
+            }
+        }
+        std::sort(uniquePaths.begin(), uniquePaths.end());
+        for (std::uint32_t r = 0; r < uniquePaths.size(); ++r) {
+            pathToRank[uniquePaths[r].native()] = r;
+        }
+        struct SortRec {
+            std::uint32_t idx;
+            std::uint32_t fileRank;
+        };
+        std::vector<SortRec> order;
+        order.reserve(combined.violations.size());
+        for (std::uint32_t i = 0; i < combined.violations.size(); ++i) {
+            order.push_back({i, pathToRank.find(combined.violations[i].file.native())->second});
+        }
+        std::stable_sort(order.begin(), order.end(), [&](const SortRec& a, const SortRec& b) {
+            if (a.fileRank != b.fileRank) return a.fileRank < b.fileRank;
+            const auto& va = combined.violations[a.idx];
+            const auto& vb = combined.violations[b.idx];
+            if (va.line != vb.line) return va.line < vb.line;
+            if (va.column != vb.column) return va.column < vb.column;
+            return va.ruleId < vb.ruleId;
+        });
+        std::vector<Violation> sorted;
+        sorted.reserve(combined.violations.size());
+        for (const auto& rec : order) {
+            sorted.push_back(std::move(combined.violations[rec.idx]));
+        }
+        combined.violations = std::move(sorted);
+    }
     combined.timings.totalMs = elapsedMs(tTotalStart, Clock::now());
     return combined;
 }

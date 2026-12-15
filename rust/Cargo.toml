@@ -4,6 +4,7 @@ members = [
     "crates/fpga_bits",
     "crates/fpga_json",
     "crates/fpga_engine",
+    "crates/fpga_cache",
     "crates/fpga_ffi",
 ]
 

@@ -1,6 +1,7 @@
 #include "analysis/ruleset_io.h"
 
 #include "analysis/standard_profiles.h"
+#include "core/mini_json.h"
 #include "core/platform_path.h"
 #if defined(FPGA_HAS_RUST_KERNEL)
 #include "rust_bridge/fpga_rust_ffi.h"
@@ -224,62 +225,54 @@ bool parseJsonRuleset(std::string_view content, RulesetProfile& out) {
     }
     return foundAny || !out.standardId.empty();
 #else
-    // Lightweight key/object scanner matching our JSON export schema
-    auto extractStringField = [&](std::string_view block, std::string_view key) -> std::optional<std::string> {
-        const std::string pat = "\"" + std::string(key) + "\"";
-        const auto k = block.find(pat);
-        if (k == std::string_view::npos) return std::nullopt;
-        const auto col = block.find(':', k + pat.size());
-        if (col == std::string_view::npos) return std::nullopt;
-        const auto q1 = block.find('"', col + 1);
-        if (q1 == std::string_view::npos) return std::nullopt;
-        const auto q2 = block.find('"', q1 + 1);
-        if (q2 == std::string_view::npos) return std::nullopt;
-        return std::string(block.substr(q1 + 1, q2 - q1 - 1));
-    };
-
-    if (const auto nm = extractStringField(content, "name")) out.name = *nm;
-    if (const auto st = extractStringField(content, "standard")) out.standardId = *st;
-    if (content.find("\"mandatoryOnly\": true") != std::string_view::npos ||
-        content.find("\"mandatoryOnly\":true") != std::string_view::npos) {
-        out.mandatoryOnly = true;
+    const auto parsed = core::parseJson(content);
+    if (!parsed.ok() || !parsed.value->isObject()) {
+        return false;
     }
-
-    const auto rulesPos = content.find("\"rules\"");
-    if (rulesPos == std::string_view::npos) return !out.standardId.empty();
-    const auto braceOpen = content.find('{', rulesPos);
-    if (braceOpen == std::string_view::npos) return false;
-
+    if (const auto* nm = parsed.value->field("name"); nm && nm->asString() && !nm->asString()->empty()) {
+        out.name = *nm->asString();
+    }
+    if (const auto* st = parsed.value->field("standard"); st && st->asString() && !st->asString()->empty()) {
+        out.standardId = *st->asString();
+    }
+    if (const auto* mo = parsed.value->field("mandatoryOnly")) {
+        if (const auto* b = mo->asBool()) {
+            if (*b) out.mandatoryOnly = true;
+        } else {
+            return false;
+        }
+    }
+    const auto* rulesVal = parsed.value->field("rules");
+    if (!rulesVal) {
+        return !out.standardId.empty();
+    }
+    const auto* rulesObj = rulesVal->asObject();
+    if (!rulesObj) {
+        return false;
+    }
     bool foundAny = false;
-    std::size_t pos = braceOpen + 1;
-    while (pos < content.size()) {
-        const auto q1 = content.find('"', pos);
-        if (q1 == std::string_view::npos) break;
-        const auto q2 = content.find('"', q1 + 1);
-        if (q2 == std::string_view::npos) break;
-        const auto rawKey = content.substr(q1 + 1, q2 - q1 - 1);
-        const auto objStart = content.find('{', q2 + 1);
-        if (objStart == std::string_view::npos) break;
-        const auto objEnd = content.find('}', objStart + 1);
-        if (objEnd == std::string_view::npos) break;
-        const auto objBlock = content.substr(objStart + 1, objEnd - objStart - 1);
-        pos = objEnd + 1;
-
+    for (const auto& [rawKey, entryVal] : *rulesObj) {
+        if (!entryVal.isObject()) return false;
         if (const auto resolved = resolveCanonicalClauseId(rawKey, out.standardId)) {
             const auto def = findStandardRule(*resolved);
             RulesetEntry entry{true, def ? def->severity : Severity::Warning};
-            if (objBlock.find("\"enabled\": false") != std::string_view::npos ||
-                objBlock.find("\"enabled\":false") != std::string_view::npos) {
-                entry.enabled = false;
+            if (const auto* en = entryVal.field("enabled")) {
+                if (const auto* b = en->asBool()) {
+                    entry.enabled = *b;
+                } else {
+                    return false;
+                }
             }
-            if (const auto sev = extractStringField(objBlock, "severity")) {
-                if (const auto parsed = parseSeverityToken(*sev)) entry.severity = *parsed;
+            if (const auto* sev = entryVal.field("severity"); sev && sev->asString() && !sev->asString()->empty()) {
+                if (const auto parsedSev = parseSeverityToken(*sev->asString())) {
+                    entry.severity = *parsedSev;
+                }
             }
             out.rules[*resolved] = entry;
             foundAny = true;
         }
     }
-    return foundAny;
+    return foundAny || !out.standardId.empty();
 #endif
 }
 

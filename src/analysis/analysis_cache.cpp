@@ -33,7 +33,10 @@ namespace {
 
 constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
 constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
-constexpr std::string_view kDiskCacheMagic = "FPGACACHE3";
+// M05-R02: Bump disk report cache format/semantic schema magic (FPGACACHE3 -> FPGACACHE4)
+// so pre-M0.5 V3.2.0 pure-static cached reports lacking R-12-5 incomplete / yosysBackend
+// metadata are automatically isolated without touching, overwriting, or deleting old files.
+constexpr std::string_view kDiskCacheMagic = "FPGACACHE4";
 
 void hashBytes(std::uint64_t& h, std::string_view data) noexcept {
     for (const unsigned char c : data) {

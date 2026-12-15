@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(FPGA_ANALYZER_BUILD_GUI "Build the Qt desktop application" ON)
 option(FPGA_ENABLE_RUST "Build and link the Rust static analysis kernel (fpga_ffi)" ON)
+option(FPGA_BUILD_BENCHMARKS "Build optional M0 benchmark and spy test targets (excluded from release packages)" OFF)
 include(CTest)
 include(GNUInstallDirs)
 
@@ -44,6 +45,7 @@ add_library(fpga_core STATIC
     src/analysis/waiver_store.cpp
     src/analysis/yosys_backend.cpp
     src/core/application_info.cpp
+    src/core/mini_json.cpp
     src/core/project.cpp
     src/database/design_database.cpp
     src/parser/design_parser.cpp
@@ -64,6 +66,8 @@ target_link_libraries(fpga_core PRIVATE fpga_build_options Threads::Threads)
 if(NOT WIN32)
     find_package(Iconv REQUIRED)
     target_link_libraries(fpga_core PRIVATE Iconv::Iconv)
+else()
+    target_link_libraries(fpga_core PUBLIC advapi32)
 endif()
 
 if(FPGA_ENABLE_RUST)

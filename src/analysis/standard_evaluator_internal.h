@@ -29,14 +29,22 @@ using FrontendInputMap =
 struct StandardEvalCacheState;
 
 // Thread-local RAII cache active during one evaluateStandardProfile() call.
-// Caches joined standard tokens, FrontendSourceView line maps, and legacy
-// preprocessing projections across all rule passes without leaking state.
+// Caches joined standard tokens, FrontendSourceView line maps, legacy
+// preprocessing projections, and read-only structure path indices across all
+// rule passes without leaking state.
 class StandardEvalCacheScope {
 public:
     StandardEvalCacheScope();
+    explicit StandardEvalCacheScope(const StandardEvalCacheState* readOnlyParent);
     ~StandardEvalCacheScope();
     StandardEvalCacheScope(const StandardEvalCacheScope&) = delete;
     StandardEvalCacheScope& operator=(const StandardEvalCacheScope&) = delete;
+
+    [[nodiscard]] const StandardEvalCacheState* state() const noexcept;
+    [[nodiscard]] std::unique_ptr<StandardEvalCacheState> extractState();
+    void mergeState(std::unique_ptr<StandardEvalCacheState> other);
+    void indexStructure(const std::vector<parser::DesignUnitInfo>& structure);
+    void bindStructure(const std::vector<parser::DesignUnitInfo>* structure) noexcept;
 
 private:
     std::unique_ptr<StandardEvalCacheState> impl_;

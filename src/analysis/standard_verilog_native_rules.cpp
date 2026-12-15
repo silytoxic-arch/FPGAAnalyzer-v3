@@ -2033,11 +2033,13 @@ void checkNativeVerilogCaseItemWidths(AnalysisResult& result,
 struct ExpandedProjectInputs {
     struct Root {
         parser::FrontendSourceView view;
-        std::vector<parser::HdlToken> tokens;
-        std::vector<parser::DesignUnitInfo> units;
+        std::shared_ptr<const std::vector<parser::HdlToken>> tokensPtr;
+        std::shared_ptr<const std::vector<parser::DesignUnitInfo>> unitsPtr;
         Root(const core::SourceFile& source,const parser::FrontendPreprocessorResult& frame)
-            :view(source,frame),tokens(standardTokens(view.input())),
-             units(parser::parseDesignUnits(view.input())) {}
+            :view(source,frame),tokensPtr(standardTokensView(view.input())),
+             unitsPtr(parser::parseDesignUnitsView(view.input())) {}
+        const std::vector<parser::HdlToken>& tokens() const { return *tokensPtr; }
+        const std::vector<parser::DesignUnitInfo>& units() const { return *unitsPtr; }
     };
     struct Binding { const Root* root;const parser::DesignUnitInfo* unit; };
     std::vector<Root> roots;
@@ -2056,7 +2058,7 @@ struct ExpandedProjectInputs {
             }
             roots.emplace_back(source,*found->second);
         }
-        for(const auto& root:roots)for(const auto& unit:root.units)
+        for(const auto& root:roots)for(const auto& unit:root.units())
             if(unit.kind==parser::DesignUnitKind::VerilogModule)
                 owners[unit.name].push_back({&root,&unit});
     }
@@ -2078,7 +2080,7 @@ void checkNativeVerilogPortConnectionWidths(AnalysisResult& result,
         const auto binding=project.unique(name);
         if(!binding)continue;
         const auto model=fixedVerilogModuleWidthModel(*binding->unit,
-            binding->root->view.input(),binding->root->tokens);
+            binding->root->view.input(),binding->root->tokens());
         if(model)models.emplace(name,*model);
     }
     for(const auto& [name,owners]:project.owners) {
@@ -2143,7 +2145,7 @@ void checkNativeVerilogInoutToUnidirectionalPorts(
         const auto binding=project.unique(name);
         if(!binding)continue;
         const auto& parent=*binding->unit;
-        const auto& tokens=binding->root->tokens;
+        const auto& tokens=binding->root->tokens();
         const auto actualNameAt = [&](const core::SourceLocation& location)
             -> std::optional<std::string> {
             if (location.file.empty()) return std::nullopt;
@@ -2222,22 +2224,24 @@ void checkNativeVerilogParameterReuse(AnalysisResult& result,
     };
     std::map<std::string,std::size_t> ownerCounts;
     for(const auto& root:project.roots) {
-        for(std::size_t at=0;at+1<root.tokens.size();++at) {
-            if(root.tokens[at].text!="module")continue;
+        const auto& toks = root.tokens();
+        for(std::size_t at=0;at+1<toks.size();++at) {
+            if(toks[at].text!="module")continue;
             auto name=at+1;
-            if(root.tokens[name].text=="automatic"||root.tokens[name].text=="static")++name;
-            if(name<root.tokens.size()&&root.tokens[name].kind==parser::HdlTokenKind::Identifier)
-                ++ownerCounts[bareModule(root.tokens[name].text)];
+            if(toks[name].text=="automatic"||toks[name].text=="static")++name;
+            if(name<toks.size()&&toks[name].kind==parser::HdlTokenKind::Identifier)
+                ++ownerCounts[bareModule(toks[name].text)];
         }
     }
     std::vector<Candidate> candidates;
     std::set<std::string> unresolvedNames;
     for(const auto& root:project.roots) {
+        const auto& toks = root.tokens();
         for(const auto& declaration:
-            VerilogNamingDeclarations(root.view.input(),root.tokens,true).collect()) {
+            VerilogNamingDeclarations(root.view.input(),toks,true).collect()) {
             if(declaration.subject!=VerilogNamingSubject::Parameter||
                declaration.normalizedName.empty()||declaration.moduleName.empty())continue;
-            const auto& token=root.tokens[declaration.tokenIndex];
+            const auto& token=toks[declaration.tokenIndex];
             candidates.push_back({&root,token.line,declaration.normalizedName,declaration.moduleName});
             // Unresolved ownership taints this name, without suppressing
             // independent parameter names in unambiguous modules.

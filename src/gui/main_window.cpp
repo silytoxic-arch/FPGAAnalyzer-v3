@@ -2482,19 +2482,27 @@ void MainWindow::populateResult() {
     if(sourceTabs_->count()>0&&pages_->currentIndex()==0)loadSourceLocation(sourceTabs_->tabData(0).toString(),1);
     QString standardStatus;
     if (!lastResult_->standardId.empty()) {
-        std::size_t autoClean = 0, violated = 0, project = 0;
+        std::size_t autoClean = 0, violated = 0, project = 0, incompleteRules = 0;
         for (const auto& assessment : lastResult_->standardAssessments) {
+            if (assessment.incomplete) ++incompleteRules;
             switch (assessment.state) {
             case analysis::StandardRuleState::Violated: ++violated; break;
             case analysis::StandardRuleState::ProjectContextRequired: ++project; break;
             case analysis::StandardRuleState::Passed:
-            case analysis::StandardRuleState::ManualReviewRequired: ++autoClean; break;
+            case analysis::StandardRuleState::ManualReviewRequired:
+                if (!assessment.incomplete) ++autoClean;
+                break;
             }
         }
-        standardStatus = tr("；规则评估 %1 条（已自动扫描未检出违规 %2、违反 %3、工程上下文复核 %4；未检出不代表人工终审免责）")
-            .arg(lastResult_->standardAssessments.size()).arg(autoClean).arg(violated).arg(project);
+        standardStatus = tr("；规则评估 %1 条（已自动扫描未检出违规 %2、违反 %3、工程上下文复核 %4%5；未检出不代表人工终审免责）")
+            .arg(lastResult_->standardAssessments.size()).arg(autoClean).arg(violated).arg(project)
+            .arg(incompleteRules > 0 ? tr("、检查未完成 %1").arg(incompleteRules) : QString());
         if (lastResult_->yosysBackendExecuted) {
             standardStatus += tr(" · RTLIL 细化校验已启用");
+        } else if (lastResult_->yosysBackendRequested && lastResult_->yosysBackendState == "failed") {
+            standardStatus += tr(" · RTLIL 细化校验未完成（已降级）");
+        } else if (lastResult_->yosysBackendRequested && lastResult_->yosysBackendState == "skipped") {
+            standardStatus += tr(" · RTLIL 细化校验已跳过");
         }
     }
     statusBar()->showMessage(tr("已分析 %1 个文件 — %2 个设计单元，%3 个问题（严重：%4 错误：%5 警告：%6 提示：%7），已豁免 %8，基线命中 %9%10")
@@ -2666,7 +2674,18 @@ void MainWindow::populateV3Docks() {
                 .arg(tm.standardRulesMs, 0, 'f', 1)
                 .arg(tm.yosysMs, 0, 'f', 1));
         if (!lastResult_->yosysBackendStatus.empty()) {
-            messagesLog_->appendPlainText(tr("[RTLIL] %1").arg(QString::fromStdString(lastResult_->yosysBackendStatus)));
+            const QString tag = (lastResult_->yosysBackendRequested && !lastResult_->yosysBackendExecuted &&
+                                 lastResult_->yosysBackendState == "failed")
+                ? tr("[RTLIL 未完成] %1")
+                : tr("[RTLIL] %1");
+            messagesLog_->appendPlainText(tag.arg(QString::fromStdString(lastResult_->yosysBackendStatus)));
+        }
+        for (const auto& assessment : lastResult_->standardAssessments) {
+            if (!assessment.incomplete) continue;
+            messagesLog_->appendPlainText(tr("[检查未完成] %1 (%2)：%3")
+                .arg(QString::fromStdString(analysis::standardRuleDisplayId(assessment.clauseId)))
+                .arg(QString::fromStdString(assessment.incompleteReasonCode))
+                .arg(QString::fromStdString(assessment.incompleteDetail)));
         }
         for (const auto& err : lastResult_->errors) {
             messagesLog_->appendPlainText(tr("[错误] %1").arg(QString::fromStdString(err)));
@@ -2696,7 +2715,13 @@ void MainWindow::populateV3Docks() {
         const QString stdLabel = lastResult_->standardId.empty()
             ? tr("Generic RTL")
             : QString::fromStdString(lastResult_->standardId);
-        const QString rtlil = lastResult_->yosysBackendExecuted ? tr("RTLIL 已校验") : tr("RTLIL 待机");
+        const QString rtlil = lastResult_->yosysBackendExecuted
+            ? tr("RTLIL 已校验")
+            : (lastResult_->yosysBackendRequested && lastResult_->yosysBackendState == "failed")
+                ? tr("RTLIL 失败降级")
+                : (lastResult_->yosysBackendRequested && lastResult_->yosysBackendState == "skipped")
+                    ? tr("RTLIL 已跳过")
+                    : tr("RTLIL 待机");
         statusBadge_->setText(tr("%1 · %2").arg(stdLabel, rtlil));
     }
 }

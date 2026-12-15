@@ -1,0 +1,204 @@
+name: M3-A Windows Verification (Non-Release)
+
+on:
+  push:
+    branches:
+      - ci/m3-a-win-verify
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["ON", "OFF"]
+
+    steps:
+      - name: Checkout verification branch
+        uses: actions/checkout@v4
+
+      - name: Pin and verify Rust toolchain (1.88.0)
+        if: matrix.rust == 'ON'
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal --component rustc,cargo
+          rustup default 1.88.0
+          rustc --version
+          cargo --version
+
+      - name: Install Qt 6.8.3 (MSVC 2022 x64)
+        if: matrix.rust == 'ON'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          cache: true
+
+      - name: Download and verify pinned Windows Yosys (OSS CAD Suite 2026-12-14)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "2026-12-14"
+          $Archive = "oss-cad-suite-windows-x64-20261214.tgz"
+          $ExpectedSha = "e74a05aefd41193e52de77e0ffa2c5ddb99a3460b6f92727e6a836943a0b3dfb"
+          $Url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/$Tag/$Archive"
+          $YosysRoot = Join-Path $env:RUNNER_TEMP "m3a_yosys_20261214"
+          New-Item -ItemType Directory -Force -Path $YosysRoot | Out-Null
+          $TgzPath = Join-Path $YosysRoot $Archive
+
+          Write-Host "Downloading $Url ..."
+          curl.exe -fsSL -o $TgzPath $Url
+          $ActualSha = (Get-FileHash -Path $TgzPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Archive SHA-256: $ActualSha"
+          if ($ActualSha -ne $ExpectedSha) {
+            throw "SHA-256 mismatch for $Archive! Expected=$ExpectedSha Actual=$ActualSha"
+          }
+
+          Write-Host "Extracting pinned Yosys archive..."
+          tar.exe -xzf $TgzPath -C $YosysRoot
+          $YosysExe = Join-Path $YosysRoot "oss-cad-suite\lib\yosys.exe"
+          if (-not (Test-Path $YosysExe)) {
+            $YosysExe = Join-Path $YosysRoot "oss-cad-suite\bin\yosys.exe"
+          }
+          if (-not (Test-Path $YosysExe)) {
+            throw "yosys.exe not found under $YosysRoot"
+          }
+          $ExeSha = (Get-FileHash -Path $YosysExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $YosysLibDir = Split-Path $YosysExe -Parent
+          $YosysBinDir = Join-Path $YosysRoot "oss-cad-suite\bin"
+          $env:PATH = "$YosysBinDir;$YosysLibDir;$env:PATH"
+          $VerOut = (& $YosysExe -V) -join "`n"
+          Write-Host "Yosys Exe: $YosysExe"
+          Write-Host "Yosys SHA-256: $ExeSha"
+          Write-Host "Yosys Version: $VerOut"
+
+          # Minimal synthesis smoke verification
+          $SmokeDir = Join-Path $env:RUNNER_TEMP "yosys_smoke"
+          New-Item -ItemType Directory -Force -Path $SmokeDir | Out-Null
+          Set-Content -Encoding UTF8 (Join-Path $SmokeDir "smoke.v") "module smoke(input wire a, output wire y); assign y = a; endmodule"
+          $SmokeJson = (Join-Path $SmokeDir "smoke.json").Replace('\', '/')
+          $SmokeV = (Join-Path $SmokeDir "smoke.v").Replace('\', '/')
+          & $YosysExe -q -p "read_verilog $SmokeV; hierarchy -auto-top; proc; opt_clean; write_json $SmokeJson"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $SmokeDir "smoke.json"))) {
+            throw "Windows Yosys smoke synthesis failed!"
+          }
+
+          $MetaDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
+          New-Item -ItemType Directory -Force -Path $MetaDir | Out-Null
+          @{
+            release_tag = $Tag
+            archive_name = $Archive
+            download_url = $Url
+            archive_sha256 = $ActualSha
+            yosys_exe_path = $YosysExe
+            yosys_exe_sha256 = $ExeSha
+            yosys_version = $VerOut
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $MetaDir "windows_yosys_info.json")
+
+          "FPGA_TEST_YOSYS_PATH=$YosysExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$YosysBinDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$YosysLibDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Configure and Build Windows x64 MSVC 2022 (Release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
+          New-Item -ItemType Directory -Force -Path $EvDir | Out-Null
+
+          $BuildGui = if ("${{ matrix.rust }}" -eq "ON") { "ON" } else { "OFF" }
+          $BuildDir = "build/m3a-win-rust-${{ matrix.rust }}"
+          $CmakeArgs = @(
+            "-S", ".",
+            "-B", $BuildDir,
+            "-G", "Visual Studio 17 2022",
+            "-A", "x64",
+            "-DFPGA_ENABLE_RUST=${{ matrix.rust }}",
+            "-DFPGA_ANALYZER_BUILD_GUI=$BuildGui",
+            "-DFPGA_BUILD_BENCHMARKS=ON",
+            "-DBUILD_TESTING=ON"
+          )
+          if ($BuildGui -eq "ON" -and $env:QT_ROOT_DIR) {
+            $CmakeArgs += "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+            $QtBin = Join-Path $env:QT_ROOT_DIR "bin"
+            "$QtBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$QtBin;$env:PATH"
+          }
+
+          cmake @CmakeArgs 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cmake_configure.log")
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+
+          cmake --build $BuildDir --config Release --parallel 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cmake_build.log")
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+
+      - name: Run Rust Workspace Unit Tests (Windows x64)
+        if: matrix.rust == 'ON'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
+          $BuildDir = "build/m3a-win-rust-ON"
+          cargo test --locked --manifest-path rust/Cargo.toml --target-dir "$BuildDir/rust-target" -- --nocapture 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cargo_test.log")
+          if ($LASTEXITCODE -ne 0) { throw "Cargo test failed" }
+
+      - name: Run Full CTest Suite & M3-A Cross-Platform Matrix
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
+          $BuildDir = "build/m3a-win-rust-${{ matrix.rust }}"
+          if ($env:QT_ROOT_DIR) {
+            $env:PATH = "$(Join-Path $env:QT_ROOT_DIR 'bin');$env:PATH"
+          }
+
+          # Run M3-A cross-platform unit test verbosely first to capture all WID/WLK/WFS/JSON statuses
+          $M3aExe = Join-Path $BuildDir "tests\Release\fpga_m3_a_cross_platform_tests.exe"
+          & $M3aExe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_a_cross_platform_unit.log")
+          $M3aRc = $LASTEXITCODE
+
+          # Run v3_rust_kernel_tests verbosely to confirm ISSUE-012 fixed in Rust OFF too
+          $KernelExe = Join-Path $BuildDir "tests\Release\fpga_v3_rust_kernel_tests.exe"
+          & $KernelExe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "v3_rust_kernel_unit.log")
+          $KernelRc = $LASTEXITCODE
+
+          # Run full CTest
+          ctest --test-dir $BuildDir -C Release --output-on-failure --parallel 4 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "ctest_full.log")
+          $CtestRc = $LASTEXITCODE
+
+          if ($M3aRc -ne 0 -or $KernelRc -ne 0 -or $CtestRc -ne 0) {
+            throw "Tests failed: M3A=$M3aRc Kernel=$KernelRc CTest=$CtestRc"
+          }
+
+      - name: Run Windows Synthetic Benchmarks, Spy Verification & Business Diff Export
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence\bench"
+          $WorkDir = Join-Path $env:RUNNER_TEMP "m3a_bench_work_${{ matrix.rust }}"
+          $BuildDir = "build/m3a-win-rust-${{ matrix.rust }}"
+          $CliExe = Join-Path $BuildDir "Release\fpga_analyzer_cli.exe"
+          $SpyExe = Join-Path $BuildDir "tests\Release\fpga_yosys_spy.exe"
+          python scripts/bench/run_m3a_platform_verify.py `
+            --cli $CliExe `
+            --yosys $env:FPGA_TEST_YOSYS_PATH `
+            --spy $SpyExe `
+            --out-dir $EvDir `
+            --work-dir $WorkDir `
+            --platform-label "windows-x64-msvc2022" `
+            --rust-mode "${{ matrix.rust }}"
+          if ($LASTEXITCODE -ne 0) { throw "Synthetic verification failed" }
+
+      - name: Upload M3-A Non-Release Verification Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m3a-windows-x64-rust-${{ matrix.rust }}
+          path: m3a_ci_evidence/
+          retention-days: 14

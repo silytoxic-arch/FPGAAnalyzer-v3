@@ -39,8 +39,41 @@ void jsonString(std::ostream& output, std::string_view text) {
     output.put('"');
     std::size_t spanStart = 0;
     const std::size_t n = text.size();
-    for (std::size_t i = 0; i < n; ++i) {
+    auto validUtf8Len = [&](std::size_t pos) noexcept -> std::size_t {
+        const unsigned char b0 = static_cast<unsigned char>(text[pos]);
+        if (b0 < 0x80) return 1;
+        if (b0 >= 0xC2 && b0 <= 0xDF && pos + 1 < n) {
+            if ((static_cast<unsigned char>(text[pos + 1]) & 0xC0) == 0x80) return 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF && pos + 2 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 &&
+                !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0)) return 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4 && pos + 3 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(text[pos + 3]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 &&
+                !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 > 0x8F)) return 4;
+        }
+        return 0;
+    };
+    for (std::size_t i = 0; i < n;) {
         const unsigned char character = static_cast<unsigned char>(text[i]);
+        if (character >= 0x80) {
+            const std::size_t seqLen = validUtf8Len(i);
+            if (seqLen > 0) {
+                i += seqLen;
+                continue;
+            }
+            if (i > spanStart) {
+                output.write(text.data() + spanStart, static_cast<std::streamsize>(i - spanStart));
+            }
+            output.write("\xEF\xBF\xBD", 3);
+            ++i;
+            spanStart = i;
+            continue;
+        }
         const char* escaped = nullptr;
         switch (character) {
         case '"': escaped = "\\\""; break;
@@ -65,6 +98,7 @@ void jsonString(std::ostream& output, std::string_view text) {
             }
             spanStart = i + 1;
         }
+        ++i;
     }
     if (n > spanStart) {
         output.write(text.data() + spanStart, static_cast<std::streamsize>(n - spanStart));
@@ -345,6 +379,18 @@ void writeText(const analysis::AnalysisResult& result, std::ostream& output) {
         output << "规则集：" << result.standardId << "；自动检查未检出 " << passed
                << "，违反 " << violated << "，需工程上下文 " << project
                << "，需人工复核 " << manual << "（未检出不代表标准合规）。\n";
+        bool printedIncompleteHeader = false;
+        for (const auto& assessment : result.standardAssessments) {
+            if (!assessment.incomplete) continue;
+            if (!printedIncompleteHeader) {
+                output << "检查未完成提示（需人工复核）：\n";
+                printedIncompleteHeader = true;
+            }
+            output << "  - " << reportedRuleId(assessment.clauseId)
+                   << " [" << analysis::standardRuleStateName(assessment.state) << "]"
+                   << " (reason=" << assessment.incompleteReasonCode << ")："
+                   << assessment.incompleteDetail << "\n";
+        }
     }
     if (!violationSummary.rules.empty()) {
         output << "规则统计：";
@@ -405,6 +451,28 @@ void writeText(const analysis::AnalysisResult& result, std::ostream& output) {
            << resetCount << " 个复位域，" << sequentialProcessCount
            << " 个时序过程，" << cdcSynchronizerCount
            << " 个已认证 CDC 同步器。\n";
+    if (result.yosysBackendRequested) {
+        if (result.yosysBackendExecuted) {
+            output << "RTLIL 综合细化校验：" << result.yosysBackendStatus << "。\n";
+        } else if (result.yosysBackendState == "skipped") {
+            output << "RTLIL 综合细化校验（已跳过）：" << result.yosysBackendStatus << "。\n";
+        } else {
+            output << "RTLIL 综合细化校验未完成（已降级，保留内置静态分析结果）："
+                   << (result.yosysBackendStatus.empty() ? std::string("未知后端错误") : result.yosysBackendStatus)
+                   << "。\n";
+        }
+        if (result.yosysCache.enabled) {
+            output << "Yosys L2 网表缓存：来源=" << result.yosysNetlistSource
+                   << "，结果=" << result.yosysCache.outcome
+                   << "，本次启动综合=" << (result.yosysProcessSpawned ? "是" : "否")
+                   << "（综合启动 " << result.yosysCache.synthesisSpawns
+                   << " 次，工具探测 " << result.yosysCache.toolProbeSpawns << " 次）";
+            if (!result.yosysCache.reason.empty()) {
+                output << "，原因=" << result.yosysCache.reason;
+            }
+            output << "。\n";
+        }
+    }
 }
 
 void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
@@ -500,6 +568,12 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
              << ",\"yosysParseJson\":" << result.timings.yosysParseJsonMs
              << ",\"yosysNetlist\":" << result.timings.yosysNetlistMs
              << ",\"yosysCleanup\":" << result.timings.yosysCleanupMs
+             << ",\"yosysCacheLookup\":" << result.timings.yosysCacheLookupMs
+             << ",\"yosysCacheDepVerify\":" << result.timings.yosysCacheDepVerifyMs
+             << ",\"yosysCacheHash\":" << result.timings.yosysCacheHashMs
+             << ",\"yosysCacheLockWait\":" << result.timings.yosysCacheLockWaitMs
+             << ",\"yosysCacheRead\":" << result.timings.yosysCacheReadMs
+             << ",\"yosysCacheWrite\":" << result.timings.yosysCacheWriteMs
              << ",\"yosysJsonBytes\":" << result.timings.yosysJsonBytes
              << ",\"yosysCacheHit\":" << (result.timings.yosysCacheHit ? "true" : "false")
              << ",\"total\":" << result.timings.totalMs << '}';
@@ -517,7 +591,55 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
         output << "{\"ruleId\":"; jsonString(output, rule);
         output << ",\"count\":" << count << '}';
     }
-    output << "]},\"configuration\":{\"powerOnPolicy\":{\"technology\":";
+    output << "]},\"yosysBackend\":{\"requested\":"
+           << (result.yosysBackendRequested ? "true" : "false")
+           << ",\"executed\":" << (result.yosysBackendExecuted ? "true" : "false")
+           << ",\"state\":";
+    jsonString(output, result.yosysBackendState.empty()
+        ? (result.yosysBackendRequested ? (result.yosysBackendExecuted ? "succeeded" : "failed") : "not-requested")
+        : result.yosysBackendState);
+    output << ",\"status\":";
+    jsonString(output, result.yosysBackendStatus);
+    output << ",\"netlistSource\":";
+    jsonString(output, result.yosysNetlistSource);
+    output << ",\"processSpawned\":" << (result.yosysProcessSpawned ? "true" : "false")
+           << ",\"parseStatus\":";
+    jsonString(output, result.yosysParseStatus);
+    output << ",\"analysisStatus\":";
+    jsonString(output, result.yosysAnalysisStatus);
+    output << "},\"yosysCache\":{\"enabled\":" << (result.yosysCache.enabled ? "true" : "false")
+           << ",\"mode\":";
+    jsonString(output, result.yosysCache.mode);
+    output << ",\"outcome\":";
+    jsonString(output, result.yosysCache.outcome);
+    output << ",\"reason\":";
+    jsonString(output, result.yosysCache.reason);
+    output << ",\"synthKeySha256\":";
+    jsonString(output, result.yosysCache.synthKeySha256);
+    output << ",\"toolKeySha256\":";
+    jsonString(output, result.yosysCache.toolKeySha256);
+    output << ",\"payloadSha256\":";
+    jsonString(output, result.yosysCache.payloadSha256);
+    output << ",\"dependencyCount\":" << result.yosysCache.dependencyCount
+           << ",\"negativeProbeCount\":" << result.yosysCache.negativeProbeCount
+           << ",\"toolProbeSpawns\":" << result.yosysCache.toolProbeSpawns
+           << ",\"synthesisSpawns\":" << result.yosysCache.synthesisSpawns
+           << ",\"readBytes\":" << result.yosysCache.readBytes
+           << ",\"writtenBytes\":" << result.yosysCache.writtenBytes
+           << ",\"totalCacheBytes\":" << result.yosysCache.totalCacheBytes
+           << ",\"evictedEntries\":" << result.yosysCache.evictedEntries;
+    {
+        std::ostringstream cBuf;
+        cBuf << std::fixed << std::setprecision(2)
+             << ",\"lookupMs\":" << result.yosysCache.lookupMs
+             << ",\"depVerifyMs\":" << result.yosysCache.depVerifyMs
+             << ",\"hashMs\":" << result.yosysCache.hashMs
+             << ",\"lockWaitMs\":" << result.yosysCache.lockWaitMs
+             << ",\"readMs\":" << result.yosysCache.readMs
+             << ",\"writeMs\":" << result.yosysCache.writeMs;
+        output << cBuf.str();
+    }
+    output << "},\"configuration\":{\"powerOnPolicy\":{\"technology\":";
     jsonString(output, analysis::fpgaTechnologyName(result.powerOnPolicy.technology));
     output << ",\"acceptInitialBlocks\":" <<
         (!result.powerOnPolicy.acceptInitialBlocks ? "null" :
@@ -564,10 +686,17 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
     output << ",\"assessments\":[";
     for (std::size_t i = 0; i < result.standardAssessments.size(); ++i) {
         if (i) output << ',';
+        const auto& assessment = result.standardAssessments[i];
         output << "{\"ruleId\":";
-        jsonString(output, reportedRuleId(result.standardAssessments[i].clauseId));
+        jsonString(output, reportedRuleId(assessment.clauseId));
         output << ",\"state\":";
-        jsonString(output, analysis::standardRuleStateName(result.standardAssessments[i].state));
+        jsonString(output, analysis::standardRuleStateName(assessment.state));
+        if (assessment.incomplete) {
+            output << ",\"incomplete\":true,\"incompleteReason\":";
+            jsonString(output, assessment.incompleteReasonCode);
+            output << ",\"detail\":";
+            jsonString(output, assessment.incompleteDetail);
+        }
         output << '}';
     }
     output << "]},\"design\":{\"units\":[";
@@ -766,7 +895,8 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
     {
         std::unordered_map<std::string, std::string> ruleIdCache;
         ruleIdCache.reserve(64);
-        std::map<std::filesystem::path, std::string> filePathCache;
+        std::unordered_map<std::filesystem::path::string_type, std::string> filePathCache;
+        filePathCache.reserve(result.lineStatistics.files.size() * 2 + 16);
         for (std::size_t i = 0; i < result.violations.size(); ++i) {
             if (i) output.put(',');
             const auto& violation = result.violations[i];
@@ -774,9 +904,10 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
             if (rIt == ruleIdCache.end()) {
                 rIt = ruleIdCache.emplace(violation.ruleId, reportedRuleId(violation.ruleId)).first;
             }
-            auto fIt = filePathCache.find(violation.file);
+            const auto& nativeFile = violation.file.native();
+            auto fIt = filePathCache.find(nativeFile);
             if (fIt == filePathCache.end()) {
-                fIt = filePathCache.emplace(violation.file, core::pathToGenericUtf8(violation.file)).first;
+                fIt = filePathCache.emplace(nativeFile, core::pathToGenericUtf8(violation.file)).first;
             }
             output << "{\"ruleId\":"; jsonString(output, rIt->second);
             output << ",\"severity\":"; jsonString(output, analysis::severityName(violation.severity));

@@ -2,6 +2,7 @@
 
 #include "analysis/analyzer.h"
 #include "analysis/standard_profiles.h"
+#include "core/mini_json.h"
 #include "core/platform_path.h"
 #if defined(FPGA_HAS_RUST_KERNEL)
 #include "rust_bridge/fpga_rust_ffi.h"
@@ -18,92 +19,7 @@ namespace fpga::analysis {
 namespace {
 
 #if !defined(FPGA_HAS_RUST_KERNEL)
-struct JsonCursor {
-    std::string_view text;
-    std::size_t pos{0};
-
-    void skipWs() noexcept {
-        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) ++pos;
-    }
-    bool consume(char c) noexcept {
-        skipWs();
-        if (pos < text.size() && text[pos] == c) { ++pos; return true; }
-        return false;
-    }
-    bool parseString(std::string& out) {
-        skipWs();
-        if (pos >= text.size() || text[pos] != '"') return false;
-        ++pos;
-        out.clear();
-        while (pos < text.size()) {
-            const char c = text[pos++];
-            if (c == '"') return true;
-            if (c == '\\' && pos < text.size()) {
-                const char esc = text[pos++];
-                switch (esc) {
-                case '"': out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/': out.push_back('/'); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'n': out.push_back('\n'); break;
-                case 'r': out.push_back('\r'); break;
-                case 't': out.push_back('\t'); break;
-                case 'u':
-                    if (pos + 4 <= text.size()) pos += 4;
-                    out.push_back('?');
-                    break;
-                default: out.push_back(esc); break;
-                }
-            } else {
-                out.push_back(c);
-            }
-        }
-        return false;
-    }
-    bool parseUint(std::size_t& out) {
-        skipWs();
-        if (pos >= text.size() || !std::isdigit(static_cast<unsigned char>(text[pos]))) return false;
-        std::size_t v = 0;
-        while (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos]))) {
-            v = v * 10 + static_cast<std::size_t>(text[pos++] - '0');
-        }
-        out = v;
-        return true;
-    }
-    bool skipValue() {
-        skipWs();
-        if (pos >= text.size()) return false;
-        const char c = text[pos];
-        if (c == '"') { std::string dummy; return parseString(dummy); }
-        if (c == '{') {
-            ++pos;
-            if (consume('}')) return true;
-            for (;;) {
-                std::string k;
-                if (!parseString(k) || !consume(':') || !skipValue()) return false;
-                if (consume('}')) return true;
-                if (!consume(',')) return false;
-            }
-        }
-        if (c == '[') {
-            ++pos;
-            if (consume(']')) return true;
-            for (;;) {
-                if (!skipValue()) return false;
-                if (consume(']')) return true;
-                if (!consume(',')) return false;
-            }
-        }
-        // number, true, false, null
-        while (pos < text.size()) {
-            const char ch = text[pos];
-            if (ch == ',' || ch == '}' || ch == ']' || std::isspace(static_cast<unsigned char>(ch))) break;
-            ++pos;
-        }
-        return true;
-    }
-};
+// M3-A06: Uses shared strict RFC-8259 core::parseJson (UTF-8 + \uXXXX + UTF-16 surrogates).
 #endif
 
 std::string normalizeFilename(std::string_view p) {
@@ -149,70 +65,40 @@ PreviousReportLoadResult parsePreviousJsonReportText(std::string_view jsonText) 
     }
     return out;
 #else
-    JsonCursor cur{jsonText, 0};
-    if (!cur.consume('{')) {
+    const auto parsed = core::parseJson(jsonText);
+    if (!parsed.ok()) {
+        out.errors.push_back("对比报告 JSON 语法错误：" + parsed.error);
+        return out;
+    }
+    const auto* rootObj = parsed.value->asObject();
+    if (!rootObj) {
         out.errors.push_back("对比报告不是有效的 JSON 对象。");
         return out;
     }
-    if (cur.consume('}')) return out;
-
-    for (;;) {
-        std::string key;
-        if (!cur.parseString(key) || !cur.consume(':')) {
-            out.errors.push_back("对比报告 JSON 语法错误。");
+    const auto* violsVal = parsed.value->field("violations");
+    if (!violsVal) return out;
+    const auto* violsArr = violsVal->asArray();
+    if (!violsArr) {
+        out.errors.push_back("对比报告 violations 字段不是数组。");
+        return out;
+    }
+    out.violations.reserve(violsArr->size());
+    for (const auto& item : *violsArr) {
+        if (!item.isObject()) {
+            out.errors.push_back("对比报告 violation 条目格式错误。");
             return out;
         }
-        if (key == "violations") {
-            if (!cur.consume('[')) {
-                out.errors.push_back("对比报告 violations 字段不是数组。");
-                return out;
-            }
-            if (!cur.consume(']')) {
-                for (;;) {
-                    if (!cur.consume('{')) {
-                        out.errors.push_back("对比报告 violation 条目格式错误。");
-                        return out;
-                    }
-                    ReportViolationSnapshot snap;
-                    if (!cur.consume('}')) {
-                        for (;;) {
-                            std::string fkey;
-                            if (!cur.parseString(fkey) || !cur.consume(':')) {
-                                out.errors.push_back("对比报告 violation 字段格式错误。");
-                                return out;
-                            }
-                            if (fkey == "ruleId") { cur.parseString(snap.ruleId); }
-                            else if (fkey == "severity") { cur.parseString(snap.severity); }
-                            else if (fkey == "file") { cur.parseString(snap.file); }
-                            else if (fkey == "message") { cur.parseString(snap.message); }
-                            else if (fkey == "line") { cur.parseUint(snap.line); }
-                            else { cur.skipValue(); }
-                            if (cur.consume('}')) break;
-                            if (!cur.consume(',')) {
-                                out.errors.push_back("对比报告 violation 对象缺少逗号。");
-                                return out;
-                            }
-                        }
-                    }
-                    out.violations.push_back(std::move(snap));
-                    if (cur.consume(']')) break;
-                    if (!cur.consume(',')) {
-                        out.errors.push_back("对比报告 violations 数组缺少逗号。");
-                        return out;
-                    }
-                }
-            }
-        } else {
-            if (!cur.skipValue()) {
-                out.errors.push_back("对比报告 JSON 解析中断。");
-                return out;
+        ReportViolationSnapshot snap;
+        if (const auto* f = item.field("ruleId"); f && f->asString()) snap.ruleId = *f->asString();
+        if (const auto* f = item.field("severity"); f && f->asString()) snap.severity = *f->asString();
+        if (const auto* f = item.field("file"); f && f->asString()) snap.file = *f->asString();
+        if (const auto* f = item.field("message"); f && f->asString()) snap.message = *f->asString();
+        if (const auto* f = item.field("line")) {
+            if (const auto iv = f->asInt(); iv && *iv >= 0) {
+                snap.line = static_cast<std::size_t>(*iv);
             }
         }
-        if (cur.consume('}')) break;
-        if (!cur.consume(',')) {
-            out.errors.push_back("对比报告顶层 JSON 缺少逗号。");
-            return out;
-        }
+        out.violations.push_back(std::move(snap));
     }
     return out;
 #endif

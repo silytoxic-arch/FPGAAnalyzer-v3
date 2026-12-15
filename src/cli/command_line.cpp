@@ -17,6 +17,7 @@
 #include "project/file_list.h"
 #include "report/report_writer.h"
 
+#include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -75,7 +76,12 @@ void help(std::ostream& out) {
         << "  --mandatory-only    仅执行强制要求（R 类）门禁检查\n"
         << "  --diff-base REF     增量 Git 差异检查，仅扫描相对 REF 变更的 HDL 文件\n"
         << "  --incremental-cache 启用文件级增量分析缓存加速\n"
-        << "  --cache-dir DIR     启用持久化磁盘缓存目录（源码/约束未变时毫秒级复用）\n"
+        << "  --cache-dir DIR     启用纯静态持久化磁盘报告缓存目录（启用 Yosys 时自动旁路）\n"
+        << "  --yosys-cache-dir D 启用 Yosys RTLIL 网表持久化 L2 缓存目录（默认关闭，不隐式开启 Yosys）\n"
+        << "  --no-yosys-cache    显式禁用 Yosys L2 网表缓存（与 --yosys-cache-dir/--refresh-yosys-cache 互斥）\n"
+        << "  --refresh-yosys-cache 跳过 L2 读取并在综合验证通过后刷新条目（需配合 --yosys-cache-dir）\n"
+        << "  --yosys-cache-max-bytes N       可选 L2 总容量上限字节数（默认 2 GiB）\n"
+        << "  --yosys-cache-max-entry-bytes N 可选 L2 单条上限字节数（默认 256 MiB）\n"
         << "  --compare-report F  与历史 JSON 报告对比，输出新增/已修复/存量回归分析\n"
         << "  --fail-on-regression 仅在相对 --compare-report 出现新增回归问题时返回 1\n"
         << "  --fix-dry-run       生成安全自动修复方案并预览 Unified Diff（不改写文件）\n"
@@ -340,6 +346,8 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
                    arg == "--severity" || arg == "--constraints" || arg == "--eda-project" ||
                    arg == "--waivers" || arg == "--diff-base" || arg == "--compare-report" ||
                    arg == "--cache-dir" || arg == "--yosys-path" || arg == "--ruleset" ||
+                   arg == "--yosys-cache-dir" || arg == "--yosys-cache-max-bytes" ||
+                   arg == "--yosys-cache-max-entry-bytes" ||
                    arg == "--export-ruleset" || arg == "--export-hierarchy-xml") {
             ++i;
         }
@@ -365,6 +373,33 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             if (++i == arguments.size()) { err << "--yosys-path 缺少可执行文件路径。\n"; return 2; }
             analysisOptions.enableYosysBackend = true;
             analysisOptions.yosysPath = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--yosys-cache-dir") {
+            if (++i == arguments.size()) { err << "--yosys-cache-dir 缺少缓存目录路径。\n"; return 2; }
+            analysisOptions.yosysCacheDir = core::pathFromUtf8(arguments[i]);
+        } else if (arguments[i] == "--no-yosys-cache") {
+            analysisOptions.disableYosysCache = true;
+        } else if (arguments[i] == "--refresh-yosys-cache") {
+            analysisOptions.refreshYosysCache = true;
+        } else if (arguments[i] == "--yosys-cache-max-bytes") {
+            if (++i == arguments.size()) { err << "--yosys-cache-max-bytes 缺少字节数。\n"; return 2; }
+            std::uint64_t val = 0;
+            const auto& s = arguments[i];
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+            if (ec != std::errc{} || ptr != s.data() + s.size() || val == 0) {
+                err << "--yosys-cache-max-bytes 必须为正整数。\n";
+                return 2;
+            }
+            analysisOptions.yosysCacheMaxTotalBytes = val;
+        } else if (arguments[i] == "--yosys-cache-max-entry-bytes") {
+            if (++i == arguments.size()) { err << "--yosys-cache-max-entry-bytes 缺少字节数。\n"; return 2; }
+            std::uint64_t val = 0;
+            const auto& s = arguments[i];
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+            if (ec != std::errc{} || ptr != s.data() + s.size() || val == 0) {
+                err << "--yosys-cache-max-entry-bytes 必须为正整数。\n";
+                return 2;
+            }
+            analysisOptions.yosysCacheMaxEntryBytes = val;
         } else if (arguments[i] == "--ruleset") {
             if (++i == arguments.size()) { err << "--ruleset 缺少规则集文件路径。\n"; return 2; }
             rulesetPath = core::pathFromUtf8(arguments[i]);
@@ -571,6 +606,15 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             << "（共 " << prof.rules.size() << " 条规则）\n";
         return 0;
     }
+    if (analysisOptions.disableYosysCache &&
+        (analysisOptions.yosysCacheDir.has_value() || analysisOptions.refreshYosysCache)) {
+        err << "参数冲突：--no-yosys-cache 不能与 --yosys-cache-dir 或 --refresh-yosys-cache 同时使用。\n";
+        return 2;
+    }
+    if (analysisOptions.refreshYosysCache && !analysisOptions.yosysCacheDir.has_value()) {
+        err << "参数冲突：--refresh-yosys-cache 必须与 --yosys-cache-dir 配合使用。\n";
+        return 2;
+    }
     if (inputs.empty()) {
         err << "未提供 HDL 输入。请使用 --help 查看帮助。\n";
         return 2;
@@ -666,15 +710,27 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
             }
         }
         inputs = std::move(filtered);
-        if (inputs.empty()) {
+        if (analysisOptions.disableYosysCache &&
+        (analysisOptions.yosysCacheDir.has_value() || analysisOptions.refreshYosysCache)) {
+        err << "参数冲突：--no-yosys-cache 不能与 --yosys-cache-dir 或 --refresh-yosys-cache 同时使用。\n";
+        return 2;
+    }
+    if (analysisOptions.refreshYosysCache && !analysisOptions.yosysCacheDir.has_value()) {
+        err << "参数冲突：--refresh-yosys-cache 必须与 --yosys-cache-dir 配合使用。\n";
+        return 2;
+    }
+    if (inputs.empty()) {
             out << "相对 " << *diffBaseRef << " 未检测到变更的 HDL 文件，无需分析。\n";
             return 0;
         }
     }
 
     std::optional<std::uint64_t> diskCacheFingerprint;
-    const bool useDiskCache = cacheDirPath.has_value() && !writeBaselinePath &&
-                              !fixDryRun && !fixApply && !exportHierarchyXmlPath;
+    // M0.5-03: Bypass legacy disk report cache (both read and write) whenever Yosys
+    // elaboration is enabled, until full Yosys dependency validation lands in M1.
+    // Pure-static disk report cache remains active; existing user cache files are never deleted.
+    const bool useDiskCache = cacheDirPath.has_value() && !analysisOptions.enableYosysBackend &&
+                              !writeBaselinePath && !fixDryRun && !fixApply && !exportHierarchyXmlPath;
     if (useDiskCache) {
         diskCacheFingerprint = analysis::computeProjectDiskFingerprint(
             inputs, analysisOptions, format, failOn, failOnRegression, baselinePath, compareReportPath);

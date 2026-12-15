@@ -629,3 +629,68 @@ add_test(NAME industrial_gjb_accuracy_unit COMMAND fpga_industrial_gjb_accuracy_
 add_executable(fpga_v3_rust_kernel_tests v3_rust_kernel_tests.cpp)
 target_link_libraries(fpga_v3_rust_kernel_tests PRIVATE fpga_core fpga_build_options)
 add_test(NAME v3_rust_kernel_unit COMMAND fpga_v3_rust_kernel_tests)
+
+add_executable(fpga_m0_5_correctness_tests m0_5_correctness_tests.cpp)
+target_compile_definitions(fpga_m0_5_correctness_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m0_5_correctness_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m0_5_correctness_unit COMMAND fpga_m0_5_correctness_tests)
+
+add_executable(fpga_m0_5_r_correctness_tests m0_5_r_correctness_tests.cpp)
+target_compile_definitions(fpga_m0_5_r_correctness_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m0_5_r_correctness_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m0_5_r_correctness_unit COMMAND fpga_m0_5_r_correctness_tests)
+
+add_executable(fpga_m0_5_r_final_tests m0_5_r_final_tests.cpp)
+target_compile_definitions(fpga_m0_5_r_final_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m0_5_r_final_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m0_5_r_final_unit COMMAND fpga_m0_5_r_final_tests)
+
+add_executable(fpga_m1_persistent_cache_tests m1_persistent_cache_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m1_persistent_cache_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m1_persistent_cache_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m1_persistent_cache_unit COMMAND fpga_m1_persistent_cache_tests)
+
+add_executable(fpga_m1_r_hardening_tests m1_r_hardening_tests.cpp)
+target_compile_definitions(fpga_m1_r_hardening_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m1_r_hardening_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m1_r_hardening_unit COMMAND fpga_m1_r_hardening_tests)
+
+add_executable(fpga_m1_r_final_tests m1_r_final_tests.cpp)
+target_compile_definitions(fpga_m1_r_final_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m1_r_final_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m1_r_final_unit COMMAND fpga_m1_r_final_tests)
+
+add_executable(fpga_m2_perf_equiv_tests m2_perf_equiv_tests.cpp)
+target_compile_definitions(fpga_m2_perf_equiv_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m2_perf_equiv_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m2_perf_equiv_unit COMMAND fpga_m2_perf_equiv_tests)
+
+add_executable(fpga_m3_a_cross_platform_tests m3_a_cross_platform_tests.cpp)
+target_compile_definitions(fpga_m3_a_cross_platform_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_a_cross_platform_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_a_cross_platform_unit COMMAND fpga_m3_a_cross_platform_tests)
+set_tests_properties(m3_a_cross_platform_unit PROPERTIES TIMEOUT 90)
+
+if(FPGA_ANALYZER_BUILD_GUI)
+    add_executable(fpga_gui_m0_5_r_incomplete_tests gui_m0_5_r_incomplete_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
+    target_link_libraries(fpga_gui_m0_5_r_incomplete_tests PRIVATE fpga_gui fpga_build_options)
+    add_test(NAME gui_m0_5_r_incomplete_unit COMMAND fpga_gui_m0_5_r_incomplete_tests -platform offscreen)
+    set_tests_properties(gui_m0_5_r_incomplete_unit PROPERTIES TIMEOUT 60)
+endif()
+
+if(FPGA_BUILD_BENCHMARKS)
+    add_executable(fpga_yosys_spy v3_yosys_spy.cpp)
+    target_link_libraries(fpga_yosys_spy PRIVATE fpga_build_options
+        $<$<PLATFORM_ID:Windows>:psapi>)
+
+    add_executable(fpga_v3_inproc_analyzer_bench v3_inproc_analyzer_bench.cpp)
+    target_link_libraries(fpga_v3_inproc_analyzer_bench PRIVATE fpga_core fpga_build_options
+        $<$<PLATFORM_ID:Windows>:psapi>)
+
+    add_library(fpga_v3_bits_legacy_ref OBJECT v3_bits_legacy_ref.cpp)
+    target_include_directories(fpga_v3_bits_legacy_ref PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    target_link_libraries(fpga_v3_bits_legacy_ref PRIVATE fpga_build_options)
+
+    add_executable(fpga_v3_bits_bench v3_bits_benchmark.cpp $<TARGET_OBJECTS:fpga_v3_bits_legacy_ref>)
+    target_link_libraries(fpga_v3_bits_bench PRIVATE fpga_core fpga_build_options)
+endif()

@@ -2,6 +2,7 @@
 
 #include "analysis/rule_catalog.h"
 #include "analysis/standard_profiles.h"
+#include "core/mini_json.h"
 #include "core/platform_path.h"
 #if defined(FPGA_HAS_RUST_KERNEL)
 #include "rust_bridge/fpga_rust_ffi.h"
@@ -10,15 +11,18 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -31,10 +35,19 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <sddl.h>
 #elif defined(__APPLE__)
+#include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -42,174 +55,8 @@ namespace fpga::analysis {
 namespace {
 
 #if !defined(FPGA_HAS_RUST_KERNEL)
-// ============================================================================
-// Lightweight Zero-Dependency Recursive-Descent JSON Parser (for RTLIL JSON)
-// ============================================================================
-
-struct JsonValue {
-    using Object = std::map<std::string, JsonValue>;
-    using Array = std::vector<JsonValue>;
-    std::variant<std::nullptr_t, bool, std::int64_t, double, std::string, Array, Object> data;
-
-    [[nodiscard]] bool isObject() const noexcept { return std::holds_alternative<Object>(data); }
-    [[nodiscard]] bool isArray() const noexcept { return std::holds_alternative<Array>(data); }
-    [[nodiscard]] bool isString() const noexcept { return std::holds_alternative<std::string>(data); }
-    [[nodiscard]] bool isInt() const noexcept { return std::holds_alternative<std::int64_t>(data); }
-    [[nodiscard]] const Object* asObject() const noexcept { return std::get_if<Object>(&data); }
-    [[nodiscard]] const Array* asArray() const noexcept { return std::get_if<Array>(&data); }
-    [[nodiscard]] const std::string* asString() const noexcept { return std::get_if<std::string>(&data); }
-    [[nodiscard]] std::optional<std::int64_t> asInt() const noexcept {
-        if (const auto* i = std::get_if<std::int64_t>(&data)) return *i;
-        if (const auto* d = std::get_if<double>(&data)) return static_cast<std::int64_t>(*d);
-        return std::nullopt;
-    }
-    [[nodiscard]] const JsonValue* field(std::string_view key) const {
-        const auto* obj = asObject();
-        if (!obj) return nullptr;
-        const auto it = obj->find(std::string(key));
-        return it == obj->end() ? nullptr : &it->second;
-    }
-};
-
-class JsonParser {
-public:
-    explicit JsonParser(std::string_view input) : in_(input) {}
-
-    [[nodiscard]] std::optional<JsonValue> parse() {
-        skipWs();
-        auto val = parseValue();
-        if (!val) return std::nullopt;
-        skipWs();
-        return val;
-    }
-
-private:
-    void skipWs() noexcept {
-        while (pos_ < in_.size() && std::isspace(static_cast<unsigned char>(in_[pos_]))) ++pos_;
-    }
-
-    [[nodiscard]] bool consume(char c) noexcept {
-        skipWs();
-        if (pos_ < in_.size() && in_[pos_] == c) { ++pos_; return true; }
-        return false;
-    }
-
-    [[nodiscard]] std::optional<std::string> parseString() {
-        skipWs();
-        if (pos_ >= in_.size() || in_[pos_] != '"') return std::nullopt;
-        ++pos_;
-        std::string out;
-        while (pos_ < in_.size()) {
-            const char c = in_[pos_++];
-            if (c == '"') return out;
-            if (c == '\\') {
-                if (pos_ >= in_.size()) return std::nullopt;
-                const char esc = in_[pos_++];
-                switch (esc) {
-                case '"': out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/': out.push_back('/'); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'n': out.push_back('\n'); break;
-                case 'r': out.push_back('\r'); break;
-                case 't': out.push_back('\t'); break;
-                case 'u':
-                    if (pos_ + 4 > in_.size()) return std::nullopt;
-                    pos_ += 4;
-                    out.push_back('?');
-                    break;
-                default: out.push_back(esc); break;
-                }
-            } else {
-                out.push_back(c);
-            }
-        }
-        return std::nullopt;
-    }
-
-    [[nodiscard]] std::optional<JsonValue> parseNumber() {
-        skipWs();
-        const std::size_t start = pos_;
-        if (pos_ < in_.size() && in_[pos_] == '-') ++pos_;
-        while (pos_ < in_.size() && std::isdigit(static_cast<unsigned char>(in_[pos_]))) ++pos_;
-        bool isFloat = false;
-        if (pos_ < in_.size() && in_[pos_] == '.') {
-            isFloat = true;
-            ++pos_;
-            while (pos_ < in_.size() && std::isdigit(static_cast<unsigned char>(in_[pos_]))) ++pos_;
-        }
-        if (pos_ < in_.size() && (in_[pos_] == 'e' || in_[pos_] == 'E')) {
-            isFloat = true;
-            ++pos_;
-            if (pos_ < in_.size() && (in_[pos_] == '+' || in_[pos_] == '-')) ++pos_;
-            while (pos_ < in_.size() && std::isdigit(static_cast<unsigned char>(in_[pos_]))) ++pos_;
-        }
-        if (pos_ == start) return std::nullopt;
-        const auto slice = in_.substr(start, pos_ - start);
-        if (!isFloat) {
-            std::int64_t val = 0;
-            const auto [ptr, ec] = std::from_chars(slice.data(), slice.data() + slice.size(), val);
-            if (ec == std::errc{} && ptr == slice.data() + slice.size()) {
-                return JsonValue{val};
-            }
-        }
-        try {
-            return JsonValue{std::stod(std::string(slice))};
-        } catch (...) {
-            return std::nullopt;
-        }
-    }
-
-    [[nodiscard]] std::optional<JsonValue> parseValue() {
-        skipWs();
-        if (pos_ >= in_.size()) return std::nullopt;
-        const char c = in_[pos_];
-        if (c == '"') {
-            auto s = parseString();
-            if (!s) return std::nullopt;
-            return JsonValue{std::move(*s)};
-        }
-        if (c == '{') {
-            ++pos_;
-            JsonValue::Object obj;
-            skipWs();
-            if (consume('}')) return JsonValue{std::move(obj)};
-            for (;;) {
-                auto key = parseString();
-                if (!key || !consume(':')) return std::nullopt;
-                auto val = parseValue();
-                if (!val) return std::nullopt;
-                obj.emplace(std::move(*key), std::move(*val));
-                skipWs();
-                if (consume('}')) return JsonValue{std::move(obj)};
-                if (!consume(',')) return std::nullopt;
-            }
-        }
-        if (c == '[') {
-            ++pos_;
-            JsonValue::Array arr;
-            skipWs();
-            if (consume(']')) return JsonValue{std::move(arr)};
-            for (;;) {
-                auto val = parseValue();
-                if (!val) return std::nullopt;
-                arr.push_back(std::move(*val));
-                skipWs();
-                if (consume(']')) return JsonValue{std::move(arr)};
-                if (!consume(',')) return std::nullopt;
-            }
-        }
-        if (c == 't' && in_.substr(pos_, 4) == "true") { pos_ += 4; return JsonValue{true}; }
-        if (c == 'f' && in_.substr(pos_, 5) == "false") { pos_ += 5; return JsonValue{false}; }
-        if (c == 'n' && in_.substr(pos_, 4) == "null") { pos_ += 4; return JsonValue{nullptr}; }
-        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return parseNumber();
-        return std::nullopt;
-    }
-
-    std::string_view in_;
-    std::size_t pos_{0};
-};
+// M3-A06: Reuse shared strict RFC-8259 core::JsonValue / core::parseJson (UTF-8 + \uXXXX + UTF-16 surrogates).
+using JsonValue = core::JsonValue;
 #endif
 
 // ============================================================================
@@ -293,28 +140,298 @@ bool isDisabledRule(const AnalysisOptions& options, std::string_view ruleId) {
     return false;
 }
 
-bool hasDuplicateViolation(const AnalysisResult& result, std::string_view ruleId,
-                           const std::filesystem::path& file, std::size_t line) {
-    const auto fname = file.filename();
+// M0.5-05 + M3-A03: Resolve true source file identity using real OS filesystem semantics
+// (never folding symlink/junction + `..` via lexically_normal() before OS resolution,
+// and never collapsing distinct files by filename alone).
+std::filesystem::path resolveSourceIdentityPath(const std::filesystem::path& rawPath,
+                                                const AnalysisOptions& options,
+                                                const AnalysisResult& result) {
+    if (rawPath.empty()) return {};
+    std::error_code ec;
+    if (std::filesystem::exists(rawPath, ec) && !ec) {
+        const auto canon = std::filesystem::canonical(rawPath, ec);
+        if (!ec) return canon;
+        ec.clear();
+        const auto weak = std::filesystem::weakly_canonical(rawPath, ec);
+        return ec ? rawPath : weak;
+    }
+    ec.clear();
+    if (rawPath.is_relative()) {
+        // Attempt unambiguous resolution against known source/include directories.
+        std::vector<std::filesystem::path> baseDirs;
+        auto addBase = [&](const std::filesystem::path& d) {
+            if (d.empty()) return;
+            std::error_code bec;
+            auto bd = std::filesystem::canonical(d, bec);
+            if (bec) bd = d;
+            if (std::find(baseDirs.begin(), baseDirs.end(), bd) == baseDirs.end()) {
+                baseDirs.push_back(std::move(bd));
+            }
+        };
+        for (const auto& inc : options.includeDirectories) addBase(inc);
+        for (const auto& lf : result.lineStatistics.files) {
+            if (!lf.file.empty()) addBase(lf.file.parent_path());
+        }
+        std::optional<std::filesystem::path> uniqueMatch;
+        bool ambiguous = false;
+        for (const auto& base : baseDirs) {
+            const auto cand = base / rawPath;
+            std::error_code cec;
+            if (std::filesystem::exists(cand, cec) && !cec) {
+                auto canon = std::filesystem::canonical(cand, cec);
+                if (cec) {
+                    cec.clear();
+                    canon = std::filesystem::weakly_canonical(cand, cec);
+                }
+                const auto finalCand = cec ? cand : canon;
+                if (!uniqueMatch) {
+                    uniqueMatch = finalCand;
+                } else {
+                    std::error_code eec;
+                    const bool same = (finalCand == *uniqueMatch) ||
+                                      (std::filesystem::equivalent(finalCand, *uniqueMatch, eec) && !eec);
+                    if (!same) {
+                        ambiguous = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (uniqueMatch && !ambiguous) return *uniqueMatch;
+    }
+    if (rawPath.is_absolute()) {
+        const auto canon = std::filesystem::weakly_canonical(rawPath, ec);
+        return ec ? rawPath : canon;
+    }
+    return rawPath;
+}
+
+bool sameSourceFileIdentity(const std::filesystem::path& a, const std::filesystem::path& b,
+                            const AnalysisOptions& options, const AnalysisResult& result) {
+    if (a.empty() || b.empty()) return a.empty() && b.empty();
+    if (a == b) return true;
+
+    const auto resA = resolveSourceIdentityPath(a, options, result);
+    const auto resB = resolveSourceIdentityPath(b, options, result);
+    if (resA == resB) return true;
+
+    std::error_code ec;
+    const bool exA = std::filesystem::exists(resA, ec) && !ec;
+    ec.clear();
+    const bool exB = std::filesystem::exists(resB, ec) && !ec;
+    ec.clear();
+    if (exA && exB) {
+        const bool eq = std::filesystem::equivalent(resA, resB, ec);
+        if (!ec) return eq;
+    }
+    return core::pathToGenericUtf8(resA) == core::pathToGenericUtf8(resB);
+}
+
+bool hasDuplicateViolation(const AnalysisResult& result, const AnalysisOptions& options,
+                           std::string_view ruleId, const std::filesystem::path& file, std::size_t line) {
     for (const auto& v : result.violations) {
         if (v.ruleId == ruleId && v.line == line &&
-            (v.file == file || (!fname.empty() && v.file.filename() == fname))) {
+            sameSourceFileIdentity(v.file, file, options, result)) {
             return true;
         }
     }
     return false;
 }
 
+// M2-02 + M3-A03: O(1) hash-indexed, syscall-memoized netlist violation deduplication index.
+// Preserves true OS filesystem semantics (never collapsing symlink/junction + `..` via
+// lexically_normal() before OS resolution) and uses native physical file identity on BOTH
+// POSIX (`stat` dev+ino) and Windows (`CreateFileW` + `GetFileInformationByHandleEx(FileIdInfo)`
+// / `GetFileInformationByHandle` volume+index) so case aliases, hard links, junctions,
+// symlinks, and 8.3 short paths are matched by physical object while distinct/unverified
+// files are NEVER falsely merged.
+class NetlistViolationDedupIndex {
+public:
+    NetlistViolationDedupIndex(const AnalysisResult& result, const AnalysisOptions& options) {
+        std::unordered_set<std::string> seenBase;
+        auto addBase = [&](const std::filesystem::path& d) {
+            if (d.empty()) return;
+            std::error_code ec;
+            auto bd = std::filesystem::canonical(d, ec);
+            if (ec) bd = d;
+            if (seenBase.insert(core::pathToGenericUtf8(bd)).second) {
+                baseDirs_.push_back(std::move(bd));
+            }
+        };
+        for (const auto& inc : options.includeDirectories) addBase(inc);
+        for (const auto& lf : result.lineStatistics.files) {
+            if (!lf.file.empty()) addBase(lf.file.parent_path());
+        }
+        seenKeys_.reserve(result.violations.size() * 2 + 64);
+        for (const auto& v : result.violations) {
+            seenKeys_.insert(makeKey(v.ruleId, v.line, v.file));
+        }
+    }
+
+    bool containsOrInsert(std::string_view ruleId, std::size_t line, const std::filesystem::path& file) {
+        auto key = makeKey(ruleId, line, file);
+        return !seenKeys_.insert(std::move(key)).second;
+    }
+
+private:
+    struct DedupKey {
+        std::string ruleId;
+        std::size_t line{0};
+        std::string fileIdentity;
+        bool operator==(const DedupKey&) const = default;
+    };
+    struct DedupKeyHash {
+        std::size_t operator()(const DedupKey& k) const noexcept {
+            std::size_t h = std::hash<std::string>{}(k.ruleId);
+            h ^= std::hash<std::size_t>{}(k.line) + 0x9e3779b9U + (h << 6) + (h >> 2);
+            h ^= std::hash<std::string>{}(k.fileIdentity) + 0x9e3779b9U + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
+    std::filesystem::path resolvePath(const std::filesystem::path& rawPath) const {
+        std::error_code ec;
+        if (std::filesystem::exists(rawPath, ec) && !ec) {
+            const auto canon = std::filesystem::canonical(rawPath, ec);
+            if (!ec) return canon;
+            ec.clear();
+            const auto weak = std::filesystem::weakly_canonical(rawPath, ec);
+            return ec ? rawPath : weak;
+        }
+        ec.clear();
+        if (rawPath.is_relative()) {
+            std::optional<std::filesystem::path> uniqueMatch;
+            bool ambiguous = false;
+            for (const auto& base : baseDirs_) {
+                const auto cand = base / rawPath;
+                std::error_code cec;
+                if (std::filesystem::exists(cand, cec) && !cec) {
+                    auto canon = std::filesystem::canonical(cand, cec);
+                    if (cec) {
+                        cec.clear();
+                        canon = std::filesystem::weakly_canonical(cand, cec);
+                    }
+                    const auto finalCand = cec ? cand : canon;
+                    if (!uniqueMatch) {
+                        uniqueMatch = finalCand;
+                    } else {
+                        std::error_code eec;
+                        const bool same = (finalCand == *uniqueMatch) ||
+                                          (std::filesystem::equivalent(finalCand, *uniqueMatch, eec) && !eec);
+                        if (!same) {
+                            ambiguous = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (uniqueMatch && !ambiguous) return *uniqueMatch;
+        }
+        if (rawPath.is_absolute()) {
+            const auto canon = std::filesystem::weakly_canonical(rawPath, ec);
+            return ec ? rawPath : canon;
+        }
+        return rawPath;
+    }
+
+#ifdef _WIN32
+    static std::optional<std::string> win32PhysicalFileId(const std::filesystem::path& path) {
+        const std::wstring wide = path.wstring();
+        if (wide.empty()) return std::nullopt;
+        // dwDesiredAccess = 0 requests metadata-only handle (works on read-only/locked files)
+        HANDLE h = ::CreateFileW(
+            wide.c_str(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return std::nullopt;
+        }
+        struct HandleGuard {
+            HANDLE handle;
+            ~HandleGuard() { ::CloseHandle(handle); }
+        } guard{h};
+
+        // Prefer 128-bit NTFS/ReFS FileIdInfo when available (Windows 8 / Server 2012+)
+        FILE_ID_INFO fid{};
+        if (::GetFileInformationByHandleEx(h, FileIdInfo, &fid, sizeof(fid))) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            std::string key = "W128:" + std::to_string(static_cast<unsigned long long>(fid.VolumeSerialNumber)) + ":";
+            key.reserve(key.size() + 32);
+            for (unsigned char b : fid.FileId.Identifier) {
+                key.push_back(kHex[(b >> 4) & 0x0Fu]);
+                key.push_back(kHex[b & 0x0Fu]);
+            }
+            return key;
+        }
+        BY_HANDLE_FILE_INFORMATION bhfi{};
+        if (::GetFileInformationByHandle(h, &bhfi)) {
+            return "W64:" + std::to_string(static_cast<unsigned long>(bhfi.dwVolumeSerialNumber)) +
+                   ":" + std::to_string(static_cast<unsigned long>(bhfi.nFileIndexHigh)) +
+                   ":" + std::to_string(static_cast<unsigned long>(bhfi.nFileIndexLow));
+        }
+        return std::nullopt;
+    }
+#endif
+
+    const std::string& canonicalIdentityKey(const std::filesystem::path& rawPath) {
+        if (rawPath.empty()) {
+            static const std::string kEmpty = "E:";
+            return kEmpty;
+        }
+        // Cache key uses raw path string so symlink/junction + `..` is never collapsed prior to OS lookup
+        const std::string rawStr = core::pathToGenericUtf8(rawPath);
+        if (const auto it = pathIdentityCache_.find(rawStr); it != pathIdentityCache_.end()) {
+            return it->second;
+        }
+        const auto res = resolvePath(rawPath);
+        std::string idKey;
+#ifndef _WIN32
+        struct stat st{};
+        if (::stat(res.c_str(), &st) == 0) {
+            idKey = "I:" + std::to_string(static_cast<unsigned long long>(st.st_dev)) +
+                    ":" + std::to_string(static_cast<unsigned long long>(st.st_ino));
+        } else {
+            idKey = "P:" + core::pathToGenericUtf8(res);
+        }
+#else
+        if (const auto winId = win32PhysicalFileId(res)) {
+            idKey = *winId;
+        } else {
+            // Never blindly lowercase unverified/non-existent paths (prevents false merge / missed findings)
+            idKey = "P:" + core::pathToGenericUtf8(res);
+        }
+#endif
+        return pathIdentityCache_.emplace(rawStr, std::move(idKey)).first->second;
+    }
+
+    DedupKey makeKey(std::string_view ruleId, std::size_t line, const std::filesystem::path& file) {
+        return DedupKey{std::string(ruleId), line, canonicalIdentityKey(file)};
+    }
+
+    std::vector<std::filesystem::path> baseDirs_;
+    std::unordered_map<std::string, std::string> pathIdentityCache_;
+    std::unordered_set<DedupKey, DedupKeyHash> seenKeys_;
+};
+
 bool addNetlistViolation(AnalysisResult& result, const AnalysisOptions& options,
                          std::string_view gjbClauseId, std::string_view genericRuleId,
                          Severity fallbackSeverity, const std::string& message,
                          const std::string& description, const std::string& recommendation,
                          const ParsedSrcLoc& loc, const std::string& moduleName,
-                         const std::string& signalName = {}) {
+                         const std::string& signalName = {},
+                         NetlistViolationDedupIndex* dedupIndex = nullptr) {
     const bool useGjb10157 = (options.standardId == "GJB10157-2021");
     const std::string ruleId = useGjb10157 ? std::string(gjbClauseId) : std::string(genericRuleId);
     if (ruleId.empty() || isDisabledRule(options, ruleId)) return false;
-    if (hasDuplicateViolation(result, ruleId, loc.file, loc.line)) return false;
+    if (dedupIndex) {
+        if (dedupIndex->containsOrInsert(ruleId, loc.line, loc.file)) return false;
+    } else if (hasDuplicateViolation(result, options, ruleId, loc.file, loc.line)) {
+        return false;
+    }
 
     Severity sev = fallbackSeverity;
     if (useGjb10157) {
@@ -344,26 +461,6 @@ bool isExecutableFile(const std::filesystem::path& p) {
     return ::access(p.c_str(), X_OK) == 0;
 #else
     return true;
-#endif
-}
-
-std::string shellQuote(const std::string& s) {
-#ifdef _WIN32
-    std::string out = "\"";
-    for (char c : s) {
-        if (c == '"') out += "\\\"";
-        else out.push_back(c);
-    }
-    out.push_back('"');
-    return out;
-#else
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out.push_back(c);
-    }
-    out.push_back('\'');
-    return out;
 #endif
 }
 
@@ -506,23 +603,43 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     const fpga::rust::YosysResultPtr raw(fpga_rust_analyze_yosys_rtlil_json(
         reinterpret_cast<const std::uint8_t*>(rtlilJson.data()), rtlilJson.size()));
     if (!raw) {
+        report.parseStatus = "failed";
+        report.analysisStatus = "not_run";
         report.statusMessage = "RTLIL JSON 解析失败";
         return report;
     }
     report.parseJsonMs = raw->parse_json_ms;
     report.netlistMs = raw->netlist_ms;
     if (raw->executed == 0) {
+        report.parseStatus = "failed";
+        report.analysisStatus = "not_run";
         report.statusMessage = (raw->error && raw->error[0] != '\0')
             ? std::string(raw->error)
             : "RTLIL JSON 解析失败";
         return report;
     }
-    report.executed = true;
+    report.parseStatus = "ok";
     report.modulesElaborated = raw->modules_elaborated;
     report.blackboxModules = raw->blackbox_modules;
 
+    const bool hasVerilogModulesInResult = std::any_of(
+        result.structure.begin(), result.structure.end(),
+        [](const parser::DesignUnitInfo& u) {
+            return u.kind == parser::DesignUnitKind::VerilogModule;
+        });
+    if (report.modulesElaborated == 0 && report.blackboxModules == 0 && hasVerilogModulesInResult) {
+        report.executed = false;
+        report.analysisStatus = "failed";
+        report.statusMessage = "RTLIL 网表异常：输入包含可综合模块，但细化网表 modules 为空（已保留内置 C++20 静态结果）";
+        return report;
+    }
+
+    report.executed = true;
+    report.analysisStatus = "ok";
+
     std::size_t added = 0;
     if (raw->findings && raw->findings_len > 0) {
+        NetlistViolationDedupIndex dedupIndex(result, options);
         for (std::size_t i = 0; i < raw->findings_len; ++i) {
             const auto& f = raw->findings[i];
             ParsedSrcLoc loc;
@@ -540,7 +657,8 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                     f.recommendation ? f.recommendation : "",
                     loc,
                     f.module_name ? f.module_name : "",
-                    f.signal_name ? f.signal_name : "")) {
+                    f.signal_name ? f.signal_name : "",
+                    &dedupIndex)) {
                 ++added;
             }
         }
@@ -558,21 +676,28 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     };
 
     const auto tParseStart = Clock::now();
-    JsonParser parser(rtlilJson);
-    const auto rootOpt = parser.parse();
+    const auto parsedRes = core::parseJson(rtlilJson);
+    const auto& rootOpt = parsedRes.value;
     const auto tParseEnd = Clock::now();
     report.parseJsonMs = elapsedMs(tParseStart, tParseEnd);
     if (!rootOpt || !rootOpt->isObject()) {
-        report.statusMessage = "RTLIL JSON 解析失败";
+        report.parseStatus = "failed";
+        report.analysisStatus = "not_run";
+        report.statusMessage = parsedRes.error.empty()
+            ? "RTLIL JSON 解析失败"
+            : ("RTLIL JSON 解析失败：" + parsedRes.error);
         return report;
     }
     const auto* modulesVal = rootOpt->field("modules");
     const auto* modulesObj = modulesVal ? modulesVal->asObject() : nullptr;
     if (!modulesObj) {
+        report.parseStatus = "failed";
+        report.analysisStatus = "not_run";
         report.statusMessage = "RTLIL JSON 缺少 modules 节点";
         return report;
     }
 
+    report.parseStatus = "ok";
     report.executed = true;
     const auto tNetlistStart = Clock::now();
 
@@ -604,7 +729,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
     };
 
     std::size_t added = 0;
-
+    NetlistViolationDedupIndex dedupIndex(result, options);
     for (const auto& [modName, modVal] : *modulesObj) {
         if (!modVal.isObject()) continue;
         const auto* modAttrs = modVal.field("attributes");
@@ -705,7 +830,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                             (sigName.empty() ? "" : ("（信号 " + sigName + "）")),
                         "组合逻辑分支未完全覆盖导致综合出锁存器原语，易引入毛刺与时序收敛风险。",
                         "在组合块开头提供默认赋值或补全所有 if/case 的 else/default 分支。",
-                        cellLoc, modName, sigName)) {
+                        cellLoc, modName, sigName, &dedupIndex)) {
                     ++added;
                 }
             }
@@ -726,7 +851,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                                 std::to_string(*aW) + " 位，右操作数 " + std::to_string(*bW) + " 位",
                             "参数细化后的运算操作数位宽不匹配，存在隐式截断或符号扩展风险。",
                             "显式对齐操作数位宽（补齐高位或调整参数化位宽声明）。",
-                            cellLoc, modName)) {
+                            cellLoc, modName, "", &dedupIndex)) {
                         ++added;
                     }
                 }
@@ -739,7 +864,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                                     " 位小于操作数最大位宽 " + std::to_string(std::max(*aW, *bW)) + " 位，存在截断",
                                 "算术表达式结果位宽小于输入操作数位宽，高位结果将被截断。",
                                 "扩展目标信号位宽或显式截取所需位段。",
-                                cellLoc, modName)) {
+                                cellLoc, modName, "", &dedupIndex)) {
                             ++added;
                         }
                     }
@@ -762,7 +887,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                                         "模块 " + modName + " 细化网表中存在高有效与低有效混合的异步复位触发器",
                                         "同一模块内异步复位触发器极性不统一，容易引发复位逻辑错误或时序违例。",
                                         "统一模块内所有异步复位触发器的有效极性（全低有效或全高有效）。",
-                                        cellLoc, modName)) {
+                                        cellLoc, modName, "", &dedupIndex)) {
                                     ++added;
                                 }
                             }
@@ -789,7 +914,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                                     std::to_string(*depth) + "，存在越界访问风险",
                                 "过宽的存储器地址总线可能访问未定义存储空间。",
                                 "将地址总线位宽约束为 $clog2(DEPTH) 并增加越界保护。",
-                                cellLoc, modName)) {
+                                cellLoc, modName, "", &dedupIndex)) {
                             ++added;
                         }
                     }
@@ -846,7 +971,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                         std::to_string(syncFfCount) + " 个）",
                     "同一模块混用同步复位与异步复位不利于复位树综合与静态时序收敛。",
                     "在同一设计模块中保持复位策略一致。",
-                    firstSyncLoc.line > 1 ? firstSyncLoc : firstAsyncLoc, modName)) {
+                    firstSyncLoc.line > 1 ? firstSyncLoc : firstAsyncLoc, modName, "", &dedupIndex)) {
                 ++added;
             }
         }
@@ -865,7 +990,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                         std::to_string(drivers.size()) + " 个非三态驱动单元同时驱动",
                     "同一网络存在多个非三态驱动源，仿真将产生 X 态且综合后将造成硬件总线竞争。",
                     "确保每个信号仅由单一过程块或连续赋值语句驱动。",
-                    drivers.front().loc, modName, sig)) {
+                    drivers.front().loc, modName, sig, &dedupIndex)) {
                 ++added;
             }
         }
@@ -893,7 +1018,7 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
                                 "细化网表检出纯组合逻辑环路（经过信号 " + sig + "）",
                                 "组合逻辑输出直接或间接反馈到自身输入端且未经过寄存器打拍，会导致振荡与时序无法收敛。",
                                 "在反馈路径中插入同步寄存器打拍以打断组合环路。",
-                                loc, modName, sig)) {
+                                loc, modName, sig, &dedupIndex)) {
                             ++added;
                         }
                         return;
@@ -909,6 +1034,20 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
         }
     }
 
+    const bool hasVerilogModulesInResult = std::any_of(
+        result.structure.begin(), result.structure.end(),
+        [](const parser::DesignUnitInfo& u) {
+            return u.kind == parser::DesignUnitKind::VerilogModule;
+        });
+    if (report.modulesElaborated == 0 && report.blackboxModules == 0 && hasVerilogModulesInResult) {
+        report.executed = false;
+        report.analysisStatus = "failed";
+        report.netlistMs = elapsedMs(tNetlistStart, Clock::now());
+        report.statusMessage = "RTLIL 网表异常：输入包含可综合模块，但细化网表 modules 为空（已保留内置 C++20 静态结果）";
+        return report;
+    }
+
+    report.analysisStatus = "ok";
     report.netlistFindingsAdded = added;
     report.netlistMs = elapsedMs(tNetlistStart, Clock::now());
     report.statusMessage = "RTLIL 综合细化校验完成：细化模块 " +
@@ -919,6 +1058,1438 @@ YosysBackendReport analyzeRtlilJson(std::string_view rtlilJson,
 #endif
 }
 
+namespace {
+
+bool hasControlChars(std::string_view s) noexcept {
+    for (unsigned char c : s) {
+        if (c == '\0' || c == '\r' || c == '\n' || c < 0x20) return true;
+    }
+    return false;
+}
+
+bool isValidMacroSpec(std::string_view def, std::string& reasonOut) {
+    if (def.empty()) {
+        reasonOut = "空的宏定义参数 (-D)";
+        return false;
+    }
+    if (hasControlChars(def)) {
+        reasonOut = "宏定义包含非法控制字符 (-D)";
+        return false;
+    }
+    const auto eq = def.find('=');
+    const std::string_view name = (eq == std::string_view::npos) ? def : def.substr(0, eq);
+    if (name.empty()) {
+        reasonOut = "宏名称为空 (-D)";
+        return false;
+    }
+    if (name.front() == '-') {
+        reasonOut = "宏名称禁止以 '-' 开头 (-D)";
+        return false;
+    }
+    const unsigned char c0 = static_cast<unsigned char>(name.front());
+    if (!(std::isalpha(c0) || c0 == '_')) {
+        reasonOut = "非法 Verilog 宏名称: " + std::string(name);
+        return false;
+    }
+    for (unsigned char c : name) {
+        if (!(std::isalnum(c) || c == '_' || c == '$')) {
+            reasonOut = "非法 Verilog 宏名称字符: " + std::string(name);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isValidTopModuleName(std::string_view top, std::string& reasonOut) {
+    if (top.empty()) {
+        reasonOut = "顶层模块名称为空";
+        return false;
+    }
+    if (hasControlChars(top)) {
+        reasonOut = "顶层模块名称包含非法控制字符";
+        return false;
+    }
+    if (top.front() == '-') {
+        reasonOut = "顶层模块名称禁止以 '-' 开头";
+        return false;
+    }
+    for (unsigned char c : top) {
+        if (std::isspace(c) || c == ';' || c == '"' || c == '\'' ||
+            c == '`' || c == '$' || c == '[' || c == ']' || c == '{' || c == '}') {
+            reasonOut = "非法顶层模块名称: " + std::string(top);
+            return false;
+        }
+    }
+    const unsigned char c0 = static_cast<unsigned char>(top.front());
+    if (!(std::isalpha(c0) || c0 == '_')) {
+        reasonOut = "非法顶层模块标识符: " + std::string(top);
+        return false;
+    }
+    for (unsigned char c : top) {
+        if (!(std::isalnum(c) || c == '_' || c == '$')) {
+            reasonOut = "非法顶层模块标识符字符: " + std::string(top);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Escape any UTF-8 string into a single literal Tcl word token (zero evaluation of $, [], {}, ;, ", \, spaces).
+std::string tclEscapeWord(std::string_view s) {
+    if (s.empty()) return "{}";
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (unsigned char c : s) {
+        switch (c) {
+        case '\\':
+        case '{':
+        case '}':
+        case '[':
+        case ']':
+        case '$':
+        case '"':
+        case ';':
+        case ' ':
+        case '\t':
+            out.push_back('\\');
+            out.push_back(static_cast<char>(c));
+            break;
+        case '#':
+            // Leading '#' starts a Tcl comment; escape unconditionally for safety.
+            out.push_back('\\');
+            out.push_back('#');
+            break;
+        default:
+            out.push_back(static_cast<char>(c));
+            break;
+        }
+    }
+    return out;
+}
+
+bool isStrictlySafeNoTclToken(std::string_view s) noexcept {
+    if (s.empty() || s.front() == '-') return false;
+    for (unsigned char c : s) {
+        const bool ok = std::isalnum(c) || c == '_' || c == '.' || c == '/' ||
+                        c == ':' || c == '=' || c == '+' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+class PrivateYosysTempDir {
+public:
+    PrivateYosysTempDir() = default;
+    ~PrivateYosysTempDir() { cleanup(); }
+    PrivateYosysTempDir(const PrivateYosysTempDir&) = delete;
+    PrivateYosysTempDir& operator=(const PrivateYosysTempDir&) = delete;
+
+    bool create(std::string& errOut) {
+        std::error_code ec;
+        const auto baseTmp = std::filesystem::temp_directory_path(ec);
+        if (ec || baseTmp.empty()) {
+            errOut = "无法获取系统临时目录";
+            return false;
+        }
+#ifdef _WIN32
+        std::random_device rd;
+        std::mt19937_64 gen(rd());
+        const auto pid = static_cast<unsigned long>(GetCurrentProcessId());
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const auto rnd = gen();
+            const auto cand = baseTmp / ("fpga_analyzer_rtlil_" + std::to_string(pid) + "_" + std::to_string(rnd));
+            SECURITY_ATTRIBUTES sa{};
+            sa.nLength = sizeof(sa);
+            sa.bInheritHandle = FALSE;
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            const BOOL sdOk = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;OICI;GA;;;OW)", SDDL_REVISION_1, &sd, nullptr);
+            if (!sdOk || !sd) {
+                if (sd) LocalFree(sd);
+                errOut = "创建私有临时目录安全描述符失败（拒绝退回默认共享权限）";
+                return false;
+            }
+            sa.lpSecurityDescriptor = sd;
+            const BOOL ok = CreateDirectoryW(cand.wstring().c_str(), &sa);
+            LocalFree(sd);
+            if (ok) {
+                dir_ = cand;
+                owned_ = true;
+                return true;
+            }
+            if (GetLastError() != ERROR_ALREADY_EXISTS) {
+                errOut = "创建私有临时目录失败";
+                return false;
+            }
+        }
+        errOut = "创建唯一私有临时目录重试耗尽";
+        return false;
+#else
+        std::string tmpl = core::pathToUtf8(baseTmp / "fpga_analyzer_rtlil_XXXXXX");
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char* created = ::mkdtemp(buf.data());
+        if (!created) {
+            errOut = std::string("mkdtemp 创建私有临时目录失败: ") + std::strerror(errno);
+            return false;
+        }
+        // mkdtemp already creates with 0700 on POSIX; explicitly verify/enforce 0700.
+        ::chmod(created, 0700);
+        dir_ = core::pathFromUtf8(created);
+        owned_ = true;
+        return true;
+#endif
+    }
+
+    const std::filesystem::path& path() const noexcept { return dir_; }
+
+    double cleanup() {
+        if (!owned_ || dir_.empty()) return 0.0;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);
+        owned_ = false;
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+private:
+    std::filesystem::path dir_;
+    bool owned_{false};
+};
+
+bool writePrivateFile0600(const std::filesystem::path& path, std::string_view content, std::string& errOut) {
+#ifdef _WIN32
+    HANDLE h = CreateFileW(path.wstring().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        errOut = "创建私有脚本文件失败";
+        return false;
+    }
+    DWORD written = 0;
+    const BOOL ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+    CloseHandle(h);
+    if (!ok || written != content.size()) {
+        errOut = "写入私有脚本文件失败";
+        return false;
+    }
+    return true;
+#else
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        errOut = std::string("创建私有脚本文件失败: ") + std::strerror(errno);
+        return false;
+    }
+    std::size_t off = 0;
+    while (off < content.size()) {
+        const ssize_t n = ::write(fd, content.data() + off, content.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            errOut = std::string("写入私有脚本文件失败: ") + std::strerror(errno);
+            ::close(fd);
+            return false;
+        }
+        off += static_cast<std::size_t>(n);
+    }
+    if (::close(fd) != 0) {
+        errOut = std::string("关闭私有脚本文件失败: ") + std::strerror(errno);
+        return false;
+    }
+    return true;
+#endif
+}
+
+// Execute external Yosys directly without invoking a shell (no std::system / sh / cmd.exe).
+bool runProcessNoShell(const std::filesystem::path& exe,
+                       const std::vector<std::string>& args,
+                       const std::filesystem::path& logPath,
+                       int& exitCodeOut,
+                       std::string& errOut) {
+    exitCodeOut = -1;
+#ifdef _WIN32
+    auto quoteWinArg = [](const std::string& a) {
+        std::string q = "\"";
+        std::size_t bs = 0;
+        for (char c : a) {
+            if (c == '\\') { ++bs; }
+            else if (c == '"') {
+                q.append(bs * 2 + 1, '\\');
+                q.push_back('"');
+                bs = 0;
+            } else {
+                q.append(bs, '\\');
+                q.push_back(c);
+                bs = 0;
+            }
+        }
+        q.append(bs * 2, '\\');
+        q.push_back('"');
+        return q;
+    };
+    std::string cmdLine = quoteWinArg(core::pathToUtf8(exe));
+    for (const auto& a : args) {
+        cmdLine.push_back(' ');
+        cmdLine += quoteWinArg(a);
+    }
+    std::wstring wcmd = core::utf8ToWide(cmdLine);
+    std::vector<wchar_t> cmdBuf(wcmd.begin(), wcmd.end());
+    cmdBuf.push_back(L'\0');
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hLog = CreateFileW(logPath.wstring().c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                              &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hLog == INVALID_HANDLE_VALUE) {
+        errOut = "创建 Yosys 日志文件失败";
+        return false;
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hLog;
+    si.hStdError = hLog;
+    si.hStdInput = INVALID_HANDLE_VALUE;
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(exe.wstring().c_str(), cmdBuf.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(hLog);
+    if (!ok) {
+        errOut = "CreateProcessW 启动 Yosys 失败";
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    if (GetExitCodeProcess(pi.hProcess, &code)) exitCodeOut = static_cast<int>(code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+#else
+    const std::string exeStr = core::pathToUtf8(exe);
+    std::vector<std::string> argvStorage;
+    argvStorage.reserve(args.size() + 1);
+    argvStorage.push_back(exeStr);
+    for (const auto& a : args) argvStorage.push_back(a);
+    std::vector<char*> argvPtrs;
+    argvPtrs.reserve(argvStorage.size() + 1);
+    for (auto& s : argvStorage) argvPtrs.push_back(s.data());
+    argvPtrs.push_back(nullptr);
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        errOut = std::string("fork 启动 Yosys 失败: ") + std::strerror(errno);
+        return false;
+    }
+    if (pid == 0) {
+        ::umask(0077);
+        const int devNull = ::open("/dev/null", O_RDONLY);
+        if (devNull >= 0) {
+            ::dup2(devNull, STDIN_FILENO);
+            if (devNull > STDERR_FILENO) ::close(devNull);
+        }
+        const int logFd = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (logFd >= 0) {
+            ::dup2(logFd, STDOUT_FILENO);
+            ::dup2(logFd, STDERR_FILENO);
+            if (logFd > STDERR_FILENO) ::close(logFd);
+        }
+        ::execv(exeStr.c_str(), argvPtrs.data());
+        _exit(127);
+    }
+
+    int status = 0;
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != pid) {
+        errOut = std::string("waitpid 等待 Yosys 失败: ") + std::strerror(errno);
+        return false;
+    }
+    if (WIFEXITED(status)) exitCodeOut = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) exitCodeOut = 128 + WTERMSIG(status);
+    else exitCodeOut = 1;
+    return true;
+#endif
+}
+
+std::size_t validUtf8SequenceLength(std::string_view s, std::size_t pos) noexcept {
+    if (pos >= s.size()) return 0;
+    const unsigned char b0 = static_cast<unsigned char>(s[pos]);
+    if (b0 < 0x80) return 1;
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+        if (pos + 1 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+            if ((b1 & 0xC0) == 0x80) return 2;
+        }
+        return 0;
+    }
+    if (b0 >= 0xE0 && b0 <= 0xEF) {
+        if (pos + 2 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+                if (b0 == 0xE0 && b1 < 0xA0) return 0; // overlong
+                if (b0 == 0xED && b1 >= 0xA0) return 0; // UTF-16 surrogate
+                return 3;
+            }
+        }
+        return 0;
+    }
+    if (b0 >= 0xF0 && b0 <= 0xF4) {
+        if (pos + 3 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(s[pos + 3]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+                if (b0 == 0xF0 && b1 < 0x90) return 0; // overlong
+                if (b0 == 0xF4 && b1 > 0x8F) return 0; // > U+10FFFF
+                return 4;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+std::string sanitizeUtf8ErrorText(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    std::size_t i = 0;
+    while (i < raw.size()) {
+        const std::size_t seqLen = validUtf8SequenceLength(raw, i);
+        if (seqLen == 1) {
+            const unsigned char c = static_cast<unsigned char>(raw[i]);
+            if (c < 0x20 || c == 0x7F) {
+                out.push_back(' ');
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            ++i;
+        } else if (seqLen > 1) {
+            out.append(raw.data() + i, seqLen);
+            i += seqLen;
+        } else {
+            // Invalid UTF-8 byte -> replace with UTF-8 U+FFFD (EF BF BD)
+            out.append("\xEF\xBF\xBD", 3);
+            ++i;
+        }
+    }
+    return out;
+}
+
+std::string truncateUtf8Boundary(std::string_view validUtf8, std::size_t maxBytes) {
+    if (validUtf8.size() <= maxBytes) return std::string(validUtf8);
+    std::size_t cut = 0;
+    while (cut < validUtf8.size()) {
+        const std::size_t step = validUtf8SequenceLength(validUtf8, cut);
+        const std::size_t advance = (step > 0) ? step : 1;
+        if (cut + advance > maxBytes) break;
+        cut += advance;
+    }
+    return std::string(validUtf8.substr(0, cut));
+}
+
+// Return the trailing substring of `validUtf8` whose UTF-8 byte length <= `maxBytes`,
+// always starting on a complete UTF-8 codepoint boundary.
+std::string suffixUtf8Boundary(std::string_view validUtf8, std::size_t maxBytes) {
+    if (validUtf8.size() <= maxBytes) return std::string(validUtf8);
+    if (maxBytes == 0) return {};
+    std::size_t start = validUtf8.size() - maxBytes;
+    // Advance past any UTF-8 continuation bytes (10xxxxxx) so we land on a codepoint start.
+    while (start < validUtf8.size() &&
+           (static_cast<unsigned char>(validUtf8[start]) & 0xC0u) == 0x80u) {
+        ++start;
+    }
+    return std::string(validUtf8.substr(start));
+}
+
+// OBS-01: Keep both error header and trailing failure cause visible even when
+// the line starts with `ERROR:` followed by a very long path, or when a directory
+// name contains `TCL` (never match bare `"TCL"` inside paths as an error marker).
+std::string formatBoundedYosysErrorLine(std::string_view rawLine, std::size_t maxBytes = 240) {
+    const std::string clean = sanitizeUtf8ErrorText(rawLine);
+    if (clean.size() <= maxBytes) return clean;
+
+    constexpr std::string_view kSep = " ... ";
+    static constexpr std::array<std::string_view, 8> kMarkers{
+        "ERROR:", "error:", "Can not open", "Can't open",
+        "Unknown option", "without Tcl", "Tcl support", "TCL error"
+    };
+    std::size_t markerPos = std::string::npos;
+    for (const auto m : kMarkers) {
+        const auto pos = clean.find(m);
+        if (pos != std::string::npos && (markerPos == std::string::npos || pos < markerPos)) {
+            markerPos = pos;
+        }
+    }
+
+    auto foldMiddleKeepingHeadAndTail = [&](std::string_view s, std::size_t budget) -> std::string {
+        if (s.size() <= budget) return std::string(s);
+        if (budget <= kSep.size() + 16) {
+            const std::size_t cut = (budget > 3) ? (budget - 3) : budget;
+            return truncateUtf8Boundary(s, cut) + "...";
+        }
+        const std::size_t avail = budget - kSep.size();
+        // Give generous room to both the error prefix (e.g. "ERROR: Can not open file `...")
+        // and the trailing filename/reason (e.g. ".../rom.hex' for reading!").
+        const std::size_t headBudget = (avail * 55) / 100;
+        const std::size_t tailBudget = avail - headBudget;
+        const std::string head = truncateUtf8Boundary(s, headBudget);
+        const std::string tail = suffixUtf8Boundary(s, tailBudget);
+        if (!head.empty() && !tail.empty()) {
+            return head + std::string(kSep) + tail;
+        }
+        const std::size_t cut = (budget > 3) ? (budget - 3) : budget;
+        return truncateUtf8Boundary(s, cut) + "...";
+    };
+
+    if (markerPos != std::string::npos && markerPos > 0) {
+        const std::string_view tailView(clean.data() + markerPos, clean.size() - markerPos);
+        const std::size_t tailBudget = (maxBytes > 88) ? (maxBytes - 48 - kSep.size()) : maxBytes;
+        const std::string boundedTail = foldMiddleKeepingHeadAndTail(tailView, tailBudget);
+        if (boundedTail.size() + kSep.size() + 12 <= maxBytes) {
+            const std::size_t headBudget = maxBytes - boundedTail.size() - kSep.size();
+            const std::string boundedHead = truncateUtf8Boundary(clean.substr(0, markerPos), headBudget);
+            if (!boundedHead.empty()) {
+                return boundedHead + std::string(kSep) + boundedTail;
+            }
+        }
+        return boundedTail;
+    }
+
+    // markerPos == 0 (e.g. "ERROR: Can not open file `/very/long/path/...` for reading!")
+    // or fallback first line: fold the middle so both the leading error header AND trailing reason survive.
+    return foldMiddleKeepingHeadAndTail(clean, maxBytes);
+}
+
+std::string extractFirstYosysError(const std::filesystem::path& logPath) {
+    std::ifstream lf(logPath, std::ios::binary);
+    if (!lf) return {};
+    std::string line;
+    std::string fallback;
+    while (std::getline(lf, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line.empty()) continue;
+        if (fallback.empty()) fallback = line;
+        if (line.find("ERROR:") != std::string::npos ||
+            line.find("error:") != std::string::npos ||
+            line.find("Can't open") != std::string::npos ||
+            line.find("Can not open") != std::string::npos ||
+            line.find("Unknown option") != std::string::npos ||
+            line.find("without Tcl") != std::string::npos ||
+            line.find("Tcl support") != std::string::npos ||
+            line.find("TCL error") != std::string::npos) {
+            return formatBoundedYosysErrorLine(line, 240);
+        }
+    }
+    return fallback.empty() ? std::string{} : formatBoundedYosysErrorLine(fallback, 240);
+}
+
+bool logIndicatesNoTclSupport(const std::filesystem::path& logPath) {
+    std::ifstream lf(logPath, std::ios::binary);
+    if (!lf) return false;
+    std::ostringstream ss;
+    ss << lf.rdbuf();
+    std::string text = ss.str();
+    std::string lowerText = text;
+    std::transform(lowerText.begin(), lowerText.end(), lowerText.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lowerText.find("unknown option -c") != std::string::npos ||
+           lowerText.find("invalid option -- c") != std::string::npos ||
+           lowerText.find("tcl support") != std::string::npos ||
+           lowerText.find("without tcl") != std::string::npos ||
+           lowerText.find("not compiled with tcl") != std::string::npos;
+}
+
+std::string normalizeYosysInputPathArg(const std::filesystem::path& p) {
+    std::string s = core::pathToGenericUtf8(p);
+    // Prevent a relative filename starting with '-' from being parsed as a Yosys option.
+    if (!s.empty() && s.front() == '-') {
+        s = "./" + s;
+    }
+    return s;
+}
+
+#if defined(FPGA_HAS_RUST_KERNEL)
+// ============================================================================
+// M1 Persistent L2 Cache Helpers (Dependency Discovery, -E Parser, Tool ID, Key)
+// ============================================================================
+
+std::string jsonEscapeInline(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+std::string buildCacheCfgJson(const AnalysisOptions& options) {
+    std::ostringstream os;
+    os << "{\"cache_dir\":\"" << jsonEscapeInline(core::pathToUtf8(*options.yosysCacheDir)) << "\""
+       << ",\"max_total_bytes\":" << options.yosysCacheMaxTotalBytes
+       << ",\"max_entry_bytes\":" << options.yosysCacheMaxEntryBytes
+       << ",\"lock_timeout_ms\":" << options.yosysCacheLockTimeoutMs
+       << "}";
+    return os.str();
+}
+
+bool sha256BytesRust(std::string_view data, std::string& hexOut) {
+    char buf[65]{};
+    const auto st = fpga_rust_cache_sha256_bytes(
+        FPGA_RUST_CACHE_ABI_VERSION,
+        reinterpret_cast<const std::uint8_t*>(data.data()), data.size(), buf);
+    if (st != FPGA_CACHE_STATUS_OK) return false;
+    hexOut.assign(buf, 64);
+    return true;
+}
+
+bool sha256FileRust(const std::filesystem::path& path, std::string& hexOut, std::uint64_t& sizeOut) {
+    const std::string utf8 = core::pathToUtf8(path);
+    char buf[65]{};
+    std::uint64_t sz = 0;
+    const auto st = fpga_rust_cache_sha256_file(
+        FPGA_RUST_CACHE_ABI_VERSION,
+        reinterpret_cast<const std::uint8_t*>(utf8.data()), utf8.size(), buf, &sz);
+    if (st != FPGA_CACHE_STATUS_OK) return false;
+    hexOut.assign(buf, 64);
+    sizeOut = sz;
+    return true;
+}
+
+bool fileStartsWithShebang(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    char hdr[2]{};
+    f.read(hdr, 2);
+    return f.gcount() == 2 && hdr[0] == '#' && hdr[1] == '!';
+}
+
+bool hasUntrustedToolRuntimeEnv(std::string& reasonOut) {
+    static constexpr std::array<const char*, 7> kSensitiveEnvVars{
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "YOSYS_PLUGIN_PATH",
+        "YOSYS_DATDIR",
+    };
+    for (const char* name : kSensitiveEnvVars) {
+        if (const char* v = std::getenv(name); v && v[0] != '\0') {
+            reasonOut = std::string("untrusted_env_") + name;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string stripVerilogCommentsPreservingStrings(std::string_view src) {
+    std::string out;
+    out.reserve(src.size());
+    bool inStr = false;
+    bool inLine = false;
+    bool inBlock = false;
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        const char c = src[i];
+        const char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
+        if (inLine) {
+            if (c == '\n') {
+                inLine = false;
+                out.push_back('\n');
+            }
+            continue;
+        }
+        if (inBlock) {
+            if (c == '*' && next == '/') {
+                inBlock = false;
+                ++i;
+            } else if (c == '\n') {
+                out.push_back('\n');
+            }
+            continue;
+        }
+        if (inStr) {
+            out.push_back(c);
+            if (c == '\\' && i + 1 < src.size()) {
+                out.push_back(src[++i]);
+            } else if (c == '"') {
+                inStr = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            inStr = true;
+            out.push_back(c);
+        } else if (c == '/' && next == '/') {
+            inLine = true;
+            ++i;
+        } else if (c == '/' && next == '*') {
+            inBlock = true;
+            ++i;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+struct PreDiscoveryResult {
+    std::vector<std::pair<std::string, std::filesystem::path>> depEntries; // (raw_path_utf8, path_to_open)
+    std::vector<std::string> negativeProbes;
+    bool uncertainDynamicDep{false};
+    std::string uncertainReason;
+    std::size_t macroExpandedIncludesResolved{0};
+};
+
+// M1-R-F01: Syntactically clean ONLY redundant `.` segments and separators WITHOUT EVER
+// collapsing `..` across potential symlinks! Unlike std::filesystem::path::lexically_normal(),
+// `project/alias/../hidden.vh` (where `alias -> real/next`) remains `project/alias/../hidden.vh`
+// so OS/Yosys kernel path resolution (`real/hidden.vh`) is faithfully preserved.
+std::filesystem::path cleanDotSegmentsOnly(const std::filesystem::path& p) {
+    if (p.empty()) return p;
+    std::filesystem::path out;
+    bool hasAny = false;
+    for (const auto& part : p) {
+        if (part.empty() || part == ".") {
+            continue;
+        }
+        out /= part;
+        hasAny = true;
+    }
+    if (!hasAny) {
+        return std::filesystem::path(".");
+    }
+    return out;
+}
+
+std::filesystem::path joinPreservingSymlinkDotDot(const std::filesystem::path& base,
+                                                  const std::filesystem::path& rel) {
+    if (rel.is_absolute()) {
+        return cleanDotSegmentsOnly(rel);
+    }
+    return cleanDotSegmentsOnly(base / rel);
+}
+
+void addUniqueDep(PreDiscoveryResult& out,
+                  std::unordered_set<std::string>& seenRaw,
+                  const std::filesystem::path& p) {
+    const std::string raw = core::pathToUtf8(p);
+    if (seenRaw.insert(raw).second) {
+        out.depEntries.emplace_back(raw, p);
+    }
+}
+
+void addUniqueNegProbe(PreDiscoveryResult& out,
+                       std::unordered_set<std::string>& seenNeg,
+                       const std::filesystem::path& p) {
+    const std::string s = core::pathToUtf8(p);
+    if (!s.empty() && seenNeg.insert(s).second) {
+        out.negativeProbes.push_back(s);
+    }
+}
+
+struct PreprocMacroDef {
+    bool isFunctionLike{false};
+    std::string body;
+};
+
+struct PreprocCondFrame {
+    bool parentActive{true};
+    bool branchTaken{false};
+    bool thisActive{true};
+    bool sawElse{false};
+};
+
+bool isVerilogIdentStart(unsigned char c) noexcept {
+    return std::isalpha(c) || c == '_';
+}
+
+bool isVerilogIdentChar(unsigned char c) noexcept {
+    return std::isalnum(c) || c == '_' || c == '$';
+}
+
+std::string trimAsciiWhitespace(std::string_view sv) {
+    std::size_t b = 0;
+    while (b < sv.size() && (sv[b] == ' ' || sv[b] == '\t' || sv[b] == '\r' || sv[b] == '\n')) ++b;
+    std::size_t e = sv.size();
+    while (e > b && (sv[e - 1] == ' ' || sv[e - 1] == '\t' || sv[e - 1] == '\r' || sv[e - 1] == '\n')) --e;
+    return std::string(sv.substr(b, e - b));
+}
+
+// Parse a Verilog include specifier ("path" or <path>) from a trimmed string.
+bool parseQuotedIncludeSpec(std::string_view trimmed, std::string& specOut) {
+    if (trimmed.size() < 3) return false;
+    const char openCh = trimmed.front();
+    if (openCh != '"' && openCh != '<') return false;
+    const char closeCh = (openCh == '"') ? '"' : '>';
+    const std::size_t closePos = trimmed.find(closeCh, 1);
+    if (closePos == std::string_view::npos) return false;
+    // Must not have unparsed trailing tokens (aside from whitespace)
+    for (std::size_t k = closePos + 1; k < trimmed.size(); ++k) {
+        if (trimmed[k] != ' ' && trimmed[k] != '\t' && trimmed[k] != '\r' && trimmed[k] != '\n') {
+            return false;
+        }
+    }
+    const std::string_view inner = trimmed.substr(1, closePos - 1);
+    if (inner.empty() || inner.find('`') != std::string_view::npos) return false;
+    specOut.assign(inner);
+    return true;
+}
+
+// Resolve a macro invocation (`MACRO) to a literal quoted include/readmem specifier.
+// Rejects undefined macros, function-like macros, token pasting, cycles, or ambiguous expansions.
+bool expandObjectMacroToQuotedSpec(const std::unordered_map<std::string, PreprocMacroDef>& macros,
+                                   const std::string& initialMacroName,
+                                   std::string& specOut,
+                                   std::string& failReasonOut) {
+    std::string curName = initialMacroName;
+    std::unordered_set<std::string> visited;
+    for (int depth = 0; depth < 8; ++depth) {
+        if (!visited.insert(curName).second) {
+            failReasonOut = "macro_include_cycle:" + initialMacroName;
+            return false;
+        }
+        const auto it = macros.find(curName);
+        if (it == macros.end()) {
+            failReasonOut = "macro_include_undefined:" + curName;
+            return false;
+        }
+        if (it->second.isFunctionLike) {
+            failReasonOut = "macro_include_function_like:" + curName;
+            return false;
+        }
+        const std::string body = trimAsciiWhitespace(it->second.body);
+        if (body.empty()) {
+            failReasonOut = "macro_include_empty_expansion:" + curName;
+            return false;
+        }
+        if (body.find("``") != std::string::npos || body.find("`\"") != std::string::npos) {
+            failReasonOut = "macro_include_unsupported_token_op:" + curName;
+            return false;
+        }
+        if (parseQuotedIncludeSpec(body, specOut)) {
+            return true;
+        }
+        // Chained object-like macro: body is `` `OTHER_MACRO ``
+        if (body.size() >= 2 && body[0] == '`' && isVerilogIdentStart(static_cast<unsigned char>(body[1]))) {
+            std::size_t k = 2;
+            while (k < body.size() && isVerilogIdentChar(static_cast<unsigned char>(body[k]))) ++k;
+            const std::string tail = trimAsciiWhitespace(std::string_view(body).substr(k));
+            if (tail.empty()) {
+                curName = body.substr(1, k - 1);
+                continue;
+            }
+        }
+        failReasonOut = "macro_include_unreconstructible:" + curName;
+        return false;
+    }
+    failReasonOut = "macro_include_depth_exceeded:" + initialMacroName;
+    return false;
+}
+
+// M1-R01: Macro- and conditional-aware depth-first dependency discovery.
+// Reconstructs exact Yosys 0.71+post include search order (`CWD -> includer dir -> -I dirs`)
+// for both literal AND reliably-resolved macro-expanded `` `include `` directives, recording
+// EVERY higher-priority missing candidate as a negative probe. Any unreconstructible macro
+// include or dynamic $readmem marks `uncertainDynamicDep = true` for safe conservative bypass.
+PreDiscoveryResult discoverPreSynthesisDependencies(
+    const std::vector<std::filesystem::path>& verilogFiles,
+    const std::vector<std::filesystem::path>& includeDirs,
+    const std::vector<std::string>& defines,
+    const std::filesystem::path& cwd) {
+    PreDiscoveryResult res;
+    std::unordered_set<std::string> seenRaw;
+    std::unordered_set<std::string> seenNeg;
+    std::size_t scannedFilesCount = 0;
+    constexpr std::size_t kMaxScanFiles = 4096;
+    constexpr std::size_t kMaxIncludeDepth = 64;
+
+    auto initMacroTable = [&]() {
+        std::unordered_map<std::string, PreprocMacroDef> macros;
+        // Built-in Yosys synthesis macros (verified in yosys_preproc.cpp & frontend_preprocessor.cpp)
+        macros["YOSYS"] = PreprocMacroDef{false, "1"};
+        macros["SYNTHESIS"] = PreprocMacroDef{false, "1"};
+        for (const auto& def : defines) {
+            const auto eq = def.find('=');
+            if (eq == std::string::npos) {
+                macros[def] = PreprocMacroDef{false, ""};
+            } else {
+                macros[def.substr(0, eq)] = PreprocMacroDef{false, def.substr(eq + 1)};
+            }
+        }
+        return macros;
+    };
+
+    std::function<void(const std::filesystem::path&,
+                       std::unordered_map<std::string, PreprocMacroDef>&,
+                       std::size_t)> scanFileDepthFirst;
+
+    scanFileDepthFirst = [&](const std::filesystem::path& curFile,
+                             std::unordered_map<std::string, PreprocMacroDef>& macros,
+                             std::size_t depth) {
+        if (res.uncertainDynamicDep) return;
+        if (depth > kMaxIncludeDepth) {
+            res.uncertainDynamicDep = true;
+            res.uncertainReason = "include_depth_limit_exceeded";
+            return;
+        }
+        if (scannedFilesCount >= kMaxScanFiles) {
+            res.uncertainDynamicDep = true;
+            res.uncertainReason = "dep_scan_file_limit_exceeded";
+            return;
+        }
+        ++scannedFilesCount;
+        addUniqueDep(res, seenRaw, curFile);
+
+        std::ifstream ifs(curFile, std::ios::binary);
+        if (!ifs) return;
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        const std::string stripped = stripVerilogCommentsPreservingStrings(ss.str());
+        const auto curDir = curFile.parent_path();
+
+        std::vector<PreprocCondFrame> condStack;
+        auto isActive = [&]() -> bool {
+            return condStack.empty() || condStack.back().thisActive;
+        };
+
+        auto resolveAndRecurseInclude = [&](const std::string& incSpec) {
+            const auto incRel = core::pathFromUtf8(incSpec);
+            std::vector<std::filesystem::path> candidates;
+            auto appendUniqueCand = [&](const std::filesystem::path& c) {
+                if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) {
+                    candidates.push_back(c);
+                }
+            };
+            if (incRel.is_absolute()) {
+                appendUniqueCand(cleanDotSegmentsOnly(incRel));
+            } else {
+                // Verified Yosys 0.71+post search order: CWD -> includer dir -> -I dirs in order.
+                // M1-R-F01: NEVER call lexically_normal() here — collapsing `alias/..` lexically
+                // disagrees with real OS/Yosys symlink resolution!
+                appendUniqueCand(joinPreservingSymlinkDotDot(cwd, incRel));
+                if (!curDir.empty()) {
+                    appendUniqueCand(joinPreservingSymlinkDotDot(curDir, incRel));
+                }
+                for (const auto& incDir : includeDirs) {
+                    const auto absInc = joinPreservingSymlinkDotDot(cwd, incDir);
+                    appendUniqueCand(joinPreservingSymlinkDotDot(absInc, incRel));
+                }
+            }
+
+            bool found = false;
+            for (const auto& cand : candidates) {
+                std::error_code ec;
+                const auto st = std::filesystem::status(cand, ec);
+                if (!ec && std::filesystem::is_regular_file(st)) {
+                    scanFileDepthFirst(cand, macros, depth + 1);
+                    found = true;
+                    break;
+                }
+                std::error_code lsec;
+                const auto lst = std::filesystem::symlink_status(cand, lsec);
+                const bool cleanlyAbsent =
+                    (lst.type() == std::filesystem::file_type::not_found) &&
+                    (!lsec || lsec == std::errc::no_such_file_or_directory);
+                if (!cleanlyAbsent) {
+                    res.uncertainDynamicDep = true;
+                    res.uncertainReason = "unverifiable_include_candidate:" + core::pathToUtf8(cand);
+                    break;
+                }
+                addUniqueNegProbe(res, seenNeg, cand);
+            }
+            (void)found;
+        };
+
+        // Scan stripped source in exact order, tracking string literals, preprocessor directives, and $readmem
+        bool inStr = false;
+        std::size_t i = 0;
+        while (i < stripped.size() && !res.uncertainDynamicDep) {
+            const char c = stripped[i];
+            if (inStr) {
+                if (c == '\\' && i + 1 < stripped.size()) {
+                    i += 2;
+                    continue;
+                }
+                if (c == '"') inStr = false;
+                ++i;
+                continue;
+            }
+            if (c == '"') {
+                inStr = true;
+                ++i;
+                continue;
+            }
+
+            if (c == '`' && i + 1 < stripped.size() && isVerilogIdentStart(static_cast<unsigned char>(stripped[i + 1]))) {
+                std::size_t idEnd = i + 2;
+                while (idEnd < stripped.size() && isVerilogIdentChar(static_cast<unsigned char>(stripped[idEnd]))) {
+                    ++idEnd;
+                }
+                const std::string_view dirName(stripped.data() + i + 1, idEnd - (i + 1));
+
+                auto readNextIdent = [&](std::size_t& p) -> std::string {
+                    while (p < stripped.size() && (stripped[p] == ' ' || stripped[p] == '\t')) ++p;
+                    if (p >= stripped.size() || !isVerilogIdentStart(static_cast<unsigned char>(stripped[p]))) return {};
+                    const std::size_t s0 = p;
+                    ++p;
+                    while (p < stripped.size() && isVerilogIdentChar(static_cast<unsigned char>(stripped[p]))) ++p;
+                    return stripped.substr(s0, p - s0);
+                };
+
+                if (dirName == "ifdef" || dirName == "ifndef") {
+                    std::size_t p = idEnd;
+                    const std::string sym = readNextIdent(p);
+                    const bool parentAct = isActive();
+                    const bool defined = !sym.empty() && (macros.find(sym) != macros.end());
+                    const bool cond = (dirName == "ifdef") ? defined : !defined;
+                    PreprocCondFrame f;
+                    f.parentActive = parentAct;
+                    f.thisActive = parentAct && cond;
+                    f.branchTaken = cond;
+                    condStack.push_back(f);
+                    i = p;
+                    continue;
+                }
+                if (dirName == "elsif") {
+                    std::size_t p = idEnd;
+                    const std::string sym = readNextIdent(p);
+                    if (condStack.empty() || condStack.back().sawElse) {
+                        res.uncertainDynamicDep = true;
+                        res.uncertainReason = "unbalanced_elsif_directive";
+                        break;
+                    }
+                    auto& top = condStack.back();
+                    const bool defined = !sym.empty() && (macros.find(sym) != macros.end());
+                    if (top.parentActive && !top.branchTaken && defined) {
+                        top.thisActive = true;
+                        top.branchTaken = true;
+                    } else {
+                        top.thisActive = false;
+                    }
+                    i = p;
+                    continue;
+                }
+                if (dirName == "else") {
+                    if (condStack.empty() || condStack.back().sawElse) {
+                        res.uncertainDynamicDep = true;
+                        res.uncertainReason = "unbalanced_else_directive";
+                        break;
+                    }
+                    auto& top = condStack.back();
+                    top.sawElse = true;
+                    top.thisActive = top.parentActive && !top.branchTaken;
+                    top.branchTaken = true;
+                    i = idEnd;
+                    continue;
+                }
+                if (dirName == "endif") {
+                    if (condStack.empty()) {
+                        res.uncertainDynamicDep = true;
+                        res.uncertainReason = "unbalanced_endif_directive";
+                        break;
+                    }
+                    condStack.pop_back();
+                    i = idEnd;
+                    continue;
+                }
+
+                if (!isActive()) {
+                    i = idEnd;
+                    continue;
+                }
+
+                if (dirName == "define") {
+                    std::size_t p = idEnd;
+                    const std::string mName = readNextIdent(p);
+                    const bool isFunc = (p < stripped.size() && stripped[p] == '(');
+                    // Read macro body up to unescaped newline
+                    std::string body;
+                    while (p < stripped.size()) {
+                        if (stripped[p] == '\\' && p + 1 < stripped.size() && stripped[p + 1] == '\n') {
+                            body.push_back(' ');
+                            p += 2;
+                            continue;
+                        }
+                        if (stripped[p] == '\\' && p + 2 < stripped.size() &&
+                            stripped[p + 1] == '\r' && stripped[p + 2] == '\n') {
+                            body.push_back(' ');
+                            p += 3;
+                            continue;
+                        }
+                        if (stripped[p] == '\n') {
+                            ++p;
+                            break;
+                        }
+                        body.push_back(stripped[p++]);
+                    }
+                    if (!mName.empty()) {
+                        macros[mName] = PreprocMacroDef{isFunc, trimAsciiWhitespace(body)};
+                    }
+                    i = p;
+                    continue;
+                }
+
+                if (dirName == "undef") {
+                    std::size_t p = idEnd;
+                    const std::string mName = readNextIdent(p);
+                    if (!mName.empty()) macros.erase(mName);
+                    i = p;
+                    continue;
+                }
+
+                if (dirName == "undefineall") {
+                    macros.clear();
+                    i = idEnd;
+                    continue;
+                }
+
+                if (dirName == "include") {
+                    std::size_t j = idEnd;
+                    while (j < stripped.size() && (stripped[j] == ' ' || stripped[j] == '\t')) ++j;
+                    if (j >= stripped.size()) {
+                        res.uncertainDynamicDep = true;
+                        res.uncertainReason = "include_missing_argument";
+                        break;
+                    }
+                    const char openCh = stripped[j];
+                    if (openCh == '"' || openCh == '<') {
+                        const char closeCh = (openCh == '"') ? '"' : '>';
+                        const std::size_t closePos = stripped.find(closeCh, j + 1);
+                        if (closePos == std::string::npos) {
+                            res.uncertainDynamicDep = true;
+                            res.uncertainReason = "include_unterminated_literal";
+                            break;
+                        }
+                        const std::string incSpec = stripped.substr(j + 1, closePos - (j + 1));
+                        i = closePos + 1;
+                        if (incSpec.empty()) {
+                            res.uncertainDynamicDep = true;
+                            res.uncertainReason = "include_empty_literal";
+                            break;
+                        }
+                        resolveAndRecurseInclude(incSpec);
+                        continue;
+                    } else if (openCh == '`' && j + 1 < stripped.size() &&
+                               isVerilogIdentStart(static_cast<unsigned char>(stripped[j + 1]))) {
+                        std::size_t mEnd = j + 2;
+                        while (mEnd < stripped.size() && isVerilogIdentChar(static_cast<unsigned char>(stripped[mEnd]))) {
+                            ++mEnd;
+                        }
+                        const std::string macroName = stripped.substr(j + 1, mEnd - (j + 1));
+                        // If immediately followed by '(' -> function-like macro call -> conservative bypass
+                        std::size_t afterM = mEnd;
+                        while (afterM < stripped.size() && (stripped[afterM] == ' ' || stripped[afterM] == '\t')) ++afterM;
+                        if (afterM < stripped.size() && stripped[afterM] == '(') {
+                            res.uncertainDynamicDep = true;
+                            res.uncertainReason = "macro_include_function_like_call:" + macroName;
+                            break;
+                        }
+                        std::string expandedSpec;
+                        std::string failReason;
+                        if (!expandObjectMacroToQuotedSpec(macros, macroName, expandedSpec, failReason)) {
+                            res.uncertainDynamicDep = true;
+                            res.uncertainReason = failReason;
+                            break;
+                        }
+                        ++res.macroExpandedIncludesResolved;
+                        i = mEnd;
+                        resolveAndRecurseInclude(expandedSpec);
+                        continue;
+                    } else {
+                        res.uncertainDynamicDep = true;
+                        res.uncertainReason = "include_unreconstructible_syntax";
+                        break;
+                    }
+                }
+
+                // Other macro invocation: if its body itself contains `include or $readmem, mark uncertain!
+                const auto mit = macros.find(std::string(dirName));
+                if (mit != macros.end() &&
+                    (mit->second.body.find("`include") != std::string::npos ||
+                     mit->second.body.find("$readmem") != std::string::npos)) {
+                    res.uncertainDynamicDep = true;
+                    res.uncertainReason = "macro_body_contains_include_or_readmem:" + std::string(dirName);
+                    break;
+                }
+                i = idEnd;
+                continue;
+            }
+
+            // Scan $readmemh / $readmemb in active branches
+            if (isActive() && c == '$') {
+                std::size_t tokLen = 0;
+                if (stripped.compare(i, 9, "$readmemh") == 0) tokLen = 9;
+                else if (stripped.compare(i, 9, "$readmemb") == 0) tokLen = 9;
+                if (tokLen > 0 &&
+                    !(i + tokLen < stripped.size() &&
+                      (std::isalnum(static_cast<unsigned char>(stripped[i + tokLen])) || stripped[i + tokLen] == '_'))) {
+                    std::size_t j = i + tokLen;
+                    while (j < stripped.size() && std::isspace(static_cast<unsigned char>(stripped[j]))) ++j;
+                    if (j < stripped.size() && stripped[j] == '(') {
+                        ++j;
+                        while (j < stripped.size() && std::isspace(static_cast<unsigned char>(stripped[j]))) ++j;
+                        if (j < stripped.size() && stripped[j] == '"') {
+                            std::string romSpec;
+                            ++j;
+                            bool closed = false;
+                            while (j < stripped.size()) {
+                                if (stripped[j] == '\\' && j + 1 < stripped.size()) {
+                                    romSpec.push_back(stripped[++j]);
+                                } else if (stripped[j] == '"') {
+                                    closed = true;
+                                    break;
+                                } else {
+                                    romSpec.push_back(stripped[j]);
+                                }
+                                ++j;
+                            }
+                            i = (j < stripped.size()) ? (j + 1) : j;
+                            if (!closed || romSpec.empty()) {
+                                res.uncertainDynamicDep = true;
+                                res.uncertainReason = "unparseable_readmem_literal";
+                                break;
+                            }
+                            const auto romRel = core::pathFromUtf8(romSpec);
+                            const auto romPath = joinPreservingSymlinkDotDot(cwd, romRel);
+                            std::error_code ec;
+                            if (std::filesystem::is_regular_file(romPath, ec) && !ec) {
+                                addUniqueDep(res, seenRaw, romPath);
+                            } else {
+                                std::error_code lsec;
+                                const auto lst = std::filesystem::symlink_status(romPath, lsec);
+                                const bool cleanlyAbsent =
+                                    (lst.type() == std::filesystem::file_type::not_found) &&
+                                    (!lsec || lsec == std::errc::no_such_file_or_directory);
+                                if (!cleanlyAbsent) {
+                                    res.uncertainDynamicDep = true;
+                                    res.uncertainReason = "unverifiable_readmem_candidate:" + core::pathToUtf8(romPath);
+                                    break;
+                                }
+                                addUniqueNegProbe(res, seenNeg, romPath);
+                            }
+                            continue;
+                        } else if (j < stripped.size() && stripped[j] == '`' && j + 1 < stripped.size() &&
+                                   isVerilogIdentStart(static_cast<unsigned char>(stripped[j + 1]))) {
+                            std::size_t mEnd = j + 2;
+                            while (mEnd < stripped.size() && isVerilogIdentChar(static_cast<unsigned char>(stripped[mEnd]))) {
+                                ++mEnd;
+                            }
+                            const std::string macroName = stripped.substr(j + 1, mEnd - (j + 1));
+                            std::string expandedRom;
+                            std::string failReason;
+                            if (expandObjectMacroToQuotedSpec(macros, macroName, expandedRom, failReason)) {
+                                const auto romRel = core::pathFromUtf8(expandedRom);
+                                const auto romPath = joinPreservingSymlinkDotDot(cwd, romRel);
+                                std::error_code ec;
+                                if (std::filesystem::is_regular_file(romPath, ec) && !ec) {
+                                    addUniqueDep(res, seenRaw, romPath);
+                                } else {
+                                    std::error_code lsec;
+                                    const auto lst = std::filesystem::symlink_status(romPath, lsec);
+                                    const bool cleanlyAbsent =
+                                        (lst.type() == std::filesystem::file_type::not_found) &&
+                                        (!lsec || lsec == std::errc::no_such_file_or_directory);
+                                    if (!cleanlyAbsent) {
+                                        res.uncertainDynamicDep = true;
+                                        res.uncertainReason = "unverifiable_readmem_candidate:" + core::pathToUtf8(romPath);
+                                        break;
+                                    }
+                                    addUniqueNegProbe(res, seenNeg, romPath);
+                                }
+                                i = mEnd;
+                                continue;
+                            }
+                            res.uncertainDynamicDep = true;
+                            res.uncertainReason = "dynamic_readmem_macro:" + failReason;
+                            break;
+                        } else {
+                            res.uncertainDynamicDep = true;
+                            res.uncertainReason = "dynamic_readmem_argument";
+                            break;
+                        }
+                    }
+                }
+            }
+            ++i;
+        }
+        if (!res.uncertainDynamicDep && !condStack.empty()) {
+            res.uncertainDynamicDep = true;
+            res.uncertainReason = "unclosed_conditional_directive";
+        }
+    };
+
+    for (const auto& vf : verilogFiles) {
+        if (res.uncertainDynamicDep) break;
+        const auto resolvedVf = joinPreservingSymlinkDotDot(cwd, vf);
+        auto macros = initMacroTable();
+        scanFileDepthFirst(resolvedVf, macros, 0);
+    }
+    return res;
+}
+
+// Parse Yosys `-E <deps.d>` Makefile dependency list, handling `\ `, `\\`, `\$`, `\#`,
+// line continuations `\\\n`, Windows drive letters `C:\`, and relative paths vs `cwd`.
+bool parseYosysMakefileDeps(const std::filesystem::path& depFile,
+                            const std::filesystem::path& cwd,
+                            const std::filesystem::path& ignoreDir,
+                            std::vector<std::filesystem::path>& depsOut) {
+    std::ifstream f(depFile, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    std::string text = ss.str();
+    if (text.empty()) return false;
+
+    // Join Makefile line continuations (`\\\r?\n`)
+    std::string joined;
+    joined.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '\n') {
+            ++i;
+            continue;
+        }
+        if (text[i] == '\\' && i + 2 < text.size() && text[i + 1] == '\r' && text[i + 2] == '\n') {
+            i += 2;
+            continue;
+        }
+        joined.push_back(text[i]);
+    }
+
+    // Find unescaped target separator ':' (skipping Windows drive letters like C:\ or C:/)
+    std::size_t colonPos = std::string::npos;
+    for (std::size_t i = 0; i < joined.size(); ++i) {
+        if (joined[i] == '\\' && i + 1 < joined.size()) {
+            ++i;
+            continue;
+        }
+        if (joined[i] == ':') {
+            const bool winDrive = (i >= 1 && std::isalpha(static_cast<unsigned char>(joined[i - 1])) &&
+                                   (i == 1 || std::isspace(static_cast<unsigned char>(joined[i - 2]))) &&
+                                   i + 1 < joined.size() && (joined[i + 1] == '\\' || joined[i + 1] == '/'));
+            if (!winDrive) {
+                colonPos = i;
+                break;
+            }
+        }
+    }
+    if (colonPos == std::string::npos) return false;
+
+    std::error_code igEc;
+    const auto canonIgnore = std::filesystem::weakly_canonical(ignoreDir, igEc);
+    const std::string ignorePrefix = core::pathToGenericUtf8(canonIgnore);
+
+    std::size_t pos = colonPos + 1;
+    while (pos < joined.size()) {
+        while (pos < joined.size() && std::isspace(static_cast<unsigned char>(joined[pos]))) ++pos;
+        if (pos >= joined.size()) break;
+        std::string tok;
+        while (pos < joined.size() && !std::isspace(static_cast<unsigned char>(joined[pos]))) {
+            if (joined[pos] == '\\' && pos + 1 < joined.size()) {
+                const char nxt = joined[pos + 1];
+                if (nxt == ' ' || nxt == '#' || nxt == '\\' || nxt == ':' || nxt == '$') {
+                    tok.push_back(nxt);
+                    pos += 2;
+                    continue;
+                }
+            } else if (joined[pos] == '$' && pos + 1 < joined.size() && joined[pos + 1] == '$') {
+                tok.push_back('$');
+                pos += 2;
+                continue;
+            }
+            tok.push_back(joined[pos++]);
+        }
+        if (tok.empty()) continue;
+        const auto p = core::pathFromUtf8(tok);
+        const auto resolved = joinPreservingSymlinkDotDot(cwd, p);
+        std::error_code ec;
+        const auto wc = std::filesystem::weakly_canonical(resolved, ec);
+        const std::string wcStr = core::pathToGenericUtf8(wc);
+        if (!ignorePrefix.empty() && wcStr.rfind(ignorePrefix, 0) == 0) {
+            continue;
+        }
+        depsOut.push_back(resolved);
+    }
+    return true;
+}
+
+[[maybe_unused]] std::vector<std::string> parseStringArrayFieldFromJson(std::string_view jsonText, std::string_view key) {
+    // Simple targeted extractor for `"discovered_paths":[...]` produced by Rust serde_json.
+    std::vector<std::string> out;
+    const std::string needle = "\"" + std::string(key) + "\":[";
+    const auto start = jsonText.find(needle);
+    if (start == std::string_view::npos) return out;
+    std::size_t i = start + needle.size();
+    while (i < jsonText.size()) {
+        while (i < jsonText.size() && (jsonText[i] == ' ' || jsonText[i] == ',' || jsonText[i] == '\t' || jsonText[i] == '\n' || jsonText[i] == '\r')) ++i;
+        if (i >= jsonText.size() || jsonText[i] == ']') break;
+        if (jsonText[i] != '"') break;
+        ++i;
+        std::string item;
+        while (i < jsonText.size() && jsonText[i] != '"') {
+            if (jsonText[i] == '\\' && i + 1 < jsonText.size()) {
+                const char esc = jsonText[++i];
+                switch (esc) {
+                case '"': item.push_back('"'); break;
+                case '\\': item.push_back('\\'); break;
+                case '/': item.push_back('/'); break;
+                case 'n': item.push_back('\n'); break;
+                case 'r': item.push_back('\r'); break;
+                case 't': item.push_back('\t'); break;
+                default: item.push_back(esc); break;
+                }
+            } else {
+                item.push_back(jsonText[i]);
+            }
+            ++i;
+        }
+        if (i < jsonText.size() && jsonText[i] == '"') ++i;
+        out.push_back(std::move(item));
+    }
+    return out;
+}
+
+std::string extractJsonStringFieldSimple(std::string_view jsonText, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\":\"";
+    const auto start = jsonText.find(needle);
+    if (start == std::string_view::npos) return {};
+    std::size_t i = start + needle.size();
+    std::string out;
+    while (i < jsonText.size() && jsonText[i] != '"') {
+        if (jsonText[i] == '\\' && i + 1 < jsonText.size()) {
+            const char esc = jsonText[++i];
+            if (esc == 'n') out.push_back('\n');
+            else if (esc == 'r') out.push_back('\r');
+            else if (esc == 't') out.push_back('\t');
+            else out.push_back(esc);
+        } else {
+            out.push_back(jsonText[i]);
+        }
+        ++i;
+    }
+    return out;
+}
+#endif // FPGA_HAS_RUST_KERNEL
+
+} // namespace
+
 YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> sources,
                                               const AnalysisOptions& options,
                                               AnalysisResult& result) {
@@ -928,9 +2499,20 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
     };
     const auto tPrepStart = Clock::now();
     YosysBackendReport report;
+    const bool l2Requested = options.yosysCacheDir.has_value() && !options.disableYosysCache;
+    report.cacheTelemetry.enabled = l2Requested;
+    report.cacheTelemetry.mode = l2Requested
+        ? (options.refreshYosysCache ? "refresh" : "normal")
+        : "disabled";
+    report.cacheTelemetry.outcome = l2Requested ? "bypassed" : "disabled";
+
     const auto exe = findYosysExecutable(options.yosysPath);
     if (!exe) {
         report.statusMessage = "未检测到本机 Yosys / yowasp-yosys，已自动使用纯 C++20 内置静态引擎完成分析";
+        if (l2Requested) {
+            report.cacheTelemetry.outcome = "synthesis_failed";
+            report.cacheTelemetry.reason = "yosys_executable_not_found";
+        }
         return report;
     }
     report.available = true;
@@ -947,159 +2529,539 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
         }
     }
     if (verilogFiles.empty()) {
+        report.skipped = true;
+        report.parseStatus = "not_run";
+        report.analysisStatus = "skipped";
         report.statusMessage = "当前工程无 Verilog/SystemVerilog 源文件，跳过 RTLIL 网表增强";
+        if (l2Requested) {
+            report.cacheTelemetry.outcome = "bypassed";
+            report.cacheTelemetry.reason = "no_verilog_sources";
+        }
         return report;
     }
 
-    // Content-addressed in-memory cache for elaborated Yosys RTLIL JSON (keyed on
-    // executable identity, compile flags, top module, every Verilog source content,
-    // and every resolved include file content) so rule-config tweaks or re-runs skip
-    // spawning external Yosys while any source/header edit invalidates immediately.
-    constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
-    constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
-    auto hashStr = [&](std::uint64_t& h, std::string_view sv) {
-        for (const unsigned char c : sv) {
-            h ^= c;
-            h *= kFnvPrime;
-        }
-        h ^= 0xffU;
-        h *= kFnvPrime;
-    };
-    auto hashNum = [&](std::uint64_t& h, std::uint64_t v) {
-        for (int i = 0; i < 8; ++i) {
-            h ^= (v >> (i * 8)) & 0xffU;
-            h *= kFnvPrime;
-        }
-    };
-    std::error_code ec;
-    std::uint64_t yosysKey = kFnvOffset;
-    bool cacheKeyValid = true;
-    hashStr(yosysKey, report.executablePath);
-    if (const auto exeSize = std::filesystem::file_size(*exe, ec); !ec) {
-        hashNum(yosysKey, static_cast<std::uint64_t>(exeSize));
-    } else {
-        ec.clear();
-    }
-    if (const auto exeMtime = std::filesystem::last_write_time(*exe, ec); !ec) {
-        hashNum(yosysKey, static_cast<std::uint64_t>(exeMtime.time_since_epoch().count()));
-    } else {
-        ec.clear();
-    }
-    hashStr(yosysKey, options.topModule.value_or(""));
-    hashNum(yosysKey, static_cast<std::uint64_t>(options.defines.size()));
-    for (const auto& def : options.defines) hashStr(yosysKey, def);
-    hashNum(yosysKey, static_cast<std::uint64_t>(options.includeDirectories.size()));
-    for (const auto& inc : options.includeDirectories) hashStr(yosysKey, core::pathToGenericUtf8(inc));
-    for (const auto& s : sources) {
-        if (s.language() != core::HdlLanguage::Verilog &&
-            s.language() != core::HdlLanguage::SystemVerilog) continue;
-        if (!std::filesystem::is_regular_file(s.path(), ec)) {
-            ec.clear();
-            continue;
-        }
-        hashStr(yosysKey, core::pathToGenericUtf8(s.path().lexically_normal()));
-        hashNum(yosysKey, static_cast<std::uint64_t>(s.content().size()));
-        hashStr(yosysKey, s.content());
-    }
-    hashNum(yosysKey, static_cast<std::uint64_t>(result.resolvedIncludes.size()));
-    for (const auto& incPath : result.resolvedIncludes) {
-        hashStr(yosysKey, core::pathToGenericUtf8(incPath.lexically_normal()));
-        std::ifstream inf(incPath, std::ios::binary);
-        if (!inf) {
-            cacheKeyValid = false;
-            break;
-        }
-        char buf[8192];
-        while (inf) {
-            inf.read(buf, sizeof(buf));
-            const auto got = inf.gcount();
-            if (got > 0) hashStr(yosysKey, std::string_view(buf, static_cast<std::size_t>(got)));
-        }
-    }
-
-    struct YosysJsonCache {
-        std::mutex mu;
-        std::unordered_map<std::uint64_t, std::shared_ptr<const std::string>> entries;
-    };
-    static YosysJsonCache sYosysCache;
-
-    if (cacheKeyValid) {
-        std::shared_ptr<const std::string> cachedJson;
-        {
-            std::lock_guard lock(sYosysCache.mu);
-            if (const auto it = sYosysCache.entries.find(yosysKey); it != sYosysCache.entries.end()) {
-                cachedJson = it->second;
+    bool hasSynthesizableVerilogModule = std::any_of(
+        result.structure.begin(), result.structure.end(),
+        [](const parser::DesignUnitInfo& u) {
+            return u.kind == parser::DesignUnitKind::VerilogModule;
+        });
+    if (!hasSynthesizableVerilogModule) {
+        for (const auto& s : sources) {
+            if (s.language() != core::HdlLanguage::Verilog &&
+                s.language() != core::HdlLanguage::SystemVerilog) continue;
+            const auto units = parser::parseDesignUnits(s);
+            if (std::any_of(units.begin(), units.end(), [](const parser::DesignUnitInfo& u) {
+                    return u.kind == parser::DesignUnitKind::VerilogModule;
+                })) {
+                hasSynthesizableVerilogModule = true;
+                break;
             }
         }
-        if (cachedJson && !cachedJson->empty()) {
-            const double prepareMs = elapsedMs(tPrepStart, Clock::now());
-            auto analyzed = analyzeRtlilJson(*cachedJson, options, result);
-            analyzed.executablePath = report.executablePath;
-            analyzed.prepareMs = prepareMs;
-            analyzed.cacheHit = true;
-            return analyzed;
+    }
+
+    // M0.5-01 / M0.5-02: Validate include dirs, defines, top module, and source paths before spawning Yosys.
+    for (const auto& inc : options.includeDirectories) {
+        const std::string incStr = core::pathToGenericUtf8(inc);
+        if (incStr.empty() || hasControlChars(incStr)) {
+            report.prepareMs = elapsedMs(tPrepStart, Clock::now());
+            report.statusMessage = "Yosys 参数校验失败：非法的包含目录 (-I) 路径（已保留内置 C++20 静态结果）";
+            if (l2Requested) {
+                report.cacheTelemetry.outcome = "synthesis_failed";
+                report.cacheTelemetry.reason = "invalid_include_dir";
+            }
+            return report;
+        }
+    }
+    for (const auto& def : options.defines) {
+        std::string reason;
+        if (!isValidMacroSpec(def, reason)) {
+            report.prepareMs = elapsedMs(tPrepStart, Clock::now());
+            report.statusMessage = "Yosys 参数校验失败：" + reason + "（已保留内置 C++20 静态结果）";
+            if (l2Requested) {
+                report.cacheTelemetry.outcome = "synthesis_failed";
+                report.cacheTelemetry.reason = "invalid_define";
+            }
+            return report;
+        }
+    }
+    if (options.topModule && !options.topModule->empty()) {
+        std::string reason;
+        if (!isValidTopModuleName(*options.topModule, reason)) {
+            report.prepareMs = elapsedMs(tPrepStart, Clock::now());
+            report.statusMessage = "Yosys 参数校验失败：" + reason + "（已保留内置 C++20 静态结果）";
+            if (l2Requested) {
+                report.cacheTelemetry.outcome = "synthesis_failed";
+                report.cacheTelemetry.reason = "invalid_top_module";
+            }
+            return report;
+        }
+    }
+    for (const auto& vf : verilogFiles) {
+        if (hasControlChars(core::pathToGenericUtf8(vf))) {
+            report.prepareMs = elapsedMs(tPrepStart, Clock::now());
+            report.statusMessage = "Yosys 参数校验失败：源文件路径包含非法控制字符（已保留内置 C++20 静态结果）";
+            if (l2Requested) {
+                report.cacheTelemetry.outcome = "synthesis_failed";
+                report.cacheTelemetry.reason = "invalid_source_path";
+            }
+            return report;
         }
     }
 
-    const auto tempRoot = std::filesystem::temp_directory_path(ec) /
-        ("fpga_analyzer_rtlil_" + std::to_string(std::hash<std::string>{}(core::pathToGenericUtf8(verilogFiles.front()))));
-    std::filesystem::create_directories(tempRoot, ec);
-    const auto scriptPath = tempRoot / "elaborate.ys";
-    const auto jsonPath = tempRoot / "design.json";
-    const auto logPath = tempRoot / "yosys.log";
+    // M1-01: Legacy in-process L1 netlist cache stays permanently bypassed.
+    // Persistent L2 cache is explicit opt-in (`options.yosysCacheDir` set && `!options.disableYosysCache`).
+    bool l2Active = false;
+    YosysCacheTelemetry cacheTel = report.cacheTelemetry;
 
-    auto yosysQuote = [](const std::string& s) {
-        std::string out = "\"";
-        for (char c : s) {
-            if (c == '"' || c == '\\') out.push_back('\\');
-            out.push_back(c);
+#if !defined(FPGA_HAS_RUST_KERNEL)
+    if (l2Requested) {
+        cacheTel.outcome = "unsupported_rust_off";
+        cacheTel.reason = "rust_kernel_disabled";
+    }
+#else
+    std::string cacheCfgJson;
+    std::string toolKeySha;
+    std::string exeCanonicalStr;
+    std::string exeSha;
+    std::uint64_t exeSize = 0;
+    std::string envFp;
+    std::string toolVersionOut;
+    bool toolCapCached = false;
+    std::string synthKeySha;
+    std::filesystem::path realCwd;
+    PreDiscoveryResult preDisc;
+    std::vector<std::string> preDepJsonList;
+    std::unordered_set<std::string> preDepResolvedSet;
+    std::string initialLookupStatus = "miss";
+    fpga::rust::CacheLockPtr keyLock;
+
+    auto tryConsumeCachedPayload = [&](const FpgaCacheLookupResultC& hit,
+                                       double accumulatedLockWaitMs) -> std::optional<YosysBackendReport> {
+        const auto tBeforeAnalyze = Clock::now();
+        const std::size_t savedViolations = result.violations.size();
+        const std::string_view payloadView(
+            reinterpret_cast<const char*>(hit.payload_ptr), hit.payload_len);
+        auto analyzed = analyzeRtlilJson(payloadView, options, result);
+        if (!analyzed.executed ||
+            (analyzed.modulesElaborated == 0 && analyzed.blackboxModules == 0 && hasSynthesizableVerilogModule)) {
+            // Discard any intermediate findings added during failed cache branch!
+            result.violations.resize(savedViolations);
+            return std::nullopt;
         }
-        out.push_back('"');
-        return out;
+        analyzed.executablePath = report.executablePath;
+        analyzed.cacheHit = true;
+        analyzed.netlistSource = "l2_cache";
+        analyzed.processSpawned = false;
+        const double preAnalyzeMs = elapsedMs(tPrepStart, tBeforeAnalyze);
+        const double l2OverheadMs = hit.lookup_ms + accumulatedLockWaitMs;
+        analyzed.prepareMs = (preAnalyzeMs > l2OverheadMs) ? (preAnalyzeMs - l2OverheadMs) : 0.0;
+        analyzed.processMs = 0.0;
+        analyzed.readJsonMs = hit.read_ms;
+        analyzed.cleanupMs = 0.0;
+        analyzed.cacheTelemetry = cacheTel;
+        analyzed.cacheTelemetry.outcome = "hit";
+        analyzed.cacheTelemetry.reason = hit.reason ? std::string(hit.reason) : "verified_l2_hit";
+        analyzed.cacheTelemetry.synthKeySha256 = synthKeySha;
+        analyzed.cacheTelemetry.toolKeySha256 = toolKeySha;
+        analyzed.cacheTelemetry.payloadSha256 = hit.payload_sha256 ? std::string(hit.payload_sha256) : "";
+        analyzed.cacheTelemetry.dependencyCount = hit.dep_count;
+        analyzed.cacheTelemetry.negativeProbeCount = hit.neg_probe_count;
+        analyzed.cacheTelemetry.synthesisSpawns = 0;
+        analyzed.cacheTelemetry.readBytes = hit.payload_len;
+        analyzed.cacheTelemetry.lookupMs += hit.lookup_ms;
+        analyzed.cacheTelemetry.depVerifyMs += hit.dep_verify_ms;
+        analyzed.cacheTelemetry.hashMs += hit.hash_ms;
+        analyzed.cacheTelemetry.readMs += hit.read_ms;
+        analyzed.cacheTelemetry.lockWaitMs = accumulatedLockWaitMs;
+        return analyzed;
     };
 
-    {
-        std::ofstream ys(scriptPath, std::ios::binary);
-        if (!ys) {
-            report.statusMessage = "无法创建临时细化脚本";
-            return report;
+    if (l2Requested) {
+        if (fpga_rust_cache_abi_version() != FPGA_RUST_CACHE_ABI_VERSION) {
+            cacheTel.outcome = "bypassed";
+            cacheTel.reason = "cache_abi_version_mismatch";
+        } else if (fileStartsWithShebang(*exe)) {
+            cacheTel.outcome = "bypassed";
+            cacheTel.reason = "untrusted_script_wrapper";
+        } else {
+            std::string envReason;
+            if (hasUntrustedToolRuntimeEnv(envReason)) {
+                cacheTel.outcome = "bypassed";
+                cacheTel.reason = envReason;
+            } else {
+                std::error_code cwdEc;
+                const auto rawCwd = std::filesystem::current_path(cwdEc);
+                realCwd = std::filesystem::weakly_canonical(rawCwd, cwdEc);
+                std::error_code exeEc;
+                const auto exeCanon = std::filesystem::canonical(*exe, exeEc);
+                exeCanonicalStr = core::pathToUtf8(exeEc ? *exe : exeCanon);
+
+                const auto tHashTool = Clock::now();
+                const bool exeHashed = sha256FileRust(exeEc ? *exe : exeCanon, exeSha, exeSize);
+                cacheTel.hashMs += elapsedMs(tHashTool, Clock::now());
+                if (!exeHashed) {
+                    cacheTel.outcome = "bypassed";
+                    cacheTel.reason = "tool_binary_hash_failed";
+                } else {
+                    std::string envRaw = "env_v1|clean_loader_plugin_env";
+#if defined(__APPLE__)
+                    envRaw += "|os=macos";
+#elif defined(_WIN32)
+                    envRaw += "|os=windows";
+#else
+                    envRaw += "|os=linux";
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+                    envRaw += "|arch=arm64";
+#elif defined(__x86_64__) || defined(_M_X64)
+                    envRaw += "|arch=x64";
+#else
+                    envRaw += "|arch=other";
+#endif
+                    sha256BytesRust(envRaw, envFp);
+                    const std::string toolKeyInput =
+                        "fpga_yosys_tool_v1\nexe=" + exeCanonicalStr +
+                        "\nsha=" + exeSha + "\nenv=" + envFp + "\n";
+                    sha256BytesRust(toolKeyInput, toolKeySha);
+                    cacheTel.toolKeySha256 = toolKeySha;
+                    cacheCfgJson = buildCacheCfgJson(options);
+
+                    // 1. Check cached tool capability record (0 spawns on hit!)
+                    const std::string toolReq =
+                        "{\"tool_key_sha256\":\"" + toolKeySha +
+                        "\",\"exe_sha256\":\"" + exeSha +
+                        "\",\"exe_canonical_path\":\"" + jsonEscapeInline(exeCanonicalStr) +
+                        "\",\"env_fingerprint\":\"" + envFp + "\"}";
+                    const fpga::rust::CacheTextResultPtr toolRes(fpga_rust_cache_tool_lookup(
+                        FPGA_RUST_CACHE_ABI_VERSION,
+                        reinterpret_cast<const std::uint8_t*>(cacheCfgJson.data()), cacheCfgJson.size(),
+                        reinterpret_cast<const std::uint8_t*>(toolReq.data()), toolReq.size()));
+                    if (toolRes && toolRes->status == FPGA_CACHE_STATUS_OK && toolRes->json_text) {
+                        toolCapCached = true;
+                        toolVersionOut = extractJsonStringFieldSimple(toolRes->json_text, "version_output");
+                    } else if (toolRes && toolRes->status == FPGA_CACHE_STATUS_UNAVAILABLE) {
+                        cacheTel.outcome = "bypassed";
+                        cacheTel.reason = toolRes->error ? std::string(toolRes->error) : "cache_dir_unavailable";
+                    }
+
+                    if (cacheTel.reason.empty()) {
+                        // 2. Build unambiguous canonical synthesis key (excluding rule/report/waiver options!)
+                        const auto tHashSrc = Clock::now();
+                        std::ostringstream keyBuf;
+                        auto appendField = [&](std::string_view k, std::string_view v) {
+                            keyBuf << k << '=' << v.size() << ':' << v << '\n';
+                        };
+                        appendField("format", "fpga_yosys_synth_key_v3_m1rf");
+                        appendField("template", "tcl_sv_defer_hierarchy_proc_optclean_json_v1");
+                        appendField("tool_key", toolKeySha);
+                        appendField("cwd_raw", core::pathToUtf8(rawCwd));
+                        appendField("cwd_real", core::pathToUtf8(realCwd));
+                        appendField("top", (options.topModule && !options.topModule->empty())
+                                               ? ("explicit:" + *options.topModule)
+                                               : "auto");
+                        appendField("inc_count", std::to_string(options.includeDirectories.size()));
+                        for (const auto& inc : options.includeDirectories) {
+                            const auto absInc = inc.is_absolute() ? inc : (realCwd / inc);
+                            std::error_code iec;
+                            const auto cInc = std::filesystem::weakly_canonical(absInc, iec);
+                            appendField("inc_raw", core::pathToGenericUtf8(inc));
+                            appendField("inc_canon", core::pathToUtf8(cInc));
+                        }
+                        appendField("def_count", std::to_string(options.defines.size()));
+                        for (const auto& def : options.defines) {
+                            appendField("def", def);
+                        }
+                        appendField("src_count", std::to_string(verilogFiles.size()));
+                        bool allPrimaryHashed = true;
+                        for (const auto& s : sources) {
+                            if (s.language() != core::HdlLanguage::Verilog &&
+                                s.language() != core::HdlLanguage::SystemVerilog) continue;
+                            std::error_code sec;
+                            if (!std::filesystem::is_regular_file(s.path(), sec) || sec) continue;
+                            std::string srcSha;
+                            std::uint64_t srcSz = 0;
+                            if (!sha256FileRust(s.path(), srcSha, srcSz)) {
+                                allPrimaryHashed = false;
+                                break;
+                            }
+                            const auto canonSrc = std::filesystem::weakly_canonical(s.path(), sec);
+                            appendField("src_raw", core::pathToUtf8(s.path()));
+                            appendField("src_arg", normalizeYosysInputPathArg(s.path()));
+                            appendField("src_canon", core::pathToUtf8(canonSrc));
+                            appendField("src_lang", s.language() == core::HdlLanguage::SystemVerilog ? "sv" : "v");
+                            appendField("src_sha", srcSha);
+                        }
+                        cacheTel.hashMs += elapsedMs(tHashSrc, Clock::now());
+
+                        if (!allPrimaryHashed || !sha256BytesRust(keyBuf.str(), synthKeySha)) {
+                            cacheTel.outcome = "bypassed";
+                            cacheTel.reason = "synth_key_hash_failed";
+                        } else {
+                            cacheTel.synthKeySha256 = synthKeySha;
+                            l2Active = true;
+
+                            // 3. Fast-path L2 lookup (if not --refresh-yosys-cache)
+                            if (!options.refreshYosysCache) {
+                                const fpga::rust::CacheLookupResultPtr fastHit(fpga_rust_cache_entry_lookup(
+                                    FPGA_RUST_CACHE_ABI_VERSION,
+                                    reinterpret_cast<const std::uint8_t*>(cacheCfgJson.data()), cacheCfgJson.size(),
+                                    reinterpret_cast<const std::uint8_t*>(synthKeySha.data()), synthKeySha.size(),
+                                    reinterpret_cast<const std::uint8_t*>(toolKeySha.data()), toolKeySha.size()));
+                                if (fastHit) {
+                                    if (fastHit->status == FPGA_CACHE_STATUS_OK &&
+                                        fastHit->payload_ptr && fastHit->payload_len > 0) {
+                                        if (auto hitRep = tryConsumeCachedPayload(*fastHit, 0.0)) {
+                                            return *hitRep;
+                                        }
+                                        initialLookupStatus = "corrupt";
+                                        cacheTel.lookupMs += fastHit->lookup_ms;
+                                        cacheTel.depVerifyMs += fastHit->dep_verify_ms;
+                                        cacheTel.hashMs += fastHit->hash_ms;
+                                        cacheTel.readMs += fastHit->read_ms;
+                                    } else {
+                                        cacheTel.lookupMs += fastHit->lookup_ms;
+                                        cacheTel.depVerifyMs += fastHit->dep_verify_ms;
+                                        cacheTel.hashMs += fastHit->hash_ms;
+                                        cacheTel.readMs += fastHit->read_ms;
+                                        if (fastHit->status == FPGA_CACHE_STATUS_UNAVAILABLE) {
+                                            l2Active = false;
+                                            cacheTel.outcome = "bypassed";
+                                            cacheTel.reason = fastHit->reason ? std::string(fastHit->reason) : "cache_unavailable";
+                                        } else if (fastHit->status == FPGA_CACHE_STATUS_STALE) {
+                                            initialLookupStatus = "stale";
+                                            cacheTel.reason = fastHit->reason ? std::string(fastHit->reason) : "stale";
+                                        } else if (fastHit->status == FPGA_CACHE_STATUS_CORRUPT ||
+                                                   fastHit->status == FPGA_CACHE_STATUS_BUDGET_REJECTED) {
+                                            initialLookupStatus = "corrupt";
+                                            cacheTel.reason = fastHit->reason ? std::string(fastHit->reason) : "corrupt";
+                                        } else {
+                                            initialLookupStatus = "miss";
+                                        }
+                                    }
+                                }
+                            } else {
+                                initialLookupStatus = "refresh";
+                            }
+
+                            // 4. Slow path: acquire per-key lock & re-check inside lock!
+                            if (l2Active) {
+                                std::int32_t lockSt = FPGA_CACHE_STATUS_UNAVAILABLE;
+                                double lockWait = 0.0;
+                                keyLock.reset(fpga_rust_cache_lock_acquire(
+                                    FPGA_RUST_CACHE_ABI_VERSION,
+                                    reinterpret_cast<const std::uint8_t*>(cacheCfgJson.data()), cacheCfgJson.size(),
+                                    reinterpret_cast<const std::uint8_t*>(synthKeySha.data()), synthKeySha.size(),
+                                    &lockSt, &lockWait));
+                                cacheTel.lockWaitMs += lockWait;
+
+                                if (lockSt == FPGA_CACHE_STATUS_LOCK_TIMEOUT) {
+                                    l2Active = false;
+                                    cacheTel.outcome = "bypassed";
+                                    cacheTel.reason = "lock_timeout_fallback";
+                                } else if (!keyLock || lockSt != FPGA_CACHE_STATUS_OK) {
+                                    l2Active = false;
+                                    cacheTel.outcome = "bypassed";
+                                    cacheTel.reason = "lock_acquire_failed";
+                                } else if (!options.refreshYosysCache) {
+                                    // Re-check L2 inside lock in case a concurrent process just committed!
+                                    const fpga::rust::CacheLookupResultPtr recheck(fpga_rust_cache_entry_lookup(
+                                        FPGA_RUST_CACHE_ABI_VERSION,
+                                        reinterpret_cast<const std::uint8_t*>(cacheCfgJson.data()), cacheCfgJson.size(),
+                                        reinterpret_cast<const std::uint8_t*>(synthKeySha.data()), synthKeySha.size(),
+                                        reinterpret_cast<const std::uint8_t*>(toolKeySha.data()), toolKeySha.size()));
+                                    if (recheck && recheck->status == FPGA_CACHE_STATUS_OK &&
+                                        recheck->payload_ptr && recheck->payload_len > 0) {
+                                        if (auto hitRep = tryConsumeCachedPayload(*recheck, cacheTel.lockWaitMs)) {
+                                            return *hitRep;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 5. M1-R01: Macro- and conditional-aware pre-synthesis dependency discovery & snapshots
+                            // (records exact CWD -> includer -> -I search order and ALL higher-priority negative probes;
+                            //  unreconstructible macro includes conservatively bypass L2 rather than relying on path-only hints).
+                            if (l2Active) {
+                                const auto tPreDep = Clock::now();
+                                preDisc = discoverPreSynthesisDependencies(
+                                    verilogFiles, options.includeDirectories, options.defines, realCwd);
+                                if (preDisc.uncertainDynamicDep) {
+                                    l2Active = false;
+                                    cacheTel.outcome = "bypassed";
+                                    cacheTel.reason = preDisc.uncertainReason;
+                                    keyLock.reset();
+                                } else {
+                                    bool snapOk = true;
+                                    for (const auto& [rawStr, openP] : preDisc.depEntries) {
+                                        const std::string openUtf8 = core::pathToUtf8(openP);
+                                        const fpga::rust::CacheTextResultPtr snap(fpga_rust_cache_snapshot_dep(
+                                            FPGA_RUST_CACHE_ABI_VERSION,
+                                            reinterpret_cast<const std::uint8_t*>(rawStr.data()), rawStr.size(),
+                                            reinterpret_cast<const std::uint8_t*>(openUtf8.data()), openUtf8.size()));
+                                        if (!snap || snap->status != FPGA_CACHE_STATUS_OK || !snap->json_text) {
+                                            snapOk = false;
+                                            break;
+                                        }
+                                        const std::string depJson(snap->json_text);
+                                        const std::string resPath = extractJsonStringFieldSimple(depJson, "resolved_path");
+                                        if (!resPath.empty()) preDepResolvedSet.insert(resPath);
+                                        preDepJsonList.push_back(depJson);
+                                    }
+                                    cacheTel.depVerifyMs += elapsedMs(tPreDep, Clock::now());
+                                    cacheTel.dependencyCount = preDepJsonList.size();
+                                    cacheTel.negativeProbeCount = preDisc.negativeProbes.size();
+                                    if (!snapOk) {
+                                        l2Active = false;
+                                        cacheTel.outcome = "bypassed";
+                                        cacheTel.reason = "pre_dep_snapshot_failed";
+                                        keyLock.reset();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        std::string flags = "-sv -defer";
+    }
+#endif // FPGA_HAS_RUST_KERNEL
+
+    // M0.5-04: Create an exclusive, unpredictable, owner-only (0700 / owner ACL) private working directory.
+    PrivateYosysTempDir tempDir;
+    std::string tempErr;
+    if (!tempDir.create(tempErr)) {
+        report.prepareMs = elapsedMs(tPrepStart, Clock::now());
+        report.statusMessage = tempErr + "（已保留内置 C++20 静态结果）";
+        report.cacheTelemetry = cacheTel;
+        if (l2Requested) {
+            report.cacheTelemetry.outcome = "synthesis_failed";
+            report.cacheTelemetry.reason = "temp_dir_create_failed";
+        }
+        return report;
+    }
+
+    const auto tclScriptPath = tempDir.path() / "elaborate.tcl";
+    const auto jsonPath = tempDir.path() / "design.json";
+    const auto logPath = tempDir.path() / "yosys.log";
+    const auto depsPath = tempDir.path() / "deps.d";
+
+    // M0.5-01 / M0.5-02: Construct Tcl script with `yosys -import`, safe escaped Tcl list elements,
+    // and `{*}$rv_common` expansion so spaces, Chinese chars, quotes, braces, brackets, $, ;, \
+    // are passed literally without shell/Tcl evaluation or option splitting.
+    {
+        std::ostringstream tcl;
+        tcl << "yosys -import\n";
+        tcl << "set rv_common [list -sv -defer";
         for (const auto& inc : options.includeDirectories) {
-            flags += " -I" + yosysQuote(core::pathToGenericUtf8(inc));
+            tcl << " " << tclEscapeWord("-I" + core::pathToGenericUtf8(inc));
         }
         for (const auto& def : options.defines) {
-            flags += " -D" + yosysQuote(def);
+            tcl << " " << tclEscapeWord("-D" + def);
         }
+        tcl << "]\n";
         for (const auto& vf : verilogFiles) {
-            ys << "read_verilog " << flags << " " << yosysQuote(core::pathToGenericUtf8(vf)) << "\n";
+            tcl << "read_verilog {*}$rv_common " << tclEscapeWord(normalizeYosysInputPathArg(vf)) << "\n";
         }
         if (options.topModule && !options.topModule->empty()) {
-            ys << "hierarchy -check -top " << *options.topModule << "\n";
+            tcl << "hierarchy -check -top " << tclEscapeWord(*options.topModule) << "\n";
         } else {
-            ys << "hierarchy -auto-top\n";
+            tcl << "hierarchy -auto-top\n";
         }
-        ys << "proc\n"
-           << "opt_clean\n"
-           << "write_json " << yosysQuote(core::pathToGenericUtf8(jsonPath)) << "\n";
+        // Use explicit `yosys proc` so it never collides with Tcl's built-in `proc` command.
+        tcl << "yosys proc\n"
+            << "opt_clean\n"
+            << "write_json " << tclEscapeWord(core::pathToGenericUtf8(jsonPath)) << "\n";
+
+        std::string writeErr;
+        if (!writePrivateFile0600(tclScriptPath, tcl.str(), writeErr)) {
+            report.prepareMs = elapsedMs(tPrepStart, Clock::now());
+            report.cleanupMs = tempDir.cleanup();
+            report.statusMessage = writeErr + "（已保留内置 C++20 静态结果）";
+            report.cacheTelemetry = cacheTel;
+            if (l2Requested) {
+                report.cacheTelemetry.outcome = "synthesis_failed";
+                report.cacheTelemetry.reason = "script_write_failed";
+            }
+            return report;
+        }
     }
     const auto tPrepEnd = Clock::now();
     const double prepareMs = elapsedMs(tPrepStart, tPrepEnd);
 
-    const std::string cmd = shellQuote(core::pathToUtf8(*exe)) + " -q -s " +
-        shellQuote(core::pathToUtf8(scriptPath)) + " > " + shellQuote(core::pathToUtf8(logPath)) + " 2>&1";
+    int rc = -1;
+    std::string execErr;
+    bool usedDepE = false;
+    std::vector<std::string> yosysArgs;
+    if (l2Active) {
+        usedDepE = true;
+        yosysArgs = {"-q", "-E", core::pathToUtf8(depsPath), "-c", core::pathToUtf8(tclScriptPath)};
+    } else {
+        yosysArgs = {"-q", "-c", core::pathToUtf8(tclScriptPath)};
+    }
     const auto tProcStart = Clock::now();
-#ifdef _WIN32
-    const int rc = _wsystem(core::utf8ToWide("\"" + cmd + "\"").c_str());
-#else
-    const int rc = std::system(cmd.c_str());
-#endif
-    const auto tProcEnd = Clock::now();
-    const double processMs = elapsedMs(tProcStart, tProcEnd);
+    const bool launched = runProcessNoShell(*exe, yosysArgs, logPath, rc, execErr);
+    double processMs = elapsedMs(tProcStart, Clock::now());
+    if (launched) {
+        cacheTel.synthesisSpawns += 1;
+    }
+
+    // Safe fallback if Yosys binary was built without Tcl (-c): ONLY allow verified plain-ASCII args;
+    // reject any special characters cleanly rather than risking unsafe script concatenation.
+    bool fellBackNoTcl = false;
+    if (launched && rc != 0 && logIndicatesNoTclSupport(logPath)) {
+        fellBackNoTcl = true;
+        bool allSafeNoTcl = isStrictlySafeNoTclToken(core::pathToGenericUtf8(jsonPath));
+        for (const auto& inc : options.includeDirectories) {
+            allSafeNoTcl = allSafeNoTcl && isStrictlySafeNoTclToken(core::pathToGenericUtf8(inc));
+        }
+        for (const auto& def : options.defines) {
+            allSafeNoTcl = allSafeNoTcl && isStrictlySafeNoTclToken(def);
+        }
+        for (const auto& vf : verilogFiles) {
+            allSafeNoTcl = allSafeNoTcl && isStrictlySafeNoTclToken(normalizeYosysInputPathArg(vf));
+        }
+        if (options.topModule && !options.topModule->empty()) {
+            allSafeNoTcl = allSafeNoTcl && isStrictlySafeNoTclToken(*options.topModule);
+        }
+        if (!allSafeNoTcl) {
+            report.prepareMs = prepareMs;
+            report.processMs = processMs;
+            report.processSpawned = launched;
+            report.cleanupMs = tempDir.cleanup();
+            report.statusMessage = "Yosys 未启用 Tcl 支持（-c 不可用），无法安全传递含特殊字符的参数（已保留内置 C++20 静态结果）";
+            report.cacheTelemetry = cacheTel;
+            if (l2Requested) {
+                report.cacheTelemetry.outcome = "synthesis_failed";
+                report.cacheTelemetry.reason = "no_tcl_special_chars_rejected";
+            }
+            return report;
+        }
+        const auto ysFallbackPath = tempDir.path() / "elaborate_fallback.ys";
+        std::ostringstream ys;
+        std::string flags = "-sv -defer";
+        for (const auto& inc : options.includeDirectories) flags += " -I" + core::pathToGenericUtf8(inc);
+        for (const auto& def : options.defines) flags += " -D" + def;
+        for (const auto& vf : verilogFiles) ys << "read_verilog " << flags << " " << normalizeYosysInputPathArg(vf) << "\n";
+        if (options.topModule && !options.topModule->empty()) ys << "hierarchy -check -top " << *options.topModule << "\n";
+        else ys << "hierarchy -auto-top\n";
+        ys << "proc\nopt_clean\nwrite_json " << core::pathToGenericUtf8(jsonPath) << "\n";
+        std::string fbWriteErr;
+        if (writePrivateFile0600(ysFallbackPath, ys.str(), fbWriteErr)) {
+            const auto tFbStart = Clock::now();
+            if (runProcessNoShell(*exe, {"-q", "-s", core::pathToUtf8(ysFallbackPath)}, logPath, rc, execErr)) {
+                cacheTel.synthesisSpawns += 1;
+            }
+            processMs += elapsedMs(tFbStart, Clock::now());
+            usedDepE = false;
+        }
+    }
 
     const auto tReadStart = Clock::now();
     std::string jsonText;
-    if (rc == 0 && std::filesystem::is_regular_file(jsonPath, ec)) {
+    std::error_code ec;
+    if (launched && rc == 0 &&
+        std::filesystem::is_regular_file(jsonPath, ec) && !ec &&
+        !std::filesystem::is_symlink(jsonPath, ec)) {
         std::ifstream jf(jsonPath, std::ios::binary | std::ios::ate);
         if (jf) {
             const auto sz = jf.tellg();
@@ -1107,37 +3069,244 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
                 jsonText.resize(static_cast<std::size_t>(sz));
                 jf.seekg(0, std::ios::beg);
                 jf.read(jsonText.data(), sz);
+                if (!jf) jsonText.clear();
             }
         }
     }
-    const auto tReadEnd = Clock::now();
-    const double readJsonMs = elapsedMs(tReadStart, tReadEnd);
+    const double readJsonMs = elapsedMs(tReadStart, Clock::now());
 
-    const auto tCleanStart = Clock::now();
-    std::filesystem::remove_all(tempRoot, ec);
-    const auto tCleanEnd = Clock::now();
-    const double cleanupMs = elapsedMs(tCleanStart, tCleanEnd);
+#if defined(FPGA_HAS_RUST_KERNEL)
+    std::vector<std::filesystem::path> eDeps;
+    bool depEParsed = false;
+    if (l2Active && usedDepE && launched && rc == 0 && !jsonText.empty()) {
+        depEParsed = parseYosysMakefileDeps(depsPath, realCwd, tempDir.path(), eDeps);
+    }
+#endif
 
-    if (jsonText.empty()) {
+    std::string yosysErrDetail;
+    if (!launched) {
+        yosysErrDetail = execErr;
+    } else if (rc != 0 || jsonText.empty()) {
+        yosysErrDetail = extractFirstYosysError(logPath);
+    }
+
+    const double cleanupMs = tempDir.cleanup();
+
+    if (!launched || rc != 0 || jsonText.empty()) {
         report.prepareMs = prepareMs;
         report.processMs = processMs;
         report.readJsonMs = readJsonMs;
         report.cleanupMs = cleanupMs;
-        report.statusMessage = "Yosys 细化未生成 RTLIL 网表（已保留内置 C++20 引擎完整结果）";
+        report.processSpawned = launched;
+        report.netlistSource = "none";
+        report.parseStatus = "not_run";
+        report.analysisStatus = "not_run";
+        report.statusMessage = yosysErrDetail.empty()
+            ? "Yosys 细化未生成有效 RTLIL 网表（已保留内置 C++20 引擎完整结果）"
+            : ("Yosys 细化失败：" + yosysErrDetail + "（已保留内置 C++20 引擎完整结果）");
+        report.cacheTelemetry = cacheTel;
+        if (l2Requested) {
+            report.cacheTelemetry.outcome = "synthesis_failed";
+            report.cacheTelemetry.reason = yosysErrDetail.empty() ? "yosys_empty_or_failed" : "yosys_elaboration_failed";
+        }
         return report;
     }
-    if (cacheKeyValid) {
-        auto payload = std::make_shared<std::string>(jsonText);
-        std::lock_guard lock(sYosysCache.mu);
-        if (sYosysCache.entries.size() >= 16) sYosysCache.entries.clear();
-        sYosysCache.entries[yosysKey] = std::move(payload);
-    }
+
+    // M0.5-04 / M05-R04 / M1-03: Validate-before-commit — parse & analyze BEFORE committing anything!
     auto analyzed = analyzeRtlilJson(jsonText, options, result);
     analyzed.executablePath = report.executablePath;
     analyzed.prepareMs = prepareMs;
     analyzed.processMs = processMs;
     analyzed.readJsonMs = readJsonMs;
     analyzed.cleanupMs = cleanupMs;
+    analyzed.processSpawned = launched;
+    analyzed.netlistSource = "fresh_synthesis";
+    if (analyzed.executed && analyzed.modulesElaborated == 0 && analyzed.blackboxModules == 0) {
+        analyzed.executed = false;
+        analyzed.cacheHit = false;
+        if (hasSynthesizableVerilogModule) {
+            analyzed.analysisStatus = "failed";
+            analyzed.statusMessage = "RTLIL 网表异常：输入包含可综合模块，但细化网表 modules 为空（已保留内置 C++20 静态结果）";
+        } else {
+            analyzed.skipped = true;
+            analyzed.analysisStatus = "skipped";
+            analyzed.statusMessage = "当前 Verilog 输入无模块声明，跳过 RTLIL 网表增强";
+        }
+    }
+    if (!analyzed.executed) {
+        analyzed.cacheHit = false;
+        if (analyzed.statusMessage.empty()) {
+            analyzed.statusMessage = "RTLIL 网表解析或分析失败（已保留内置 C++20 引擎完整结果）";
+        }
+        analyzed.cacheTelemetry = cacheTel;
+        if (l2Requested) {
+            analyzed.cacheTelemetry.outcome = analyzed.skipped ? "bypassed" : "synthesis_failed";
+            analyzed.cacheTelemetry.reason = analyzed.skipped ? "empty_verilog_skipped" : "netlist_validation_failed";
+        }
+        return analyzed;
+    }
+
+#if defined(FPGA_HAS_RUST_KERNEL)
+    if (l2Active) {
+        if (!usedDepE || !depEParsed || fellBackNoTcl) {
+            cacheTel.outcome = "bypassed";
+            cacheTel.reason = "dep_e_unavailable";
+        } else {
+            // Check whether Yosys -E reported ANY late-discovered dependency not in pre-synthesis snapshot!
+            std::vector<std::string> lateDeps;
+            std::vector<std::string> allDiscoveredRaw;
+            std::unordered_set<std::string> seenHint;
+            for (const auto& [rawStr, _] : preDisc.depEntries) {
+                if (seenHint.insert(rawStr).second) allDiscoveredRaw.push_back(rawStr);
+            }
+            for (const auto& ed : eDeps) {
+                std::error_code edEc;
+                const auto edCanon = std::filesystem::canonical(ed, edEc);
+                const std::string edCanonStr = edEc ? core::pathToUtf8(ed) : core::pathToUtf8(edCanon);
+                const std::string edRawStr = core::pathToUtf8(ed);
+                if (seenHint.insert(edRawStr).second) allDiscoveredRaw.push_back(edRawStr);
+                if (preDepResolvedSet.find(edCanonStr) == preDepResolvedSet.end()) {
+                    lateDeps.push_back(edRawStr);
+                }
+            }
+
+            if (!lateDeps.empty()) {
+                // M1-R01: Learning only the resolved file path from Yosys `-E` without reconstructing
+                // the include search order & higher-priority negative probes is UNSAFE (can cause
+                // stale hits when a higher-priority shadowing header appears). Conservatively bypass L2!
+                cacheTel.outcome = "bypassed";
+                cacheTel.reason = "unverified_late_dependency_bypass:" + lateDeps.front();
+            } else {
+                // M1-03: Post-synthesis verification of EVERY pre-dep snapshot + negative probe!
+                const auto tPostVer = Clock::now();
+                bool stable = true;
+                std::string instabilityReason;
+                for (std::size_t i = 0; i < preDisc.depEntries.size(); ++i) {
+                    const auto& [rawStr, openP] = preDisc.depEntries[i];
+                    const std::string openUtf8 = core::pathToUtf8(openP);
+                    const fpga::rust::CacheTextResultPtr postSnap(fpga_rust_cache_snapshot_dep(
+                        FPGA_RUST_CACHE_ABI_VERSION,
+                        reinterpret_cast<const std::uint8_t*>(rawStr.data()), rawStr.size(),
+                        reinterpret_cast<const std::uint8_t*>(openUtf8.data()), openUtf8.size()));
+                    if (!postSnap || postSnap->status != FPGA_CACHE_STATUS_OK || !postSnap->json_text ||
+                        std::string_view(postSnap->json_text) != preDepJsonList[i]) {
+                        stable = false;
+                        instabilityReason = "concurrent_dep_mutation_during_synthesis:" + rawStr;
+                        break;
+                    }
+                }
+                if (stable) {
+                    for (const auto& negPathStr : preDisc.negativeProbes) {
+                        std::error_code negEc;
+                        const auto st = std::filesystem::symlink_status(core::pathFromUtf8(negPathStr), negEc);
+                        const bool missingCleanly =
+                            (st.type() == std::filesystem::file_type::not_found) &&
+                            (!negEc || negEc == std::errc::no_such_file_or_directory);
+                        if (!missingCleanly) {
+                            stable = false;
+                            instabilityReason = "negative_probe_appeared_during_synthesis:" + negPathStr;
+                            break;
+                        }
+                    }
+                }
+                cacheTel.depVerifyMs += elapsedMs(tPostVer, Clock::now());
+
+                if (!stable) {
+                    cacheTel.outcome = "bypassed";
+                    cacheTel.reason = instabilityReason;
+                } else {
+                    // Store verified tool capability record (extracting exact version from RTLIL JSON "creator" header
+                    // without spawning a redundant extra `yosys -V` child process!).
+                    if (!toolCapCached) {
+                        const std::string_view hdrSlice(jsonText.data(), std::min<std::size_t>(jsonText.size(), 512));
+                        const std::string creatorVer = extractJsonStringFieldSimple(hdrSlice, "creator");
+                        if (!creatorVer.empty()) toolVersionOut = creatorVer;
+                        std::ostringstream toolRec;
+                        toolRec << "{\"format_version\":3"
+                                << ",\"tool_key_sha256\":\"" << toolKeySha << "\""
+                                << ",\"exe_canonical_path\":\"" << jsonEscapeInline(exeCanonicalStr) << "\""
+                                << ",\"exe_sha256\":\"" << exeSha << "\""
+                                << ",\"exe_size\":" << exeSize
+                                << ",\"env_fingerprint\":\"" << envFp << "\""
+                                << ",\"version_output\":\"" << jsonEscapeInline(toolVersionOut) << "\""
+                                << ",\"has_tcl\":true,\"has_dep_e\":true,\"created_unix_ms\":0}";
+                        const std::string tr = toolRec.str();
+                        const fpga::rust::CacheTextResultPtr ts(fpga_rust_cache_tool_store(
+                            FPGA_RUST_CACHE_ABI_VERSION,
+                            reinterpret_cast<const std::uint8_t*>(cacheCfgJson.data()), cacheCfgJson.size(),
+                            reinterpret_cast<const std::uint8_t*>(tr.data()), tr.size()));
+                        (void)ts;
+                    }
+
+                    // Build EntryManifest JSON & commit atomically!
+                    std::ostringstream manJs;
+                    manJs << "{\"format_version\":3"
+                          << ",\"synth_key_sha256\":\"" << synthKeySha << "\""
+                          << ",\"tool_key_sha256\":\"" << toolKeySha << "\""
+                          << ",\"payload_bytes\":" << jsonText.size()
+                          << ",\"payload_sha256\":\"\""
+                          << ",\"modules_elaborated\":" << analyzed.modulesElaborated
+                          << ",\"blackbox_modules\":" << analyzed.blackboxModules
+                          << ",\"has_synthesizable_module\":" << (hasSynthesizableVerilogModule ? "true" : "false")
+                          << ",\"dependencies\":[";
+                    for (std::size_t i = 0; i < preDepJsonList.size(); ++i) {
+                        if (i) manJs << ',';
+                        manJs << preDepJsonList[i];
+                    }
+                    manJs << "],\"negative_probes\":[";
+                    for (std::size_t i = 0; i < preDisc.negativeProbes.size(); ++i) {
+                        if (i) manJs << ',';
+                        manJs << "{\"candidate_path\":\"" << jsonEscapeInline(preDisc.negativeProbes[i]) << "\"}";
+                    }
+                    manJs << "],\"created_unix_ms\":0,\"last_accessed_unix_ms\":0}";
+                    const std::string manStr = manJs.str();
+
+                    const fpga::rust::CacheCommitResultPtr cRes(fpga_rust_cache_entry_commit(
+                        FPGA_RUST_CACHE_ABI_VERSION,
+                        reinterpret_cast<const std::uint8_t*>(cacheCfgJson.data()), cacheCfgJson.size(),
+                        reinterpret_cast<const std::uint8_t*>(manStr.data()), manStr.size(),
+                        reinterpret_cast<const std::uint8_t*>(jsonText.data()), jsonText.size()));
+
+                    if (cRes) {
+                        cacheTel.writeMs += cRes->write_ms;
+                        cacheTel.hashMs += cRes->hash_ms;
+                        cacheTel.writtenBytes = cRes->written_bytes;
+                        cacheTel.totalCacheBytes = cRes->total_cache_bytes;
+                        cacheTel.evictedEntries = cRes->evicted_entries;
+                        if (cRes->status == FPGA_CACHE_STATUS_OK) {
+                            std::string pSha;
+                            if (sha256BytesRust(jsonText, pSha)) cacheTel.payloadSha256 = pSha;
+                            if (initialLookupStatus == "refresh") {
+                                cacheTel.outcome = "refresh_committed";
+                                cacheTel.reason = "refresh_resynthesized_committed";
+                            } else if (initialLookupStatus == "stale") {
+                                cacheTel.outcome = "stale_resynthesized_committed";
+                                if (cacheTel.reason.empty()) cacheTel.reason = "stale_resynthesized_committed";
+                            } else if (initialLookupStatus == "corrupt") {
+                                cacheTel.outcome = "corrupt_fallback_committed";
+                                if (cacheTel.reason.empty()) cacheTel.reason = "corrupt_fallback_committed";
+                            } else {
+                                cacheTel.outcome = "miss_committed";
+                                cacheTel.reason = "cold_committed";
+                            }
+                        } else if (cRes->status == FPGA_CACHE_STATUS_BUDGET_REJECTED) {
+                            cacheTel.outcome = "skipped_budget";
+                            cacheTel.reason = cRes->reason ? std::string(cRes->reason) : "budget_exceeded";
+                        } else {
+                            cacheTel.outcome = "write_failed";
+                            cacheTel.reason = cRes->reason ? std::string(cRes->reason) : "cache_write_failed";
+                        }
+                    } else {
+                        cacheTel.outcome = "write_failed";
+                        cacheTel.reason = "commit_ffi_null";
+                    }
+                }
+            }
+        }
+    }
+#endif // FPGA_HAS_RUST_KERNEL
+
+    analyzed.cacheTelemetry = cacheTel;
     return analyzed;
 }
 
