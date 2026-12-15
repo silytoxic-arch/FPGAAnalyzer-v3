@@ -397,7 +397,7 @@ def _verify_m3b00_impl(
     if not ok_rom:
         res["all_passed"] = False
 
-    # 4. Probe whether NTFS allows literal U+FFFF filename (for raw-vs-recovered conflict check)
+    # 4. Probe whether FS allows literal U+FFFF filename alongside Chinese file (raw-vs-recovered conflict check)
     conflict_dir = d / "conflict_probe"
     conflict_dir.mkdir(parents=True, exist_ok=True)
     cn_single = conflict_dir / "中.v"
@@ -415,17 +415,46 @@ def _verify_m3b00_impl(
         }
     else:
         if allows_uffff:
+            # Check if Windows 8.3 short path gives Yosys an unambiguous ASCII path (zero mojibake emitted)
+            short_ascii = False
+            short_sample = None
+            if sys.platform == "win32":
+                try:
+                    buf = ctypes.create_unicode_buffer(4096)
+                    n = ctypes.windll.kernel32.GetShortPathNameW(str(cn_single), buf, 4096)
+                    if n > 0 and buf.value != str(cn_single) and all(ord(c) < 128 for c in buf.value):
+                        short_ascii = True
+                        short_sample = buf.value
+                except Exception:
+                    pass
             rc_cf, _, _, out_cf, _ = run_cli_once(new_cli, [
                 "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                 "--yosys", "--yosys-path", str(yosys_bin), "--no-yosys-cache",
                 "--require-complete-analysis", str(cn_single),
             ])
             doc_cf = json.loads(out_cf)
-            ok_cf = (rc_cf == 3 and doc_cf.get("analysisCompleteness", {}).get("complete") is False)
+            r71_cf = [v for v in doc_cf.get("violations", []) if v.get("ruleId") == "R-7-1"]
+            if short_ascii:
+                # Yosys received pure ASCII 8.3 path (no \uFFFF emitted); NTFS FileIdInfo must map unambiguously to 中.v (never to sibling \uFFFF file!)
+                reported_file = r71_cf[0].get("file", "") if r71_cf else ""
+                ok_cf = (
+                    rc_cf == 0
+                    and doc_cf.get("analysisCompleteness", {}).get("complete") is True
+                    and len(r71_cf) == 1
+                    and reported_file.endswith("中.v")
+                    and ("\uffff" not in reported_file)
+                )
+            else:
+                # Without 8.3 short path, Yosys emits \uFFFFFFXX mojibake colliding with existing literal U+FFFF sibling -> must refuse silent attribution!
+                ok_cf = (rc_cf == 3 and doc_cf.get("analysisCompleteness", {}).get("complete") is False)
             res["checks"]["fs_literal_uffff_conflict_probe"] = {
                 "fs_allows_literal_uffff": True,
+                "win_83_short_path_used": short_ascii,
+                "win_83_short_path_sample": short_sample,
                 "strict_rc": rc_cf,
                 "completeness_status": doc_cf.get("analysisCompleteness", {}).get("status"),
+                "r71_count": len(r71_cf),
+                "reported_file": r71_cf[0].get("file") if r71_cf else None,
                 "reasons": doc_cf.get("analysisCompleteness", {}).get("reasons"),
                 "passed": ok_cf,
             }
