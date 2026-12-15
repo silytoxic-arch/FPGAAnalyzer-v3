@@ -691,6 +691,16 @@ void runWfsMatrix() {
         }
     }
 
+    // WFS-08: File held open for reading by another handle does not break concurrent lookup
+    {
+        std::ifstream holder(pp, std::ios::binary);
+        const bool held = holder.is_open();
+        const auto stWhileHeld = lookupAt(okCache);
+        holder.close();
+        checkCase("WFS-08", held && stWhileHeld == FPGA_CACHE_STATUS_OK,
+                  "Concurrent read while payload handle is open succeeds cleanly");
+    }
+
     // WFS-07: Read-only manifest refuses overwrite cleanly (never silent success)
     {
 #ifdef _WIN32
@@ -712,16 +722,6 @@ void runWfsMatrix() {
 #endif
         checkCase("WFS-07", roCommit && roCommit->status != FPGA_CACHE_STATUS_OK,
                   "Read-only destination cleanly fails commit instead of corrupting");
-    }
-
-    // WFS-08: File held open for reading by another handle does not break concurrent lookup
-    {
-        std::ifstream holder(pp, std::ios::binary);
-        const bool held = holder.is_open();
-        const auto stWhileHeld = lookupAt(okCache);
-        holder.close();
-        checkCase("WFS-08", held && stWhileHeld == FPGA_CACHE_STATUS_OK,
-                  "Concurrent read while payload handle is open succeeds cleanly");
     }
 
     // WFS-09: Corrupt payload detected and cleanly recovered by fresh commit

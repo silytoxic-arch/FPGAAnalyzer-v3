@@ -2497,6 +2497,60 @@ bool parseYosysMakefileDeps(const std::filesystem::path& depFile,
     return out;
 }
 
+#ifdef _WIN32
+std::optional<std::string> win32PhysicalFileIdGlobal(const std::filesystem::path& p) {
+    HANDLE h = ::CreateFileW(
+        p.wstring().c_str(),
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
+    struct HandleCloser {
+        HANDLE handle;
+        ~HandleCloser() { ::CloseHandle(handle); }
+    } closer{h};
+
+    FILE_ID_INFO fid{};
+    if (::GetFileInformationByHandleEx(h, FileIdInfo, &fid, sizeof(fid))) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string key = "W128:" + std::to_string(static_cast<unsigned long long>(fid.VolumeSerialNumber)) + ":";
+        key.reserve(key.size() + 32);
+        for (unsigned char b : fid.FileId.Identifier) {
+            key.push_back(kHex[b >> 4]);
+            key.push_back(kHex[b & 0x0F]);
+        }
+        return key;
+    }
+    BY_HANDLE_FILE_INFORMATION bhfi{};
+    if (::GetFileInformationByHandle(h, &bhfi)) {
+        return "W64:" + std::to_string(static_cast<unsigned long>(bhfi.dwVolumeSerialNumber)) +
+               ":" + std::to_string(static_cast<unsigned long>(bhfi.nFileIndexHigh)) +
+               ":" + std::to_string(static_cast<unsigned long>(bhfi.nFileIndexLow));
+    }
+    return std::nullopt;
+}
+#endif
+
+std::string canonicalDepCompareKey(const std::filesystem::path& p) {
+#ifdef _WIN32
+    if (auto fid = win32PhysicalFileIdGlobal(p)) {
+        return *fid;
+    }
+    std::error_code ec;
+    const auto c = std::filesystem::canonical(p, ec);
+    std::string s = ec ? core::pathToGenericUtf8(p) : core::pathToGenericUtf8(c);
+    if (s.rfind("//?/", 0) == 0) s.erase(0, 4);
+    return s;
+#else
+    std::error_code ec;
+    const auto c = std::filesystem::canonical(p, ec);
+    return ec ? core::pathToUtf8(p) : core::pathToUtf8(c);
+#endif
+}
+
 std::string extractJsonStringFieldSimple(std::string_view jsonText, std::string_view key) {
     const std::string needle = "\"" + std::string(key) + "\":\"";
     const auto start = jsonText.find(needle);
@@ -2935,7 +2989,11 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
                                         }
                                         const std::string depJson(snap->json_text);
                                         const std::string resPath = extractJsonStringFieldSimple(depJson, "resolved_path");
-                                        if (!resPath.empty()) preDepResolvedSet.insert(resPath);
+                                        if (!resPath.empty()) {
+                                            preDepResolvedSet.insert(resPath);
+                                            preDepResolvedSet.insert(canonicalDepCompareKey(core::pathFromUtf8(resPath)));
+                                        }
+                                        preDepResolvedSet.insert(canonicalDepCompareKey(openP));
                                         preDepJsonList.push_back(depJson);
                                     }
                                     cacheTel.depVerifyMs += elapsedMs(tPreDep, Clock::now());
@@ -3194,9 +3252,11 @@ YosysBackendReport runYosysNetlistEnhancement(std::span<const core::SourceFile> 
                 std::error_code edEc;
                 const auto edCanon = std::filesystem::canonical(ed, edEc);
                 const std::string edCanonStr = edEc ? core::pathToUtf8(ed) : core::pathToUtf8(edCanon);
+                const std::string edCompareKey = canonicalDepCompareKey(ed);
                 const std::string edRawStr = core::pathToUtf8(ed);
                 if (seenHint.insert(edRawStr).second) allDiscoveredRaw.push_back(edRawStr);
-                if (preDepResolvedSet.find(edCanonStr) == preDepResolvedSet.end()) {
+                if (preDepResolvedSet.find(edCanonStr) == preDepResolvedSet.end() &&
+                    preDepResolvedSet.find(edCompareKey) == preDepResolvedSet.end()) {
                     lateDeps.push_back(edRawStr);
                 }
             }
