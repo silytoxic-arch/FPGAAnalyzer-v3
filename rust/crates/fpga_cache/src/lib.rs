@@ -2487,6 +2487,16 @@ mod tests {
         let ready_clone = ready_file.clone();
         let pid = std::process::id();
 
+        let write_ready_marker_atomic = |target: &Path, payload_str: String| {
+            let tmp_path = target.with_extension("json.tmp");
+            if let Ok(mut f) = fs::File::create(&tmp_path) {
+                let _ = std::io::Write::write_all(&mut f, payload_str.as_bytes());
+                let _ = f.sync_all();
+                drop(f);
+                let _ = fs::rename(&tmp_path, target);
+            }
+        };
+
         match stage.as_str() {
             "mid_tmp_write" => {
                 let stage_clone = stage.clone();
@@ -2496,7 +2506,7 @@ mod tests {
                         "pid": pid,
                         "tmp_name": tmp_name,
                     });
-                    let _ = fs::write(&ready_clone, marker.to_string());
+                    write_ready_marker_atomic(&ready_clone, marker.to_string());
                     // Block indefinitely until parent hard-kills this process (TerminateProcess / SIGKILL).
                     std::thread::sleep(Duration::from_secs(60));
                 })));
@@ -2520,7 +2530,7 @@ mod tests {
                                 "payload_exists": payload_path.is_file(),
                                 "manifest_exists": manifest_path.is_file(),
                             });
-                            let _ = fs::write(&ready_clone, marker.to_string());
+                            write_ready_marker_atomic(&ready_clone, marker.to_string());
                             std::thread::sleep(Duration::from_secs(60));
                             true
                         }),
@@ -2547,7 +2557,7 @@ mod tests {
                                 "manifest_exists": manifest_path.is_file(),
                                 "hint_exists": hint_path.is_file(),
                             });
-                            let _ = fs::write(&ready_clone, marker.to_string());
+                            write_ready_marker_atomic(&ready_clone, marker.to_string());
                             std::thread::sleep(Duration::from_secs(60));
                         }),
                         ..Default::default()
@@ -2595,13 +2605,27 @@ mod tests {
                 .spawn()
                 .expect("spawn crash worker");
 
-            assert!(
-                wait_for_file_exists(&ready_file, 15_000),
-                "crash worker did not reach sync point '{}' in time",
-                stage
-            );
-            let marker_text = fs::read_to_string(&ready_file).unwrap();
-            let marker_json: serde_json::Value = serde_json::from_str(&marker_text).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_millis(15_000);
+            let mut ready_parsed: Option<(String, serde_json::Value)> = None;
+            while std::time::Instant::now() < deadline {
+                if let Ok(txt) = fs::read_to_string(&ready_file) {
+                    if !txt.is_empty() {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            ready_parsed = Some((txt, val));
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let (marker_text, marker_json) = match ready_parsed {
+                Some(pair) => pair,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("crash worker did not publish valid ready JSON at sync point '{}' in time", stage);
+                }
+            };
 
             // Verify the child REALLY holds the key lock while paused at the sync point!
             let mut zero_cfg = cfg.clone();
