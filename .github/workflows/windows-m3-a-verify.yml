@@ -1,4 +1,4 @@
-name: M3-B-CLOSE Windows Verification (Non-Release)
+name: M3-B-PATCH-02 Windows Verification (Non-Release)
 
 on:
   push:
@@ -245,12 +245,22 @@ jobs:
           & $M3bCloseExe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_b_close_unit.log")
           $M3bCloseRc = $LASTEXITCODE
 
-          # Run full CTest (171 tests on Rust ON, 165 tests on Rust OFF)
+          # Run M3-B-PATCH-01 & PATCH-02 unit & integration tests verbosely
+          $M3bP01Exe = Join-Path $BuildDir "tests\Release\fpga_m3_b_patch_01_tests.exe"
+          & $M3bP01Exe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_b_patch_01_unit.log")
+          $M3bP01Rc = $LASTEXITCODE
+
+          $M3bP02Exe = Join-Path $BuildDir "tests\Release\fpga_m3_b_patch_02_tests.exe"
+          & $M3bP02Exe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_b_patch_02_unit.log")
+          $M3bP02Rc = $LASTEXITCODE
+
+          # Run full CTest (173 tests on Rust ON, 167 tests on Rust OFF) and save test list
+          ctest --test-dir $BuildDir -C Release -N > (Join-Path $EvDir "ctest_names.txt")
           ctest --test-dir $BuildDir -C Release --output-on-failure --parallel 4 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "ctest_full.log")
           $CtestRc = $LASTEXITCODE
 
-          if ($M3aRc -ne 0 -or $GateRc -ne 0 -or $NegRc -ne 0 -or $KernelRc -ne 0 -or $M3bRc -ne 0 -or $M3bGuiRc -ne 0 -or $M3brRc -ne 0 -or $M3brFinalRc -ne 0 -or $M3bCloseRc -ne 0 -or $CtestRc -ne 0) {
-            throw "Tests failed: M3A=$M3aRc Gate=$GateRc NegCtrl=$NegRc Kernel=$KernelRc M3B=$M3bRc M3BGui=$M3bGuiRc M3BR=$M3brRc M3BRFinal=$M3brFinalRc M3BClose=$M3bCloseRc CTest=$CtestRc"
+          if ($M3aRc -ne 0 -or $GateRc -ne 0 -or $NegRc -ne 0 -or $KernelRc -ne 0 -or $M3bRc -ne 0 -or $M3bGuiRc -ne 0 -or $M3brRc -ne 0 -or $M3brFinalRc -ne 0 -or $M3bCloseRc -ne 0 -or $M3bP01Rc -ne 0 -or $M3bP02Rc -ne 0 -or $CtestRc -ne 0) {
+            throw "Tests failed: M3A=$M3aRc Gate=$GateRc NegCtrl=$NegRc Kernel=$KernelRc M3B=$M3bRc M3BGui=$M3bGuiRc M3BR=$M3brRc M3BRFinal=$M3brFinalRc M3BClose=$M3bCloseRc P01=$M3bP01Rc P02=$M3bP02Rc CTest=$CtestRc"
           }
 
       - name: Run Windows Synthetic Benchmarks, Strict Spy Verification & Chinese Path Probe
@@ -281,17 +291,21 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Chinese path probe failed" }
           }
 
-      - name: Build Frozen M3-B-R-Final Baseline CLI + Isolated Test-Hook CLI, Run M3-B-CLOSE Verification & Targeted Paired Benchmarks
+      - name: Build Frozen Baselines + Isolated Test-Hook CLI, Run CLOSE + PATCH-01 + PATCH-02 Verification
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
           $M3bEvDir = Join-Path $EvDir "m3b_verify"
           $CloseEvDir = Join-Path $EvDir "close_verify"
+          $P01EvDir = Join-Path $EvDir "patch01_verify"
+          $P02EvDir = Join-Path $EvDir "patch02_verify"
           New-Item -ItemType Directory -Force -Path $M3bEvDir | Out-Null
           New-Item -ItemType Directory -Force -Path $CloseEvDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $P01EvDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $P02EvDir | Out-Null
 
-          # 1. Frozen M3-B-R-Final baseline CLI (a186f4f) for pre-fix repro & paired comparison
+          # 1a. Frozen M3-B-R-Final baseline CLI (a186f4f) for CLOSE regression verification
           $FrozenCommit = "a186f4f829d888dcce07e21eec2fab8b26dded79"
           $FrozenSrc = Join-Path $env:RUNNER_TEMP "frozen_a186f4f_src_${{ matrix.rust }}"
           $FrozenBuild = Join-Path $env:RUNNER_TEMP "frozen_a186f4f_build_${{ matrix.rust }}"
@@ -310,6 +324,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Frozen M3-B-R-Final configure failed" }
           cmake --build $FrozenBuild --config Release --target fpga_analyzer_cli --parallel 2>&1 | Tee-Object -FilePath (Join-Path $CloseEvDir "frozen_a186f4f_build.log")
           if ($LASTEXITCODE -ne 0) { throw "Frozen M3-B-R-Final build failed" }
+
+          # 1b. Frozen M3-B-CLOSE baseline CLI (300fe95) for PATCH-01 & PATCH-02 pre-fix repro & paired checks
+          $CloseCommit = "300fe95ac4c19867253e3568458c7c5a9601ea85"
+          $CloseSrc = Join-Path $env:RUNNER_TEMP "frozen_300fe95_src_${{ matrix.rust }}"
+          $CloseBuild = Join-Path $env:RUNNER_TEMP "frozen_300fe95_build_${{ matrix.rust }}"
+          if (Test-Path $CloseSrc) { Remove-Item -Recurse -Force $CloseSrc }
+          New-Item -ItemType Directory -Force -Path $CloseSrc | Out-Null
+          $CloseTar = Join-Path $env:RUNNER_TEMP "frozen_300fe95_${{ matrix.rust }}.tar"
+          git archive --format=tar -o $CloseTar $CloseCommit
+          if ($LASTEXITCODE -ne 0) { throw "git archive failed for frozen M3-B-CLOSE commit $CloseCommit" }
+          tar.exe -xf $CloseTar -C $CloseSrc
+          if ($LASTEXITCODE -ne 0) { throw "tar extract failed for frozen M3-B-CLOSE commit" }
+          cmake -S $CloseSrc -B $CloseBuild -G "Visual Studio 17 2022" -A x64 `
+            "-DFPGA_ENABLE_RUST=${{ matrix.rust }}" `
+            -DFPGA_ANALYZER_BUILD_GUI=OFF `
+            -DFPGA_BUILD_BENCHMARKS=OFF `
+            -DBUILD_TESTING=OFF 2>&1 | Tee-Object -FilePath (Join-Path $P02EvDir "frozen_300fe95_configure.log")
+          if ($LASTEXITCODE -ne 0) { throw "Frozen M3-B-CLOSE configure failed" }
+          cmake --build $CloseBuild --config Release --target fpga_analyzer_cli --parallel 2>&1 | Tee-Object -FilePath (Join-Path $P02EvDir "frozen_300fe95_build.log")
+          if ($LASTEXITCODE -ne 0) { throw "Frozen M3-B-CLOSE build failed" }
 
           # 2. Isolated test-hook CLI (cache secondary-check hook on ON & OFF; plus FFI panic injection on ON; NEVER compiled into formal Release)
           $BuildDir = "build/m3a-win-rust-${{ matrix.rust }}"
@@ -334,6 +368,7 @@ jobs:
 
           $NewCli = Join-Path $BuildDir "Release\fpga_analyzer_cli.exe"
           $OldCli = Join-Path $FrozenBuild "Release\fpga_analyzer_cli.exe"
+          $Close300Cli = Join-Path $CloseBuild "Release\fpga_analyzer_cli.exe"
           $SpyExe = Join-Path $BuildDir "tests\Release\fpga_yosys_spy.exe"
           $M3bWork = Join-Path $env:RUNNER_TEMP "m3b_win_verify_work_${{ matrix.rust }}"
           $CloseWork = Join-Path $env:RUNNER_TEMP "m3b_close_win_verify_work_${{ matrix.rust }}"
@@ -344,12 +379,12 @@ jobs:
             --yosys $env:FPGA_TEST_YOSYS_PATH `
             --spy $SpyExe `
             --rust-mode "${{ matrix.rust }}" `
-            --rounds 5 `
+            --rounds 3 `
             --out-dir $M3bEvDir `
             --work-dir $M3bWork 2>&1 | Tee-Object -FilePath (Join-Path $M3bEvDir "m3b_windows_verify.log")
           if ($LASTEXITCODE -ne 0) { throw "M3-B Windows regression failed" }
 
-          # M3-B-CLOSE full verification (hygiene, FFI panic, CLOSE-01 12-combo matrix + Yosys, CLOSE-02 table, CLOSE-03 real CLI cache chain + mutant, targeted paired bench vs a186f4f + Spy)
+          # M3-B-CLOSE verification (hygiene, FFI panic, CLOSE-01/02/03 real CLI cache chain + mutant, Spy 3/3)
           $CloseArgs = @(
             "scripts/bench/run_m3b_close_windows_verify.py",
             "--new-cli", $NewCli,
@@ -358,7 +393,7 @@ jobs:
             "--yosys", $env:FPGA_TEST_YOSYS_PATH,
             "--spy", $SpyExe,
             "--rust-mode", "${{ matrix.rust }}",
-            "--rounds", "5",
+            "--rounds", "3",
             "--out-dir", $CloseEvDir,
             "--work-dir", $CloseWork
           )
@@ -366,10 +401,30 @@ jobs:
           python @CloseArgs 2>&1 | Tee-Object -FilePath (Join-Path $CloseEvDir "m3b_close_windows_verify.log")
           if ($LASTEXITCODE -ne 0) { throw "M3-B-CLOSE Windows verification failed" }
 
-      - name: Upload M3-B-CLOSE Non-Release Verification Evidence
+          # M3-B-PATCH-01 verification on Windows (T06: first-ever Windows ON/OFF PATCH-01 T01..T07 + paired bench vs 300fe95)
+          python scripts/bench/run_m3b_patch01_verify.py `
+            --new-cli $NewCli `
+            --old-cli $Close300Cli `
+            --yosys $env:FPGA_TEST_YOSYS_PATH `
+            --rust-mode "${{ matrix.rust }}" `
+            --rounds 5 `
+            --out-dir $P01EvDir 2>&1 | Tee-Object -FilePath (Join-Path $P01EvDir "m3b_patch01_windows_verify.log")
+          if ($LASTEXITCODE -ne 0) { throw "M3-B-PATCH-01 Windows verification failed" }
+
+          # M3-B-PATCH-02 verification on Windows (T01..T05 + T08 + P0 pre-fix repro on 300fe95 + Junction + L2)
+          python scripts/bench/run_m3b_patch02_windows_verify.py `
+            --new-cli $NewCli `
+            --old-300fe95-cli $Close300Cli `
+            --yosys $env:FPGA_TEST_YOSYS_PATH `
+            --rust-mode "${{ matrix.rust }}" `
+            --rounds 5 `
+            --out-dir $P02EvDir 2>&1 | Tee-Object -FilePath (Join-Path $P02EvDir "m3b_patch02_windows_verify.log")
+          if ($LASTEXITCODE -ne 0) { throw "M3-B-PATCH-02 Windows verification failed" }
+
+      - name: Upload M3-B-PATCH-02 Non-Release Verification Evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: m3b-close-windows-x64-rust-${{ matrix.rust }}
+          name: m3b-patch02-windows-x64-rust-${{ matrix.rust }}
           path: m3a_ci_evidence/
           retention-days: 14

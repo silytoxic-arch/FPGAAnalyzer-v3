@@ -2225,8 +2225,11 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         }
         const auto& verilogPaths = anyReadmem ? allVerilogPaths : directiveVerilogPaths;
         if (!verilogPaths.empty()) {
+            std::error_code cwdEc;
+            const auto invocationCwd = std::filesystem::current_path(cwdEc);
             const auto disc = discoverVerilogDependencies(
-                verilogPaths, options_.includeDirectories, options_.defines);
+                verilogPaths, options_.includeDirectories, options_.defines, invocationCwd, 256,
+                /*alsoDiscoverSourceDirResources=*/true);
             if (disc.incomplete) {
                 combined.dependencyDiscoveryIncomplete = true;
                 if (combined.dependencyDiscoveryIncompleteReason.empty()) {

@@ -66,12 +66,16 @@ struct VerilogDependencyDiscovery {
 
 // Macro- and conditional-aware dependency discovery (direct/nested/macro `include + $readmemh/$readmemb)
 // preserving symlink+`..` kernel semantics. Available in both Rust ON and Rust OFF builds.
+// When `alsoDiscoverSourceDirResources` is true, relative `$readmemh`/`$readmemb` paths are checked
+// against BOTH `cwd` (invocation directory) AND the real anchored parent directory of source files
+// within a single pass — without EVER re-anchoring source files or `-I` directories.
 [[nodiscard]] VerilogDependencyDiscovery discoverVerilogDependencies(
     const std::vector<std::filesystem::path>& verilogFiles,
     const std::vector<std::filesystem::path>& includeDirs,
     const std::vector<std::string>& defines,
     const std::filesystem::path& cwd = {},
-    std::size_t maxParamEnvStates = 256);
+    std::size_t maxParamEnvStates = 256,
+    bool alsoDiscoverSourceDirResources = false);
 
 // Locate a native `yosys` or `yowasp-yosys` executable (optional user hint checked first).
 [[nodiscard]] std::optional<std::filesystem::path>

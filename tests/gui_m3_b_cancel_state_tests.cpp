@@ -358,6 +358,38 @@ int main(int argc, char* argv[]) {
                   "GUI PATCH-01 (T05): 256-last export to safe new path succeeds");
         }
 
+        // 6d. M3-B-PATCH-02 (T04): External project `src/main.v` + `src/init.hex` + nested `src/src/main.v`
+        {
+            const fs::path projPatch02 = tmpRoot / "proj_patch02_nested_gui";
+            fs::create_directories(projPatch02 / "src/src");
+            writeFile(projPatch02 / "src/init.hex", "01\n02\n");
+            writeFile(projPatch02 / "src/main.v",
+                "module top(input wire a, output wire [7:0] q);\n"
+                "  reg [7:0] ram [0:1];\n"
+                "  initial $readmemh(\"init.hex\", ram);\n"
+                "  assign q = ram[a];\n"
+                "endmodule\n");
+            writeFile(projPatch02 / "src/src/main.v", "module other; endmodule\n");
+
+            win.openProjectPath(QString::fromStdString(core::pathToUtf8(projPatch02 / "src/main.v")));
+            waitUntilIdle(win);
+            QString romErr;
+            const bool romBlocked = !win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(projPatch02 / "src/init.hex")),
+                QByteArray("SHOULD_NOT_OVERWRITE_PATCH02"), romErr);
+            check(romBlocked && readFile(projPatch02 / "src/init.hex") == "01\n02\n",
+                  "GUI PATCH-02 (T04): opening src/main.v with nested src/src/main.v blocks overwriting src/init.hex");
+
+            QString okErr1, okErr2;
+            const fs::path repPath = projPatch02 / "result.json";
+            const bool ok1 = win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(repPath)), QByteArray("{\"run\":1}\n"), okErr1);
+            const bool ok2 = win.exportReportBytesToPath(
+                QString::fromStdString(core::pathToUtf8(repPath)), QByteArray("{\"run\":2}\n"), okErr2);
+            check(ok1 && ok2 && readFile(repPath) == "{\"run\":2}\n",
+                  "GUI PATCH-02 (T04): repeated safe report export to result.json succeeds cleanly");
+        }
+
         // 7. Close window while running -> no hang / no use-after-free on destructor!
         win.triggerAnalysis();
         win.close();

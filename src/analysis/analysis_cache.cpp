@@ -449,10 +449,30 @@ std::size_t IncrementalAnalysisCache::size() const {
 
 namespace {
 
+// M3-B-PATCH-02: Syntactically strip redundant `.` segments WITHOUT collapsing `..` across symlinks.
+std::filesystem::path cleanDotOnlyPreservingDotDot(const std::filesystem::path& p) {
+    if (p.empty()) return p;
+    std::filesystem::path out;
+    bool hasAny = false;
+    for (const auto& part : p) {
+        if (part.empty() || part == ".") continue;
+        out /= part;
+        hasAny = true;
+    }
+    return hasAny ? out : std::filesystem::path(".");
+}
+
+std::filesystem::path anchorPathToBase(const std::filesystem::path& base,
+                                       const std::filesystem::path& p) {
+    if (p.empty()) return p;
+    if (p.is_absolute() || base.empty()) return cleanDotOnlyPreservingDotDot(p);
+    return cleanDotOnlyPreservingDotDot(base / p);
+}
+
 bool hashFileContents(std::uint64_t& h, const std::filesystem::path& path) {
     std::uint64_t sz = 0, fileHash = 0;
     if (!readFileHashAndSize(path, sz, fileHash)) return false;
-    hashBytes(h, core::pathToGenericUtf8(path.lexically_normal()));
+    hashBytes(h, core::pathToGenericUtf8(cleanDotOnlyPreservingDotDot(path)));
     hashU64(h, sz);
     hashU64(h, fileHash);
     return true;
@@ -476,14 +496,14 @@ std::vector<DiskCacheDependency> buildDiskCacheDependencies(
     const std::vector<std::filesystem::path>& dependencyPaths) {
     std::vector<DiskCacheDependency> deps;
     std::set<std::string> seen;
+    std::error_code cwdEc;
+    const auto invocationCwd = std::filesystem::current_path(cwdEc);
     for (const auto& p : dependencyPaths) {
-        std::error_code ec;
-        const auto abs = std::filesystem::absolute(p, ec);
-        const auto norm = (!ec && !abs.empty()) ? abs.lexically_normal() : p.lexically_normal();
-        const std::string key = core::pathToGenericUtf8(norm);
+        const auto anchored = anchorPathToBase(invocationCwd, p);
+        const std::string key = core::pathToGenericUtf8(anchored);
         if (key.empty() || !seen.insert(key).second) continue;
         std::uint64_t sz = 0, fileHash = 0;
-        if (!readFileHashAndSize(norm, sz, fileHash)) continue;
+        if (!readFileHashAndSize(anchored, sz, fileHash)) continue;
         deps.push_back({key, sz, fileHash});
     }
     return deps;
@@ -500,7 +520,10 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     bool requireCompleteAnalysis) {
     std::uint64_t h = kFnvOffset;
     const auto info = application_info();
-    hashBytes(h, "disk-report-v6");
+    std::error_code cwdEc;
+    const auto invocationCwd = std::filesystem::current_path(cwdEc);
+    if (cwdEc || invocationCwd.empty()) return std::nullopt;
+    hashBytes(h, "disk-report-v6-anchored-patch02");
     hashBytes(h, kDiskCacheMagic);
     hashBytes(h, info.version);
     hashBytes(h, format);
@@ -508,12 +531,11 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     hashBytes(h, failOnRegression ? "1" : "0");
     hashBytes(h, requireCompleteAnalysis ? "S1" : "S0");
     hashBytes(h, options.standardId);
+    hashBytes(h, core::pathToGenericUtf8(cleanDotOnlyPreservingDotDot(invocationCwd)));
     if (options.projectRoot && !options.projectRoot->empty()) {
-        hashBytes(h, core::pathToGenericUtf8(options.projectRoot->lexically_normal()));
+        hashBytes(h, core::pathToGenericUtf8(anchorPathToBase(invocationCwd, *options.projectRoot)));
     } else {
-        std::error_code cwdEc;
-        const auto cwd = std::filesystem::current_path(cwdEc);
-        hashBytes(h, cwdEc ? "<no-cwd>" : core::pathToGenericUtf8(cwd));
+        hashBytes(h, core::pathToGenericUtf8(cleanDotOnlyPreservingDotDot(invocationCwd)));
     }
     if (options.topModule) hashBytes(h, *options.topModule);
     hashBytes(h, options.countOnly ? "1" : "0");
@@ -579,26 +601,36 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
         return true;
     };
 
+    std::vector<std::filesystem::path> anchoredIncludeDirs;
+    anchoredIncludeDirs.reserve(options.includeDirectories.size());
+    for (const auto& incDir : options.includeDirectories) {
+        anchoredIncludeDirs.push_back(anchorPathToBase(invocationCwd, incDir));
+    }
+
     std::vector<std::filesystem::path> files;
     std::set<std::filesystem::path> seen;
     std::error_code ec;
     for (const auto& input : inputs) {
-        const auto st = std::filesystem::status(input, ec);
+        const auto anchoredInput = anchorPathToBase(invocationCwd, input);
+        const auto st = std::filesystem::status(anchoredInput, ec);
         if (ec) return std::nullopt;
         if (std::filesystem::is_regular_file(st)) {
-            if (Analyzer::languageFromPath(input) != core::HdlLanguage::Unknown && seen.insert(input).second) {
-                files.push_back(input);
+            if (Analyzer::languageFromPath(anchoredInput) != core::HdlLanguage::Unknown && seen.insert(anchoredInput).second) {
+                hashBytes(h, core::pathToGenericUtf8(input));
+                files.push_back(anchoredInput);
             }
         } else if (std::filesystem::is_directory(st)) {
+            hashBytes(h, core::pathToGenericUtf8(input));
             std::vector<std::filesystem::path> dirFiles;
-            if (!scanDirStrictCache(input, [](const std::filesystem::path& p) {
+            if (!scanDirStrictCache(anchoredInput, [](const std::filesystem::path& p) {
                     return Analyzer::languageFromPath(p) != core::HdlLanguage::Unknown;
                 }, dirFiles)) {
                 return std::nullopt;
             }
             std::ranges::sort(dirFiles);
             for (const auto& f : dirFiles) {
-                if (seen.insert(f).second) files.push_back(f);
+                const auto anchoredF = cleanDotOnlyPreservingDotDot(f);
+                if (seen.insert(anchoredF).second) files.push_back(anchoredF);
             }
         } else {
             return std::nullopt;
@@ -614,7 +646,7 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     for (const auto& f : files) {
         std::string content;
         if (!readWholeFile(f, content)) return std::nullopt;
-        hashBytes(h, core::pathToGenericUtf8(f.lexically_normal()));
+        hashBytes(h, core::pathToGenericUtf8(f));
         hashU64(h, static_cast<std::uint64_t>(content.size()));
         hashU64(h, fastChecksum64(content));
         const auto lang = Analyzer::languageFromPath(f);
@@ -625,7 +657,7 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
             if (hasRm || content.find("`include") != std::string::npos) {
                 depScanVerilogFiles.push_back(f);
             }
-            if (!collectRecursiveIncludeDepsFromContent(f, content, options.includeDirectories,
+            if (!collectRecursiveIncludeDepsFromContent(f, content, anchoredIncludeDirs,
                                                         visitedIncludes, resolvedIncludes, h, 0)) {
                 // Dynamic/macro-computed include or unreadable include: safe cache miss
                 return std::nullopt;
@@ -637,11 +669,14 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     for (const auto& dep : resolvedIncludes) {
         if (!hashFileContents(h, dep)) return std::nullopt;
     }
-    // M3-B-R01 / M3-B-R-F01: Also discover & hash macro-expanded includes and
-    // literal/parameter/localparam/override/concat $readmemh/$readmemb ROM/init files!
+    // M3-B-R01 / M3-B-R-F01 / M3-B-PATCH-02: Single-pass anchored discovery & hashing of
+    // macro-expanded includes and literal/parameter/localparam/override/concat $readmemh/$readmemb
+    // ROM/init files (checking BOTH invocationCwd and source parent dirs without re-anchoring sources).
     const auto& scanSet = anyVerilogHasReadmem ? allVerilogFiles : depScanVerilogFiles;
     if (!scanSet.empty()) {
-        const auto vDisc = discoverVerilogDependencies(scanSet, options.includeDirectories, options.defines);
+        const auto vDisc = discoverVerilogDependencies(
+            scanSet, anchoredIncludeDirs, options.defines, invocationCwd, 256,
+            /*alsoDiscoverSourceDirResources=*/true);
         if (vDisc.incomplete) return std::nullopt;
         hashU64(h, static_cast<std::uint64_t>(vDisc.dependencies.size()));
         for (const auto& dep : vDisc.dependencies) {
@@ -650,7 +685,7 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     }
 
     // Hash headers in include directories so -I header additions/edits/permission errors always invalidate cache
-    for (const auto& incDir : options.includeDirectories) {
+    for (const auto& incDir : anchoredIncludeDirs) {
         hashBytes(h, core::pathToGenericUtf8(incDir));
         std::error_code incEc;
         const auto incSt = std::filesystem::status(incDir, incEc);
@@ -669,10 +704,10 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     }
 
     for (const auto& cf : options.constraintFiles) {
-        if (!hashFileContents(h, cf)) return std::nullopt;
+        if (!hashFileContents(h, anchorPathToBase(invocationCwd, cf))) return std::nullopt;
     }
-    if (baselinePath && !hashFileContents(h, *baselinePath)) return std::nullopt;
-    if (compareReportPath && !hashFileContents(h, *compareReportPath)) return std::nullopt;
+    if (baselinePath && !hashFileContents(h, anchorPathToBase(invocationCwd, *baselinePath))) return std::nullopt;
+    if (compareReportPath && !hashFileContents(h, anchorPathToBase(invocationCwd, *compareReportPath))) return std::nullopt;
 
     return h;
 }
@@ -819,7 +854,23 @@ ProtectedDependencyDiscovery discoverProtectedInputsAndDependencies(
         }
     };
 
-    for (const auto& in : inputs) {
+    std::error_code cwdEc;
+    const auto invocationCwd = std::filesystem::current_path(cwdEc);
+    if (cwdEc || invocationCwd.empty()) {
+        out.incomplete = true;
+        out.incompleteReason = "invocation_cwd_unavailable";
+        return out;
+    }
+
+    std::vector<std::filesystem::path> anchoredIncludeDirs;
+    anchoredIncludeDirs.reserve(options.includeDirectories.size());
+    for (const auto& incDir : options.includeDirectories) {
+        anchoredIncludeDirs.push_back(anchorPathToBase(invocationCwd, incDir));
+    }
+
+    for (const auto& rawIn : inputs) {
+        if (rawIn.empty()) continue;
+        const auto in = anchorPathToBase(invocationCwd, rawIn);
         std::error_code ec;
         const auto st = std::filesystem::status(in, ec);
         if (ec) {
@@ -842,7 +893,7 @@ ProtectedDependencyDiscovery discoverProtectedInputsAndDependencies(
                 }
                 const std::filesystem::directory_iterator end;
                 while (it != end) {
-                    const auto p = it->path();
+                    const auto p = cleanDotOnlyPreservingDotDot(it->path());
                     std::error_code symEc;
                     const auto symSt = it->symlink_status(symEc);
                     if (symEc) {
@@ -874,41 +925,20 @@ ProtectedDependencyDiscovery discoverProtectedInputsAndDependencies(
         }
     }
 
-    for (const auto& cf : options.constraintFiles) addProt(cf);
+    for (const auto& cf : options.constraintFiles) addProt(anchorPathToBase(invocationCwd, cf));
 
+    // M3-B-PATCH-02: Single-pass anchored dependency discovery! Every Verilog file and `-I` dir is
+    // anchored once to `invocationCwd` (never double-prefixed when checking source-relative ROMs).
     if (!verilogFiles.empty()) {
-        std::error_code cwdEc;
-        const auto cwd = std::filesystem::current_path(cwdEc);
         const auto vDisc = discoverVerilogDependencies(
-            verilogFiles, options.includeDirectories, options.defines, cwd);
+            verilogFiles, anchoredIncludeDirs, options.defines, invocationCwd, 256,
+            /*alsoDiscoverSourceDirResources=*/true);
         if (vDisc.incomplete) {
             out.incomplete = true;
             out.incompleteReason = vDisc.incompleteReason;
         }
         for (const auto& dep : vDisc.dependencies) {
             addDep(dep);
-        }
-        // Also resolve $readmemh/$readmemb relative to each unique Verilog file's parent directory
-        // in case CLI is invoked from outside the source directory (passing all verilogFiles so
-        // cross-file instance parameter overrides are faithfully resolved).
-        if (vDisc.sawReadmem) {
-            std::set<std::string> seenParentCwds;
-            seenParentCwds.insert(core::pathToGenericUtf8(cwd));
-            for (const auto& vf : verilogFiles) {
-                const auto parent = vf.parent_path();
-                if (parent.empty()) continue;
-                const std::string pKey = core::pathToGenericUtf8(parent);
-                if (!seenParentCwds.insert(pKey).second) continue;
-                const auto pDisc = discoverVerilogDependencies(
-                    verilogFiles, options.includeDirectories, options.defines, parent);
-                if (pDisc.incomplete) {
-                    out.incomplete = true;
-                    if (out.incompleteReason.empty()) out.incompleteReason = pDisc.incompleteReason;
-                }
-                for (const auto& dep : pDisc.dependencies) {
-                    addDep(dep);
-                }
-            }
         }
     }
     return out;

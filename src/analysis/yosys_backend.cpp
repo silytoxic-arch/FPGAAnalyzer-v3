@@ -2939,13 +2939,53 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
     const std::vector<std::filesystem::path>& includeDirs,
     const std::vector<std::string>& defines,
     const std::filesystem::path& cwd,
-    std::size_t maxParamEnvStates = 256) {
+    std::size_t maxParamEnvStates = 256,
+    bool alsoDiscoverSourceDirResources = false) {
     PreDiscoveryResult res;
     std::unordered_set<std::string> seenRaw;
     std::unordered_set<std::string> seenNeg;
     std::size_t scannedFilesCount = 0;
     constexpr std::size_t kMaxScanFiles = 4096;
     constexpr std::size_t kMaxIncludeDepth = 64;
+
+    // M3-B-PATCH-02: Anchor `invocationCwd`, explicit source files, and `-I` include directories ONCE
+    // at entry (preserving symlink + `..` kernel semantics). Never re-anchor source files or `-I`
+    // against any secondary directory.
+    std::filesystem::path invocationCwd = cwd;
+    {
+        std::error_code cwdEc;
+        const auto procCwd = std::filesystem::current_path(cwdEc);
+        if (invocationCwd.empty()) {
+            invocationCwd = procCwd;
+        } else if (!invocationCwd.is_absolute() && !cwdEc && !procCwd.empty()) {
+            invocationCwd = joinPreservingSymlinkDotDot(procCwd, invocationCwd);
+        } else {
+            invocationCwd = cleanDotSegmentsOnly(invocationCwd);
+        }
+    }
+
+    std::vector<std::filesystem::path> anchoredVerilogFiles;
+    anchoredVerilogFiles.reserve(verilogFiles.size());
+    std::vector<std::filesystem::path> extraSourceResourceDirs;
+    std::unordered_set<std::string> seenExtraResourceDirs;
+    seenExtraResourceDirs.insert(core::pathToUtf8(invocationCwd));
+    for (const auto& vf : verilogFiles) {
+        const auto anchoredVf = joinPreservingSymlinkDotDot(invocationCwd, vf);
+        anchoredVerilogFiles.push_back(anchoredVf);
+        if (alsoDiscoverSourceDirResources) {
+            const auto pdir = anchoredVf.parent_path();
+            const std::string pkey = core::pathToUtf8(pdir);
+            if (!pdir.empty() && seenExtraResourceDirs.insert(pkey).second) {
+                extraSourceResourceDirs.push_back(pdir);
+            }
+        }
+    }
+
+    std::vector<std::filesystem::path> anchoredIncludeDirs;
+    anchoredIncludeDirs.reserve(includeDirs.size());
+    for (const auto& incDir : includeDirs) {
+        anchoredIncludeDirs.push_back(joinPreservingSymlinkDotDot(invocationCwd, incDir));
+    }
 
     std::vector<PendingReadmemCall> pendingReadmems;
     std::vector<std::filesystem::path> scannedFilePaths;
@@ -2967,14 +3007,16 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         return macros;
     };
 
-    auto recordResolvedRomPath = [&](const std::string& romSpec) {
+    auto recordResolvedRomPath = [&](const std::string& romSpec,
+                                     const std::filesystem::path& callerDir) {
         if (romSpec.empty()) {
             res.uncertainDynamicDep = true;
             if (res.uncertainReason.empty()) res.uncertainReason = "empty_readmem_path";
             return;
         }
         const auto romRel = core::pathFromUtf8(romSpec);
-        const auto romPath = joinPreservingSymlinkDotDot(cwd, romRel);
+        // 1. Primary resolution against original invocationCwd (exact Yosys runtime semantics)
+        const auto romPath = joinPreservingSymlinkDotDot(invocationCwd, romRel);
         std::error_code ec;
         if (std::filesystem::is_regular_file(romPath, ec) && !ec) {
             addUniqueDep(res, seenRaw, romPath);
@@ -2989,9 +3031,38 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                 if (res.uncertainReason.empty()) {
                     res.uncertainReason = "unverifiable_readmem_candidate:" + core::pathToUtf8(romPath);
                 }
-                return;
+            } else {
+                addUniqueNegProbe(res, seenNeg, romPath);
             }
-            addUniqueNegProbe(res, seenNeg, romPath);
+        }
+        // 2. When protecting assets across external working directories, also discover real existing
+        //    ROM files relative to the calling source file's real anchored directory and project
+        //    source parent directories — all within this single scan, without re-reading sources!
+        if (alsoDiscoverSourceDirResources && !romRel.is_absolute()) {
+            auto checkSecondaryDir = [&](const std::filesystem::path& baseDir) {
+                if (baseDir.empty() || baseDir == invocationCwd) return;
+                const auto cand = joinPreservingSymlinkDotDot(baseDir, romRel);
+                std::error_code sec;
+                if (std::filesystem::is_regular_file(cand, sec) && !sec) {
+                    addUniqueDep(res, seenRaw, cand);
+                } else {
+                    std::error_code slsec;
+                    const auto slst = std::filesystem::symlink_status(cand, slsec);
+                    const bool cleanlyAbsent =
+                        (slst.type() == std::filesystem::file_type::not_found) &&
+                        (!slsec || slsec == std::errc::no_such_file_or_directory);
+                    if (!cleanlyAbsent && !std::filesystem::is_directory(slst)) {
+                        res.uncertainDynamicDep = true;
+                        if (res.uncertainReason.empty()) {
+                            res.uncertainReason = "unverifiable_readmem_candidate:" + core::pathToUtf8(cand);
+                        }
+                    }
+                }
+            };
+            checkSecondaryDir(callerDir);
+            for (const auto& extraDir : extraSourceResourceDirs) {
+                if (extraDir != callerDir) checkSecondaryDir(extraDir);
+            }
         }
     };
 
@@ -3053,12 +3124,11 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
             if (incRel.is_absolute()) {
                 appendUniqueCand(cleanDotSegmentsOnly(incRel));
             } else {
-                appendUniqueCand(joinPreservingSymlinkDotDot(cwd, incRel));
+                appendUniqueCand(joinPreservingSymlinkDotDot(invocationCwd, incRel));
                 if (!curDir.empty()) {
                     appendUniqueCand(joinPreservingSymlinkDotDot(curDir, incRel));
                 }
-                for (const auto& incDir : includeDirs) {
-                    const auto absInc = joinPreservingSymlinkDotDot(cwd, incDir);
+                for (const auto& absInc : anchoredIncludeDirs) {
                     appendUniqueCand(joinPreservingSymlinkDotDot(absInc, incRel));
                 }
             }
@@ -3371,7 +3441,7 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                             continue;
                         }
                         if (auto lit = parseVerilogStringLiteral(argExpr)) {
-                            recordResolvedRomPath(*lit);
+                            recordResolvedRomPath(*lit, curDir);
                         } else {
                             res.sawNonLiteralReadmem = true;
                             pendingReadmems.push_back(PendingReadmemCall{curFile, curModuleName, argExpr, macros});
@@ -3394,8 +3464,7 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         }
     };
 
-    for (const auto& vf : verilogFiles) {
-        const auto resolvedVf = joinPreservingSymlinkDotDot(cwd, vf);
+    for (const auto& resolvedVf : anchoredVerilogFiles) {
         auto macros = initMacroTable();
         scanFileDepthFirst(resolvedVf, macros, 0);
     }
@@ -3665,7 +3734,7 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                         res.uncertainReason = "dynamic_readmem_argument:" + call.argExpr;
                     }
                 } else {
-                    recordResolvedRomPath(*resolved);
+                    recordResolvedRomPath(*resolved, call.file.parent_path());
                 }
             }
             // Also conservatively protect an existing default-parameter ROM file (e.g. `default.hex`)
@@ -3675,10 +3744,18 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                 std::unordered_set<std::string> visDef;
                 if (auto defResolved = evalVerilogStringExpr(call.argExpr, defEnv, call.macros, visDef, 0);
                     defResolved && !defResolved->empty()) {
-                    const auto defPath = joinPreservingSymlinkDotDot(cwd, core::pathFromUtf8(*defResolved));
+                    const auto defRel = core::pathFromUtf8(*defResolved);
+                    const auto defPath = joinPreservingSymlinkDotDot(invocationCwd, defRel);
                     std::error_code defEc;
                     if (std::filesystem::is_regular_file(defPath, defEc) && !defEc) {
                         addUniqueDep(res, seenRaw, defPath);
+                    }
+                    if (alsoDiscoverSourceDirResources && !defRel.is_absolute()) {
+                        const auto srcDefPath = joinPreservingSymlinkDotDot(call.file.parent_path(), defRel);
+                        std::error_code sDefEc;
+                        if (std::filesystem::is_regular_file(srcDefPath, sDefEc) && !sDefEc) {
+                            addUniqueDep(res, seenRaw, srcDefPath);
+                        }
                     }
                 }
             }
@@ -4802,7 +4879,8 @@ VerilogDependencyDiscovery discoverVerilogDependencies(
     const std::vector<std::filesystem::path>& includeDirs,
     const std::vector<std::string>& defines,
     const std::filesystem::path& cwd,
-    std::size_t maxParamEnvStates) {
+    std::size_t maxParamEnvStates,
+    bool alsoDiscoverSourceDirResources) {
     VerilogDependencyDiscovery out;
     if (verilogFiles.empty()) return out;
     std::filesystem::path effCwd = cwd;
@@ -4811,7 +4889,7 @@ VerilogDependencyDiscovery discoverVerilogDependencies(
         effCwd = std::filesystem::current_path(ec);
     }
     const auto disc = discoverPreSynthesisDependencies(
-        verilogFiles, includeDirs, defines, effCwd, maxParamEnvStates);
+        verilogFiles, includeDirs, defines, effCwd, maxParamEnvStates, alsoDiscoverSourceDirResources);
     out.incomplete = disc.uncertainDynamicDep;
     out.incompleteReason = disc.uncertainReason;
     out.sawReadmem = disc.sawReadmem;
