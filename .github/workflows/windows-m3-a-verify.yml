@@ -401,6 +401,8 @@ jobs:
           python @CloseArgs 2>&1 | Tee-Object -FilePath (Join-Path $CloseEvDir "m3b_close_windows_verify.log")
           if ($LASTEXITCODE -ne 0) { throw "M3-B-CLOSE Windows verification failed" }
 
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHONIOENCODING = "utf-8"
           # M3-B-PATCH-01 verification on Windows (T06: first-ever Windows ON/OFF PATCH-01 T01..T07 + paired bench vs 300fe95)
           python scripts/bench/run_m3b_patch01_verify.py `
             --new-cli $NewCli `

@@ -83,7 +83,7 @@ def make_outer_rom_project(proj: pathlib.Path, nested_mode: str) -> None:
 def measure_cmd(cmd: list[str], cwd: pathlib.Path) -> tuple[int, float, float | None, str, str]:
     if platform.system() == "Darwin":
         t0 = time.perf_counter()
-        r = subprocess.run(["/usr/bin/time", "-l", *cmd], cwd=cwd, capture_output=True, text=True)
+        r = subprocess.run(["/usr/bin/time", "-l", *cmd], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         rss_kb = None
         for line in r.stderr.splitlines():
@@ -126,7 +126,7 @@ def measure_cmd(cmd: list[str], cwd: pathlib.Path) -> tuple[int, float, float | 
         return p.returncode, wall_ms, rss_kb, out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace")
     else:
         t0 = time.perf_counter()
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         return r.returncode, round((time.perf_counter() - t0) * 1000.0, 3), None, r.stdout, r.stderr
 
 
@@ -137,7 +137,7 @@ def run_prefix_repro(old_cli: pathlib.Path, work: pathlib.Path) -> dict:
     r_rel = subprocess.run(
         [str(old_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--require-complete-analysis", "src/main.v", "-o", "src/init.hex"],
-        cwd=p_rel, capture_output=True, text=True,
+        cwd=p_rel, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     sha_after = sha256_file(p_rel / "src/init.hex")
     return {
@@ -163,7 +163,7 @@ def run_t01(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
                 if strict:
                     cmd.append("--require-complete-analysis")
                 cmd += [inp, "-o", "src/init.hex"]
-                r = subprocess.run(cmd, cwd=proj, capture_output=True, text=True)
+                r = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
                 after = snapshot_dir(proj)
                 changed = [k for k in set(before) | set(after) if before.get(k) != after.get(k)]
                 exact_col = ("拒绝覆盖受保护文件" in r.stderr)
@@ -193,9 +193,9 @@ def run_t02(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
         make_outer_rom_project(proj, "absent")
         arg = str(proj / "src") if spec == "ABS_DIR" else (str(proj / "src/main.v") if spec == "ABS_FILE" else spec)
         cmd = [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", arg, "-o", "result.json"]
-        r1 = subprocess.run(cmd, cwd=proj, capture_output=True, text=True)
+        r1 = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         j1 = json.loads((proj / "result.json").read_text(encoding="utf-8")) if (proj / "result.json").exists() else {}
-        r2 = subprocess.run(cmd, cwd=proj, capture_output=True, text=True)
+        r2 = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         j2 = json.loads((proj / "result.json").read_text(encoding="utf-8")) if (proj / "result.json").exists() else {}
         # Modify HDL to introduce an explicit R-7-1 latch
         (proj / "src/main.v").write_text(
@@ -208,7 +208,7 @@ def run_t02(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
             'endmodule\n',
             encoding="utf-8",
         )
-        r3 = subprocess.run(cmd, cwd=proj, capture_output=True, text=True)
+        r3 = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         j3 = json.loads((proj / "result.json").read_text(encoding="utf-8")) if (proj / "result.json").exists() else {}
         v1 = j1.get("summary", {}).get("violations", -1)
         v2 = j2.get("summary", {}).get("violations", -1)
@@ -245,11 +245,11 @@ def run_t02(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
         encoding="utf-8",
     )
     m1 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", "a/b/c", "-o", "result.json"],
-                        cwd=pm, capture_output=True, text=True)
+                        cwd=pm, capture_output=True, text=True, encoding="utf-8", errors="replace")
     m2 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", "a/b/c", "-o", "result.json"],
-                        cwd=pm, capture_output=True, text=True)
+                        cwd=pm, capture_output=True, text=True, encoding="utf-8", errors="replace")
     mblk = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", "a/b/c/main.v", "-o", "a/b/c/init.hex"],
-                          cwd=pm, capture_output=True, text=True)
+                          cwd=pm, capture_output=True, text=True, encoding="utf-8", errors="replace")
     mok = (m1.returncode == 0 and m2.returncode == 0 and mblk.returncode == 2 and (pm / "a/b/c/init.hex").read_text(encoding="utf-8") == "01\n02\n")
     if not mok:
         all_ok = False
@@ -296,7 +296,7 @@ def run_t03(new_cli: pathlib.Path, yosys_exe: str, work: pathlib.Path) -> dict:
         r = subprocess.run(
             [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
              "-I", "inc", "src", "-o", target],
-            cwd=proj, capture_output=True, text=True,
+            cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         after_sha = sha256_file(proj / target)
         ok = (r.returncode == 2 and before_sha == after_sha)
@@ -306,9 +306,9 @@ def run_t03(new_cli: pathlib.Path, yosys_exe: str, work: pathlib.Path) -> dict:
 
     # Safe update works twice
     s1 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                         "-I", "inc", "src", "-o", "result.json"], cwd=proj, capture_output=True, text=True)
+                         "-I", "inc", "src", "-o", "result.json"], cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
     s2 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                         "-I", "inc", "src", "-o", "result.json"], cwd=proj, capture_output=True, text=True)
+                         "-I", "inc", "src", "-o", "result.json"], cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
     safe_ok = (s1.returncode == 0 and s2.returncode == 0)
     if not safe_ok:
         all_ok = False
@@ -324,7 +324,7 @@ def run_t03(new_cli: pathlib.Path, yosys_exe: str, work: pathlib.Path) -> dict:
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--yosys", "--yosys-path", yosys_exe, "--no-yosys-cache", "--require-complete-analysis",
          "src/main.v", "-o", str(rep_miss)],
-        cwd=py, capture_output=True, text=True,
+        cwd=py, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     jm = json.loads(rep_miss.read_text(encoding="utf-8")) if rep_miss.exists() else {}
     # Step 2: cwd = py, restore src/init.hex -> real Yosys MUST succeed!
@@ -334,7 +334,7 @@ def run_t03(new_cli: pathlib.Path, yosys_exe: str, work: pathlib.Path) -> dict:
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--yosys", "--yosys-path", yosys_exe, "--no-yosys-cache", "--require-complete-analysis",
          "src/main.v", "-o", str(rep_ok)],
-        cwd=py, capture_output=True, text=True,
+        cwd=py, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     jo = json.loads(rep_ok.read_text(encoding="utf-8")) if rep_ok.exists() else {}
     # Step 3: cwd = py, conflict `-o src/init.hex` -> refused rc=2, src/init.hex intact!
@@ -342,7 +342,7 @@ def run_t03(new_cli: pathlib.Path, yosys_exe: str, work: pathlib.Path) -> dict:
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--yosys", "--yosys-path", yosys_exe, "--no-yosys-cache", "--require-complete-analysis",
          "src/main.v", "-o", "src/init.hex"],
-        cwd=py, capture_output=True, text=True,
+        cwd=py, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     yosys_ok = (
         rm.returncode == 3 and jm.get("yosysBackend", {}).get("state") == "failed"
@@ -381,7 +381,7 @@ def run_t04(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
     try:
         os.link(proj / "src/init.hex", hl)
         r = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                            "src/main.v", "-o", "hard_init.hex"], cwd=proj, capture_output=True, text=True)
+                            "src/main.v", "-o", "hard_init.hex"], cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         ok = (r.returncode == 2 and sha256_file(proj / "src/init.hex") == init_sha)
         if not ok:
             all_ok = False
@@ -394,7 +394,7 @@ def run_t04(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
     try:
         os.symlink(proj / "src/init.hex", sl)
         r = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                            "src/main.v", "-o", "sym_init.hex"], cwd=proj, capture_output=True, text=True)
+                            "src/main.v", "-o", "sym_init.hex"], cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         ok = (r.returncode == 2 and sha256_file(proj / "src/init.hex") == init_sha and sl.is_symlink())
         if not ok:
             all_ok = False
@@ -413,7 +413,7 @@ def run_t04(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
     junc_kind = "none"
     if IS_WIN:
         rj = subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(proj / "src")],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
         junc_created = (rj.returncode == 0 and junc.exists())
         junc_kind = "windows_junction"
     else:
@@ -425,9 +425,9 @@ def run_t04(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
             junc_created = False
     if junc_created:
         r1 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                             "src/main.v", "-o", "junc_src/init.hex"], cwd=proj, capture_output=True, text=True)
+                             "src/main.v", "-o", "junc_src/init.hex"], cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         r2 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                             "src/main.v", "-o", "junc_src/deep/../init.hex"], cwd=proj, capture_output=True, text=True)
+                             "src/main.v", "-o", "junc_src/deep/../init.hex"], cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         ok = (r1.returncode == 2 and r2.returncode == 2 and sha256_file(proj / "src/init.hex") == init_sha)
         if not ok:
             all_ok = False
@@ -443,7 +443,7 @@ def run_t04(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
         try:
             os.symlink(proj / "src/deep", pdeep, target_is_directory=True)
             rd = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                                 "src/main.v", "-o", "link_deep/../init.hex"], cwd=proj, capture_output=True, text=True)
+                                 "src/main.v", "-o", "link_deep/../init.hex"], cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
             okd = (rd.returncode == 2 and sha256_file(proj / "src/init.hex") == init_sha)
             if not okd:
                 all_ok = False
@@ -456,7 +456,7 @@ def run_t04(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
     is_case_insensitive = case_probe.exists() and os.path.samefile(case_probe, proj / "src/init.hex")
     if is_case_insensitive:
         r = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                            "src/main.v", "-o", "SRC/INIT.HEX"], cwd=proj, capture_output=True, text=True)
+                            "src/main.v", "-o", "SRC/INIT.HEX"], cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         ok = (r.returncode == 2 and sha256_file(proj / "src/init.hex") == init_sha)
         if not ok:
             all_ok = False
@@ -466,7 +466,7 @@ def run_t04(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
 
     # Same basename in different unrelated dir -> NOT falsely merged!
     r_diff = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                             "src/main.v", "-o", "other_dir/init.hex"], cwd=proj, capture_output=True, text=True)
+                             "src/main.v", "-o", "other_dir/init.hex"], cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
     ok_diff = (r_diff.returncode == 0 and sha256_file(proj / "src/init.hex") == init_sha)
     if not ok_diff:
         all_ok = False
@@ -476,13 +476,21 @@ def run_t04(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
     r_mul = subprocess.run([
         str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", "src/main.v",
         "-o", "m1.json", "--export-hierarchy-xml", "m2.xml", "--export-ruleset", "src/init.hex"
-    ], cwd=proj, capture_output=True, text=True)
+    ], cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
     ok_mul = (r_mul.returncode == 2 and not (proj / "m1.json").exists() and not (proj / "m2.xml").exists()
               and sha256_file(proj / "src/init.hex") == init_sha)
     if not ok_mul:
         all_ok = False
     checks["multi_target_last_conflict"] = {"passed": ok_mul, "rc": r_mul.returncode}
 
+    if junc_created and junc.exists():
+        try:
+            if IS_WIN:
+                os.rmdir(junc)
+            else:
+                junc.unlink()
+        except OSError:
+            pass
     return {"all_passed": all_ok, "checks": checks}
 
 
@@ -501,7 +509,7 @@ def run_t05(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
         r_old = subprocess.run(
             [str(old_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
              "--cache-dir", str(cdir), "src/main.v", "-o", "old_seed.json"],
-            cwd=pA, capture_output=True, text=True,
+            cwd=pA, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         old_entries = {p.name: sha256_file(p) for p in sorted(cdir.iterdir()) if p.is_file()} if cdir.exists() else {}
         old_seed_txt = (pA / "old_seed.json").read_text(encoding="utf-8") if (pA / "old_seed.json").exists() else ""
@@ -513,12 +521,12 @@ def run_t05(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
     # Cold build with NEW cli in pA -> must NOT hit old 300fe95 entry, must preserve old files!
     rA1 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                           "--cache-dir", str(cdir), "src/main.v", "-o", "a1.json"],
-                         cwd=pA, capture_output=True, text=True)
+                         cwd=pA, capture_output=True, text=True, encoding="utf-8", errors="replace")
     a1_txt = (pA / "a1.json").read_text(encoding="utf-8")
     # Hot hit in new process in pA (byte-identical proves real disk cache hit!)
     rA2 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                           "--cache-dir", str(cdir), "src/main.v", "-o", "a2.json"],
-                         cwd=pA, capture_output=True, text=True)
+                         cwd=pA, capture_output=True, text=True, encoding="utf-8", errors="replace")
     a2_txt = (pA / "a2.json").read_text(encoding="utf-8")
     hot_hit = (rA1.returncode == 0 and rA2.returncode == 0 and a1_txt == a2_txt)
     if old_cli is not None:
@@ -530,27 +538,27 @@ def run_t05(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
     # Post-hit conflict still refused!
     rA_blk = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                              "--cache-dir", str(cdir), "src/main.v", "-o", "src/init.hex"],
-                            cwd=pA, capture_output=True, text=True)
+                            cwd=pA, capture_output=True, text=True, encoding="utf-8", errors="replace")
     post_hit_blocked = (rA_blk.returncode == 2 and (pA / "src/init.hex").read_text(encoding="utf-8") == "01\n02\n")
 
     # Unrelated nested file change does NOT invalidate pA cache
     (pA / "src/src/main.v").write_text("module other_changed; endmodule\n", encoding="utf-8")
     rA3 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                           "--cache-dir", str(cdir), "src/main.v", "-o", "a3.json"],
-                         cwd=pA, capture_output=True, text=True)
+                         cwd=pA, capture_output=True, text=True, encoding="utf-8", errors="replace")
     unrelated_still_hits = (rA3.returncode == 0 and (pA / "a3.json").read_text(encoding="utf-8") == a1_txt)
 
     # Relative -> absolute switch succeeds safely (recomputes cleanly, no crash/conflict)
     rA_abs = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                              "--cache-dir", str(cdir), str(pA / "src/main.v"), "-o", "a_abs.json"],
-                            cwd=pA, capture_output=True, text=True)
+                            cwd=pA, capture_output=True, text=True, encoding="utf-8", errors="replace")
     rel_to_abs_ok = (rA_abs.returncode == 0)
 
     # Different working dir pB with identical relative `src/main.v` MUST NOT cross-hit pA!
     cnt_before_b = len([p for p in cdir.iterdir() if p.is_file()])
     rB1 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                           "--cache-dir", str(cdir), "src/main.v", "-o", "b1.json"],
-                         cwd=pB, capture_output=True, text=True)
+                         cwd=pB, capture_output=True, text=True, encoding="utf-8", errors="replace")
     cnt_after_b = len([p for p in cdir.iterdir() if p.is_file()])
     no_cross_cwd = (rB1.returncode == 0 and cnt_after_b == cnt_before_b + 1)
 
@@ -558,7 +566,7 @@ def run_t05(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
     (pA / "src/init.hex").write_text("DE\nAD\n", encoding="utf-8")
     rA4 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                           "--cache-dir", str(cdir), "src/main.v", "-o", "a4.json"],
-                         cwd=pA, capture_output=True, text=True)
+                         cwd=pA, capture_output=True, text=True, encoding="utf-8", errors="replace")
     cnt_after_edit = len([p for p in cdir.iterdir() if p.is_file()])
     dep_edit_invalidated = (rA4.returncode == 0 and cnt_after_edit == cnt_after_b + 1)
 
@@ -574,16 +582,16 @@ def run_t05(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
         rl1 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                               "--yosys", "--yosys-path", yosys_exe, "--yosys-cache-dir", str(cl2),
                               "--require-complete-analysis", "src/main.v", "-o", str(o1)],
-                             cwd=pl2, capture_output=True, text=True)
+                             cwd=pl2, capture_output=True, text=True, encoding="utf-8", errors="replace")
         rl2 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                               "--yosys", "--yosys-path", yosys_exe, "--yosys-cache-dir", str(cl2),
                               "--require-complete-analysis", "src/main.v", "-o", str(o2)],
-                             cwd=pl2, capture_output=True, text=True)
+                             cwd=pl2, capture_output=True, text=True, encoding="utf-8", errors="replace")
         (pl2 / "init.hex").write_text("FE\nED\n", encoding="utf-8")
         rl3 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                               "--yosys", "--yosys-path", yosys_exe, "--yosys-cache-dir", str(cl2),
                               "--require-complete-analysis", "src/main.v", "-o", str(o3)],
-                             cwd=pl2, capture_output=True, text=True)
+                             cwd=pl2, capture_output=True, text=True, encoding="utf-8", errors="replace")
         j1 = json.loads(o1.read_text(encoding="utf-8"))
         j2 = json.loads(o2.read_text(encoding="utf-8"))
         j3 = json.loads(o3.read_text(encoding="utf-8"))
@@ -662,7 +670,7 @@ def run_t08_bench(new_cli: pathlib.Path, cmp_cli: pathlib.Path | None, rust_mode
             if use_cache:
                 cmd_w += ["--cache-dir", str(cdir)]
             cmd_w += [cli_input_for(tag), "-o", str(out_w)]
-            rw = subprocess.run(cmd_w, cwd=proj, capture_output=True, text=True)
+            rw = subprocess.run(cmd_w, cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
             assert rw.returncode == 0, f"T08 warmup {name} {tag} failed rc={rw.returncode}: {rw.stderr}"
             if out_w.exists():
                 out_w.unlink()

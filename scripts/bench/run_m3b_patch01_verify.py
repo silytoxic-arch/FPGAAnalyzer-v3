@@ -150,7 +150,7 @@ def run_timed(cmd: list[str], cwd: pathlib.Path) -> dict:
             "stderr": err_b.decode("utf-8", errors="replace"),
         }
     else:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         wall_ms = (time.perf_counter() - t0) * 1000.0
         return {
             "rc": r.returncode,
@@ -164,7 +164,7 @@ def measure_child_peak_rss_kb(cmd: list[str], cwd: pathlib.Path) -> tuple[int, f
     """Measure exact per-child wall_ms and peak RSS in KiB using /usr/bin/time -l on macOS."""
     if platform.system() == "Darwin":
         t0 = time.perf_counter()
-        r = subprocess.run(["/usr/bin/time", "-l", *cmd], cwd=cwd, capture_output=True, text=True)
+        r = subprocess.run(["/usr/bin/time", "-l", *cmd], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         wall_ms = (time.perf_counter() - t0) * 1000.0
         rss_bytes = None
         for line in r.stderr.splitlines():
@@ -193,7 +193,7 @@ def run_t01(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
                 str(new_cli), "--standard", "GJB10157-2021", "--format", "json",
                 "--fail-on", "none", "--require-complete-analysis", ".", "-o", "init.hex",
             ]
-            r = subprocess.run(cmd, cwd=proj, capture_output=True, text=True)
+            r = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
             after = snapshot_dir(proj)
             changed = [k for k in set(before) | set(after) if before.get(k) != after.get(k)]
             trig = classify_rejection(r.stderr)
@@ -226,7 +226,7 @@ def run_t03(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
         nonlocal all_ok
         before = snapshot_dir(proj)
         cmd = [str(new_cli), *args]
-        r = subprocess.run(cmd, cwd=proj, capture_output=True, text=True)
+        r = subprocess.run(cmd, cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         after = snapshot_dir(proj)
         changed = [k for k in set(before) | set(after) if before.get(k) != after.get(k)]
         trig = classify_rejection(r.stderr)
@@ -348,7 +348,7 @@ def run_t04(new_cli: pathlib.Path, yosys_exe: str, work: pathlib.Path) -> dict:
             "--fail-on", "none", "--yosys", "--yosys-path", yosys_exe, "--no-yosys-cache",
             "--require-complete-analysis", ".", "-o", str(safe_miss),
         ]
-        r_miss = subprocess.run(cmd_miss, cwd=proj, capture_output=True, text=True)
+        r_miss = subprocess.run(cmd_miss, cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         miss_json = json.loads(safe_miss.read_text(encoding="utf-8")) if safe_miss.exists() else {}
         yb_miss = miss_json.get("yosysBackend", {})
         miss_status_msg = json.dumps(yb_miss, ensure_ascii=False)
@@ -367,7 +367,7 @@ def run_t04(new_cli: pathlib.Path, yosys_exe: str, work: pathlib.Path) -> dict:
             "--fail-on", "none", "--yosys", "--yosys-path", yosys_exe, "--no-yosys-cache",
             "--require-complete-analysis", ".", "-o", str(safe_rest),
         ]
-        r_rest = subprocess.run(cmd_rest, cwd=proj, capture_output=True, text=True)
+        r_rest = subprocess.run(cmd_rest, cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         rest_json = json.loads(safe_rest.read_text(encoding="utf-8")) if safe_rest.exists() else {}
         yb_rest = rest_json.get("yosysBackend", {})
         rest_ok = (
@@ -384,7 +384,7 @@ def run_t04(new_cli: pathlib.Path, yosys_exe: str, work: pathlib.Path) -> dict:
             "--fail-on", "none", "--yosys", "--yosys-path", yosys_exe, "--no-yosys-cache",
             "--require-complete-analysis", ".", "-o", "init.hex",
         ]
-        r_conf = subprocess.run(cmd_conf, cwd=proj, capture_output=True, text=True)
+        r_conf = subprocess.run(cmd_conf, cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace")
         after_c = snapshot_dir(proj)
         changed_c = [k for k in set(before_c) | set(after_c) if before_c.get(k) != after_c.get(k)]
         trig_c = classify_rejection(r_conf.stderr)
@@ -445,19 +445,19 @@ def run_t05_cli(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
     # 1. Direct init.hex
     r_dir = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", ".", "-o", "init.hex"],
-        cwd=proj, capture_output=True, text=True,
+        cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     # 2. Hardlink alias
     r_hl = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", ".", "-o", "hard_alias.hex"],
-        cwd=proj, capture_output=True, text=True,
+        cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     # 3. Symlink alias
     r_sl = None
     if made_slink:
         r_sl = subprocess.run(
             [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", ".", "-o", "sym_alias.hex"],
-            cwd=proj, capture_output=True, text=True,
+            cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
     # 4. Multi-target with ONLY last item conflicting
     r_multi = subprocess.run(
@@ -468,7 +468,7 @@ def run_t05_cli(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
             "--write-baseline", "multi_out3.json",
             "--export-ruleset", "init.hex",
         ],
-        cwd=proj, capture_output=True, text=True,
+        cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     # 5. Static cache warmup rerun on 256-last
     cdir = work / "t05/static_cache"
@@ -476,18 +476,18 @@ def run_t05_cli(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
     r_warm = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--cache-dir", str(cdir), ".", "-o", str(safe_warm)],
-        cwd=proj, capture_output=True, text=True,
+        cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     r_after_warm = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--cache-dir", str(cdir), ".", "-o", "init.hex"],
-        cwd=proj, capture_output=True, text=True,
+        cwd=proj, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
 
     after = snapshot_dir(proj)
     changed = [k for k in set(before) | set(after) if before.get(k) != after.get(k)]
     no_partials = not any((proj / fn).exists() for fn in ("multi_out1.json", "multi_out2.xml", "multi_out3.json"))
-    slink_ok = (not made_slink) or (r_sl is not None and r_sl.returncode == 2 and slink.is_symlink() and os.readlink(slink) == str(proj / "init.hex"))
+    slink_ok = (not made_slink) or (r_sl is not None and r_sl.returncode == 2 and slink.is_symlink() and os.readlink(slink).removeprefix("\\\\?\\") == str(proj / "init.hex") and os.path.samefile(slink.resolve(), proj / "init.hex"))
     passed = (
         r_dir.returncode == 2
         and r_hl.returncode == 2
@@ -530,7 +530,7 @@ def run_t06(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
     r_cold = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--cache-dir", str(c_valid), ".", "-o", "out_cold.json"],
-        cwd=p_valid, capture_output=True, text=True,
+        cwd=p_valid, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     cache_files_1 = sorted([p.name for p in c_valid.iterdir() if p.is_file()]) if c_valid.exists() else []
     cache_magic = (c_valid / cache_files_1[0]).read_text(encoding="utf-8", errors="ignore").splitlines()[0] if cache_files_1 else ""
@@ -540,7 +540,7 @@ def run_t06(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
     r_hot = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--cache-dir", str(c_valid), ".", "-o", "out_hot.json"],
-        cwd=p_valid, capture_output=True, text=True,
+        cwd=p_valid, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     hot_payload = (p_valid / "out_hot.json").read_text(encoding="utf-8")
     hot_hit_byte_identical = (r_hot.returncode == 0 and hot_payload == cold_payload)
@@ -550,7 +550,7 @@ def run_t06(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
     r_hot_block = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--cache-dir", str(c_valid), ".", "-o", "defs.vh"],
-        cwd=p_valid, capture_output=True, text=True,
+        cwd=p_valid, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     defs_intact = (r_hot_block.returncode == 2 and sha256_file(p_valid / "defs.vh") == defs_sha_before)
 
@@ -559,7 +559,7 @@ def run_t06(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
     r_after_mod = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--cache-dir", str(c_valid), ".", "-o", "out_mod.json"],
-        cwd=p_valid, capture_output=True, text=True,
+        cwd=p_valid, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     cache_files_2 = sorted([p.name for p in c_valid.iterdir() if p.is_file()]) if c_valid.exists() else []
     dep_invalidation_ok = (r_after_mod.returncode == 0 and len(cache_files_2) == 2)
@@ -583,7 +583,7 @@ def run_t06(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
         r_old_seed = subprocess.run(
             [str(old_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
              "--cache-dir", str(c_stale), ".", "-o", str(work / "t06/old_seed_out.json")],
-            cwd=p_stale, capture_output=True, text=True,
+            cwd=p_stale, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         old_entries = {p.name: sha256_file(p) for p in sorted(c_stale.iterdir()) if p.is_file()} if c_stale.exists() else {}
         old_seed_text = (work / "t06/old_seed_out.json").read_text(encoding="utf-8") if (work / "t06/old_seed_out.json").exists() else ""
@@ -592,12 +592,12 @@ def run_t06(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
         r_new_stdout = subprocess.run(
             [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
              "--cache-dir", str(c_stale), "."],
-            cwd=p_stale, capture_output=True, text=True,
+            cwd=p_stale, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         r_new_conflict = subprocess.run(
             [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
              "--cache-dir", str(c_stale), ".", "-o", "init.hex"],
-            cwd=p_stale, capture_output=True, text=True,
+            cwd=p_stale, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         post_entries = {p.name: sha256_file(p) for p in sorted(c_stale.iterdir()) if p.is_file()} if c_stale.exists() else {}
         # Verify: 1) old cache file untouched (not deleted!), 2) NO new untrusted entry written,
@@ -635,13 +635,13 @@ def run_t06(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
             [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
              "--yosys", "--yosys-path", yosys_exe, "--yosys-cache-dir", str(c_l2),
              "--require-complete-analysis", ".", "-o", str(out_l2_cold)],
-            cwd=p_l2, capture_output=True, text=True,
+            cwd=p_l2, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         r_l2_h = subprocess.run(
             [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
              "--yosys", "--yosys-path", yosys_exe, "--yosys-cache-dir", str(c_l2),
              "--require-complete-analysis", ".", "-o", str(out_l2_hot)],
-            cwd=p_l2, capture_output=True, text=True,
+            cwd=p_l2, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         j_cold = json.loads(out_l2_cold.read_text(encoding="utf-8"))
         j_hot = json.loads(out_l2_hot.read_text(encoding="utf-8"))
@@ -654,7 +654,7 @@ def run_t06(new_cli: pathlib.Path, old_cli: pathlib.Path | None, yosys_exe: str,
             [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
              "--yosys", "--yosys-path", yosys_exe, "--yosys-cache-dir", str(c_l2_256),
              "--require-complete-analysis", ".", "-o", str(out_l2_256)],
-            cwd=p_l2_256, capture_output=True, text=True,
+            cwd=p_l2_256, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         j_256 = json.loads(out_l2_256.read_text(encoding="utf-8"))
         l2_ok = (
@@ -700,12 +700,12 @@ def run_t07(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
     (p_norm / "top.v").write_text("module top(input wire a, output wire y);\n  assign y = a;\nendmodule\n", encoding="utf-8")
     r1 = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", ".", "-o", "result.json"],
-        cwd=p_norm, capture_output=True, text=True,
+        cwd=p_norm, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     j1 = json.loads((p_norm / "result.json").read_text(encoding="utf-8"))
     r2 = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", ".", "-o", "result.json"],
-        cwd=p_norm, capture_output=True, text=True,
+        cwd=p_norm, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     j2 = json.loads((p_norm / "result.json").read_text(encoding="utf-8"))
     # Modify HDL to add an explicit latch (real business change!)
@@ -719,7 +719,7 @@ def run_t07(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
     )
     r3 = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", ".", "-o", "result.json"],
-        cwd=p_norm, capture_output=True, text=True,
+        cwd=p_norm, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     j3 = json.loads((p_norm / "result.json").read_text(encoding="utf-8"))
     v1 = j1.get("summary", {}).get("violations", -1)
@@ -734,19 +734,19 @@ def run_t07(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
     r_rej = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--require-complete-analysis", ".", "-o", "init.hex"],
-        cwd=p_over, capture_output=True, text=True,
+        cwd=p_over, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     r_stdout = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--require-complete-analysis", "."],
-        cwd=p_over, capture_output=True, text=True,
+        cwd=p_over, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     j_stdout = json.loads(r_stdout.stdout) if r_stdout.returncode == 0 else {}
     safe_new = work / "t07/over_safe_report.json"
     r_safe = subprocess.run(
         [str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
          "--require-complete-analysis", ".", "-o", str(safe_new)],
-        cwd=p_over, capture_output=True, text=True,
+        cwd=p_over, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     j_safe = json.loads(safe_new.read_text(encoding="utf-8")) if safe_new.exists() else {}
     over_ok = (
@@ -844,7 +844,7 @@ def run_paired_benchmarks(new_cli: pathlib.Path, old_cli: pathlib.Path, rounds: 
         r0 = subprocess.run(
             [str(cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
              "--cache-dir", str(cdir), ".", "-o", str(work / f"bench/warm_{cdir.name}.json")],
-            cwd=p_hit, capture_output=True, text=True,
+            cwd=p_hit, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         assert r0.returncode == 0
     old_h, new_h, old_hr, new_hr, hsamples = [], [], [], [], []
