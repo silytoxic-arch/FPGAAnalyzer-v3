@@ -251,6 +251,10 @@ int main() {
         const bool hasSl = !ec;
         ec.clear();
         fs::create_directories(proj / "src/deep");
+        const fs::path srcLink = proj / "link_src";
+        fs::create_directory_symlink(proj / "src", srcLink, ec);
+        const bool hasSrcLink = !ec;
+        ec.clear();
         const fs::path dirLink = proj / "link_deep";
         fs::create_directory_symlink(proj / "src/deep", dirLink, ec);
         const bool hasDirLink = !ec;
@@ -267,13 +271,26 @@ int main() {
             check(r.rc == 2 && readFile(proj / "src/init.hex") == "01\n02\n" && fs::is_symlink(sl),
                   "T04 symlink alias to src/init.hex refused");
         }
+        if (hasSrcLink) {
+            // Works under BOTH POSIX and Win32 semantics: link_src/init.hex and link_src/deep/../init.hex -> src/init.hex!
+            const auto r1 = runCliInDir(proj, {"--standard", "GJB10157-2021", "--format", "json",
+                                               "--fail-on", "none", "src/main.v", "-o", "link_src/init.hex"});
+            const auto r2 = runCliInDir(proj, {"--standard", "GJB10157-2021", "--format", "json",
+                                               "--fail-on", "none", "src/main.v", "-o", "link_src/deep/../init.hex"});
+            check(r1.rc == 2 && r2.rc == 2 && readFile(proj / "src/init.hex") == "01\n02\n",
+                  "T04 dir symlink + .. alias (link_src/deep/../init.hex -> src/init.hex) refused");
+        }
+#ifndef _WIN32
         if (hasDirLink) {
-            // link_deep/../init.hex resolves in OS kernel to src/init.hex!
+            // POSIX kernel follows link_deep -> src/deep BEFORE evaluating `..` -> resolves to src/init.hex!
             const auto r = runCliInDir(proj, {"--standard", "GJB10157-2021", "--format", "json",
                                               "--fail-on", "none", "src/main.v", "-o", "link_deep/../init.hex"});
             check(r.rc == 2 && readFile(proj / "src/init.hex") == "01\n02\n",
-                  "T04 symlink+.. alias (link_deep/../init.hex -> src/init.hex) refused");
+                  "T04 POSIX symlink+.. alias (link_deep/../init.hex -> src/init.hex) refused");
         }
+#else
+        (void)hasDirLink;
+#endif
         // Different directory same basename (`other_dir/init.hex`) is NOT falsely merged by basename!
         const auto rDiffDir = runCliInDir(proj, {"--standard", "GJB10157-2021", "--format", "json",
                                                  "--fail-on", "none", "src/main.v", "-o", "other_dir/init.hex"});

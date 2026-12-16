@@ -403,30 +403,53 @@ def run_t04(new_cli: pathlib.Path, work: pathlib.Path) -> dict:
         checks["symlink"] = {"created": False, "reason": str(e)}
 
     # Directory symlink / Windows Junction + `..`
-    junc = proj / "link_deep"
+    # - On Windows, Win32 collapses `..` lexically before NTFS reparse points, so a Junction
+    #   `junc_src -> src` tested via `junc_src/init.hex` and `junc_src/deep/../init.hex` genuinely
+    #   resolves to `src/init.hex` under Win32+NTFS semantics!
+    # - On POSIX, kernel evaluates symlink before `..`, so BOTH `link_src/deep/../init.hex` AND
+    #   `link_deep/../init.hex` (where `link_deep -> src/deep`) resolve to `src/init.hex`!
+    junc = proj / "junc_src"
     junc_created = False
     junc_kind = "none"
     if IS_WIN:
-        rj = subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(proj / "src/deep")],
+        rj = subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(proj / "src")],
                             capture_output=True, text=True)
         junc_created = (rj.returncode == 0 and junc.exists())
         junc_kind = "windows_junction"
     else:
         try:
-            os.symlink(proj / "src/deep", junc, target_is_directory=True)
+            os.symlink(proj / "src", junc, target_is_directory=True)
             junc_created = True
             junc_kind = "posix_dir_symlink"
         except OSError:
             junc_created = False
     if junc_created:
-        r = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                            "src/main.v", "-o", "link_deep/../init.hex"], cwd=proj, capture_output=True, text=True)
-        ok = (r.returncode == 2 and sha256_file(proj / "src/init.hex") == init_sha)
+        r1 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
+                             "src/main.v", "-o", "junc_src/init.hex"], cwd=proj, capture_output=True, text=True)
+        r2 = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
+                             "src/main.v", "-o", "junc_src/deep/../init.hex"], cwd=proj, capture_output=True, text=True)
+        ok = (r1.returncode == 2 and r2.returncode == 2 and sha256_file(proj / "src/init.hex") == init_sha)
         if not ok:
             all_ok = False
-        checks["dir_link_dotdot"] = {"created": True, "kind": junc_kind, "passed": ok, "rc": r.returncode}
+        checks["dir_link_dotdot"] = {
+            "created": True, "kind": junc_kind, "passed": ok,
+            "direct_rc": r1.returncode, "dotdot_rc": r2.returncode,
+        }
     else:
         checks["dir_link_dotdot"] = {"created": False, "kind": junc_kind}
+
+    if not IS_WIN:
+        pdeep = proj / "link_deep"
+        try:
+            os.symlink(proj / "src/deep", pdeep, target_is_directory=True)
+            rd = subprocess.run([str(new_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
+                                 "src/main.v", "-o", "link_deep/../init.hex"], cwd=proj, capture_output=True, text=True)
+            okd = (rd.returncode == 2 and sha256_file(proj / "src/init.hex") == init_sha)
+            if not okd:
+                all_ok = False
+            checks["posix_link_deep_dotdot"] = {"created": True, "passed": okd, "rc": rd.returncode}
+        except OSError as e:
+            checks["posix_link_deep_dotdot"] = {"created": False, "error": str(e)}
 
     # Case-insensitive alias check (macOS APFS & Windows NTFS are typically case-insensitive)
     case_probe = proj / "SRC/INIT.HEX"
