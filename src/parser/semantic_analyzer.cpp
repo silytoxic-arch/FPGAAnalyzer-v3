@@ -3251,10 +3251,13 @@ void appendVerilogBitwiseWidthIssues(
     const std::vector<ProcessRange>& processes, std::size_t body, std::size_t limit,
     const std::map<std::string, SignalState>& signals,
     std::vector<SemanticIssue>& issues, const std::string& unitName) {
-    const auto assignmentBefore = [&](std::size_t bitwise) {
+    // C-CL05: Find the statement's assignment operator (if any) preceding `bitwise` so
+    // non-blocking `q <= a & b` is never confused with relational `a <= b & c`.
+    const auto statementAssignOpBefore = [&](std::size_t bitwise) -> std::optional<std::size_t> {
         std::size_t statementBegin = body;
         for (std::size_t cursor = bitwise; cursor > body; --cursor) {
-            if (tokens[cursor - 1].text == ";") {
+            const auto& prev = tokens[cursor - 1].text;
+            if (prev == ";" || prev == "begin" || prev == "end" || prev == "else") {
                 statementBegin = cursor;
                 break;
             }
@@ -3264,16 +3267,25 @@ void appendVerilogBitwiseWidthIssues(
             ++statementEnd;
         }
         bool continuous = false;
-        for (std::size_t token = statementBegin; token < bitwise; ++token) {
-            if (tokenIs(tokens[token], "assign")) continuous = true;
-            if (!identifier(tokens[token])) continue;
+        for (std::size_t tok = statementBegin; tok < bitwise; ++tok) {
+            if (tokenIs(tokens[tok], "assign")) continuous = true;
+            if (!identifier(tokens[tok])) continue;
             const auto op = continuous
-                ? assignmentOperator(tokens, token, statementEnd)
-                : verilogAssignmentOperator(
-                      tokens, token, statementBegin, statementEnd);
-            if (op && *op < bitwise) return true;
+                ? assignmentOperator(tokens, tok, statementEnd)
+                : verilogAssignmentOperator(tokens, tok, statementBegin, statementEnd);
+            if (op && *op < bitwise) return op;
         }
-        return false;
+        return std::nullopt;
+    };
+    const auto isHigherPrecBinaryThanBitwise = [](std::string_view s) {
+        return s == "<" || s == "<=" || s == ">" || s == ">=" ||
+               s == "==" || s == "!=" || s == "===" || s == "!==" ||
+               s == "<<" || s == ">>" || s == "<<<" || s == ">>>" ||
+               s == "+" || s == "-" || s == "*" || s == "/" || s == "%" || s == "**";
+    };
+    const auto isUnaryPrefixOp = [](std::string_view s) {
+        return s == "!" || s == "~" || s == "&" || s == "|" || s == "^" ||
+               s == "~&" || s == "~|" || s == "~^" || s == "^~";
     };
     const auto matchingOpen = [&](std::size_t close, std::string_view left,
                                   std::string_view right) -> std::optional<std::size_t> {
@@ -3285,33 +3297,43 @@ void appendVerilogBitwiseWidthIssues(
         }
         return std::nullopt;
     };
-    const auto leftRange = [&](std::size_t op)
-        -> std::optional<std::pair<std::size_t, std::size_t>> {
-        if (op <= body) return std::nullopt;
+    const auto leftAtomStart = [&](std::size_t op, std::size_t floorBound)
+        -> std::optional<std::size_t> {
+        if (op <= floorBound) return std::nullopt;
         const auto last = op - 1;
         if (tokens[last].text == "]") {
             const auto open = matchingOpen(last, "[", "]");
-            if (!open || *open == body || !identifier(tokens[*open - 1])) return std::nullopt;
-            return std::pair{*open - 1, op};
+            if (!open || *open <= floorBound || !identifier(tokens[*open - 1])) return std::nullopt;
+            std::size_t start = *open - 1;
+            while (start > floorBound && tokens[start - 1].text == "]") {
+                const auto prevOpen = matchingOpen(start - 1, "[", "]");
+                if (!prevOpen || *prevOpen <= floorBound) break;
+                start = *prevOpen;
+                if (start > floorBound && identifier(tokens[start - 1])) --start;
+                else break;
+            }
+            return start;
         }
         if (tokens[last].text == ")" || tokens[last].text == "}") {
             const auto open = tokens[last].text == ")"
                 ? matchingOpen(last, "(", ")") : matchingOpen(last, "{", "}");
-            if (!open) return std::nullopt;
-            return std::pair{*open, op};
+            if (!open || *open < floorBound) return std::nullopt;
+            return *open;
         }
         if (!identifier(tokens[last]) && tokens[last].kind != HdlTokenKind::Number)
             return std::nullopt;
-        return std::pair{last, op};
+        return last;
     };
-    const auto rightRange = [&](std::size_t begin)
-        -> std::optional<std::pair<std::size_t, std::size_t>> {
+    const auto rightAtomEnd = [&](std::size_t begin)
+        -> std::optional<std::size_t> {
+        if (begin >= limit) return std::nullopt;
+        while (begin < limit && isUnaryPrefixOp(tokens[begin].text)) ++begin;
         if (begin >= limit) return std::nullopt;
         if (tokens[begin].text == "(" || tokens[begin].text == "{") {
             const auto after = skipBalanced(tokens, begin, limit,
                 tokens[begin].text, tokens[begin].text == "(" ? ")" : "}");
             if (!after) return std::nullopt;
-            return std::pair{begin, *after};
+            return *after;
         }
         if (!identifier(tokens[begin]) && tokens[begin].kind != HdlTokenKind::Number)
             return std::nullopt;
@@ -3320,6 +3342,58 @@ void appendVerilogBitwiseWidthIssues(
             const auto after = skipBalanced(tokens, end, limit, "[", "]");
             if (!after) return std::nullopt;
             end = *after;
+        }
+        return end;
+    };
+    const auto leftRange = [&](std::size_t op, std::optional<std::size_t> assignOp)
+        -> std::optional<std::pair<std::size_t, std::size_t>> {
+        const std::size_t floorBound = assignOp ? (*assignOp + 1) : body;
+        auto startOpt = leftAtomStart(op, floorBound);
+        if (!startOpt) return std::nullopt;
+        std::size_t start = *startOpt;
+        // Include any leading unary prefix operators (`!x`, `~x`, `|x`) and expand
+        // leftward across higher-precedence binary operators (`<`, `<=`, `==`, `+`, ...).
+        for (;;) {
+            while (start > floorBound && isUnaryPrefixOp(tokens[start - 1].text)) {
+                const bool precededByOperand = (start >= floorBound + 2) &&
+                    (identifier(tokens[start - 2]) ||
+                     tokens[start - 2].kind == HdlTokenKind::Number ||
+                     tokens[start - 2].text == ")" ||
+                     tokens[start - 2].text == "]" ||
+                     tokens[start - 2].text == "}");
+                if (precededByOperand) break;
+                --start;
+            }
+            if (start <= floorBound) break;
+            const auto& prevOp = tokens[start - 1].text;
+            if (!isHigherPrecBinaryThanBitwise(prevOp)) break;
+            // Handle split multi-token operators (`**`, `<<`, `<<<`, `>>`, `>>>`)
+            std::size_t opIdx = start - 1;
+            if (prevOp == "*" && opIdx > floorBound && tokens[opIdx - 1].text == "*") --opIdx;
+            else if (prevOp == "<") { while (opIdx > floorBound && tokens[opIdx - 1].text == "<") --opIdx; }
+            else if (prevOp == ">") { while (opIdx > floorBound && tokens[opIdx - 1].text == ">") --opIdx; }
+            const auto prevAtom = leftAtomStart(opIdx, floorBound);
+            if (!prevAtom) break;
+            start = *prevAtom;
+        }
+        return std::pair{start, op};
+    };
+    const auto rightRange = [&](std::size_t begin)
+        -> std::optional<std::pair<std::size_t, std::size_t>> {
+        auto endOpt = rightAtomEnd(begin);
+        if (!endOpt) return std::nullopt;
+        std::size_t end = *endOpt;
+        // Expand rightward across higher-precedence binary operators (`<`, `<=`, `==`, `+`, ...).
+        while (end < limit) {
+            const auto& nextOp = tokens[end].text;
+            if (!isHigherPrecBinaryThanBitwise(nextOp)) break;
+            std::size_t nextStart = end + 1;
+            if (nextOp == "*" && nextStart < limit && tokens[nextStart].text == "*") ++nextStart;
+            else if (nextOp == "<") { while (nextStart < limit && tokens[nextStart].text == "<") ++nextStart; }
+            else if (nextOp == ">") { while (nextStart < limit && tokens[nextStart].text == ">") ++nextStart; }
+            const auto nextAtom = rightAtomEnd(nextStart);
+            if (!nextAtom) break;
+            end = *nextAtom;
         }
         return std::pair{begin, end};
     };
@@ -3343,14 +3417,59 @@ void appendVerilogBitwiseWidthIssues(
             [&](const auto& process) {
                 return token >= process.begin && token < process.end;
             });
-        if (!inProcess && !assignmentBefore(token)) continue;
-        const auto leftTokens = leftRange(token);
+        const auto assignOp = statementAssignOpBefore(token);
+        if (!inProcess && !assignOp) continue;
+        const auto leftTokens = leftRange(token, assignOp);
         const auto rightTokens = rightRange(operatorEnd);
         if (!leftTokens || !rightTokens) continue;
-        const auto left = verilogNativeFlagZeroExpressionShape(
-            tokens, leftTokens->first, leftTokens->second, signals);
-        const auto right = verilogNativeFlagZeroExpressionShape(
-            tokens, rightTokens->first, rightTokens->second, signals);
+        const auto bitwiseOperandShape = [&](std::size_t obegin, std::size_t oend)
+                -> std::optional<CaseSelectorShape> {
+            std::size_t f = obegin, l = oend;
+            while (f < l && tokens[f].text == "(") {
+                const auto after = skipBalanced(tokens, f, l, "(", ")");
+                if (!after || *after != l) break;
+                ++f;
+                --l;
+            }
+            if (f >= l) return std::nullopt;
+            // C-CL05: Per IEEE 1364 precedence, top-level logical/equality/relational
+            // expressions and unary logical/reduction operators evaluate to 1-bit scalars.
+            int p = 0, b = 0, br = 0;
+            for (std::size_t k = f; k < l; ++k) {
+                const auto& txt = tokens[k].text;
+                if (txt == "(") ++p;
+                else if (txt == ")") --p;
+                else if (txt == "[") ++b;
+                else if (txt == "]") --b;
+                else if (txt == "{") ++br;
+                else if (txt == "}") --br;
+                else if (p == 0 && b == 0 && br == 0 && k > f && k + 1 < l) {
+                    const bool isShiftLt = (txt == "<") &&
+                        ((k + 1 < l && tokens[k + 1].text == "<") || (k > f && tokens[k - 1].text == "<"));
+                    const bool isShiftGt = (txt == ">") &&
+                        ((k + 1 < l && tokens[k + 1].text == ">") || (k > f && tokens[k - 1].text == ">"));
+                    if (isShiftLt || isShiftGt) continue;
+                    if (txt == "||" || txt == "&&" ||
+                        txt == "==" || txt == "!=" || txt == "===" || txt == "!==" ||
+                        txt == "<" || txt == "<=" || txt == ">" || txt == ">=") {
+                        return CaseSelectorShape{1, expressionText(tokens, obegin, oend)};
+                    }
+                }
+            }
+            if (f + 1 < l && (tokens[f].text == "!" || tokens[f].text == "&" || tokens[f].text == "|" ||
+                              tokens[f].text == "^" || tokens[f].text == "~&" || tokens[f].text == "~|" ||
+                              tokens[f].text == "~^" || tokens[f].text == "^~")) {
+                return CaseSelectorShape{1, expressionText(tokens, obegin, oend)};
+            }
+            if (f + 1 < l && tokens[f].text == "~") {
+                if (auto inner = verilogNativeFlagZeroExpressionShape(tokens, f + 1, l, signals)) {
+                    return CaseSelectorShape{inner->width, expressionText(tokens, obegin, oend)};
+                }
+            }
+            return verilogNativeFlagZeroExpressionShape(tokens, obegin, oend, signals);
+        };
+        const auto left = bitwiseOperandShape(leftTokens->first, leftTokens->second);
+        const auto right = bitwiseOperandShape(rightTokens->first, rightTokens->second);
         if (!left || !right || left->width == right->width) continue;
         issues.push_back({"RTL-BITWISE-WIDTH-MISMATCH",
             "Bitwise operands have different widths: " + left->display + " is " +

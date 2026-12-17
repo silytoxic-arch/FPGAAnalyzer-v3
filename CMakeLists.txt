@@ -6,12 +6,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(FPGA_ANALYZER_BUILD_GUI "Build the Qt desktop application" ON)
 option(FPGA_ENABLE_RUST "Build and link the Rust static analysis kernel (fpga_ffi)" ON)
+option(FPGA_ENABLE_TEST_FFI_PANIC_INJECTION "Test-only Rust FFI panic injection (MUST remain OFF for formal Release builds)" OFF)
+option(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK "Test-only CLI cache-hit secondary-check integration hook (MUST remain OFF for formal Release builds)" OFF)
+option(FPGA_BUILD_BENCHMARKS "Build optional M0 benchmark and spy test targets (excluded from release packages)" OFF)
 include(CTest)
 include(GNUInstallDirs)
 
 add_library(fpga_build_options INTERFACE)
 target_compile_definitions(fpga_build_options INTERFACE
     FPGA_ANALYZER_VERSION="${PROJECT_VERSION}"
+    $<$<BOOL:${FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK}>:FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK=1>
     $<$<PLATFORM_ID:Windows>:NOMINMAX>
     $<$<CXX_COMPILER_ID:MSVC>:_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR>)
 target_compile_options(fpga_build_options INTERFACE
@@ -28,6 +32,7 @@ add_library(fpga_core STATIC
     src/analysis/analyzer.cpp
     src/analysis/auto_fixer.cpp
     src/analysis/baseline.cpp
+    src/analysis/completeness.cpp
     src/analysis/line_statistics.cpp
     src/analysis/software_metrics.cpp
     src/analysis/report_diff.cpp
@@ -44,7 +49,9 @@ add_library(fpga_core STATIC
     src/analysis/waiver_store.cpp
     src/analysis/yosys_backend.cpp
     src/core/application_info.cpp
+    src/core/mini_json.cpp
     src/core/project.cpp
+    src/core/safe_file_io.cpp
     src/database/design_database.cpp
     src/parser/design_parser.cpp
     src/parser/preprocessor.cpp
@@ -64,6 +71,8 @@ target_link_libraries(fpga_core PRIVATE fpga_build_options Threads::Threads)
 if(NOT WIN32)
     find_package(Iconv REQUIRED)
     target_link_libraries(fpga_core PRIVATE Iconv::Iconv)
+else()
+    target_link_libraries(fpga_core PUBLIC advapi32)
 endif()
 
 if(FPGA_ENABLE_RUST)
@@ -83,12 +92,17 @@ if(FPGA_ENABLE_RUST)
         "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.lock"
         "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/*.toml"
         "${CMAKE_CURRENT_SOURCE_DIR}/rust/crates/*.rs")
+    set(FPGA_RUST_EXTRA_FEATURES "")
+    if(FPGA_ENABLE_TEST_FFI_PANIC_INJECTION)
+        set(FPGA_RUST_EXTRA_FEATURES --features test-panic-injection)
+    endif()
     add_custom_command(
         OUTPUT "${FPGA_RUST_LIB_PATH}"
         COMMAND "${CARGO_EXECUTABLE}" build --release --locked
                 --manifest-path "${FPGA_RUST_MANIFEST}"
                 --target-dir "${FPGA_RUST_TARGET_DIR}"
                 --package fpga_ffi
+                ${FPGA_RUST_EXTRA_FEATURES}
         DEPENDS ${FPGA_RUST_SOURCES}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
         COMMENT "Building Rust static analysis kernel (fpga_ffi --release)"
@@ -109,8 +123,16 @@ if(FPGA_ENABLE_RUST)
                 --target-dir "${FPGA_RUST_TARGET_DIR}")
 endif()
 
+add_library(fpga_test_hooks_prod STATIC src/core/test_fault_hooks_prod.cpp)
+target_include_directories(fpga_test_hooks_prod PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(fpga_test_hooks_prod PRIVATE fpga_build_options)
+
+add_library(fpga_test_hooks_test STATIC src/core/test_fault_hooks_test.cpp)
+target_include_directories(fpga_test_hooks_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(fpga_test_hooks_test PRIVATE fpga_build_options)
+
 add_executable(fpga_analyzer_cli src/cli/main.cpp src/cli/command_line.cpp)
-target_link_libraries(fpga_analyzer_cli PRIVATE fpga_core fpga_build_options
+target_link_libraries(fpga_analyzer_cli PRIVATE fpga_core fpga_test_hooks_prod fpga_build_options
     $<$<PLATFORM_ID:Windows>:shell32>)
 if(WIN32)
     target_sources(fpga_analyzer_cli PRIVATE
@@ -129,7 +151,7 @@ if(FPGA_ANALYZER_BUILD_GUI)
     add_library(fpga_branding OBJECT ${FPGA_BRANDING_RESOURCES})
     target_link_libraries(fpga_branding PRIVATE Qt6::Core)
     add_executable(fpga_analyzer WIN32 MACOSX_BUNDLE src/gui/main.cpp $<TARGET_OBJECTS:fpga_branding>)
-    target_link_libraries(fpga_analyzer PRIVATE fpga_gui fpga_build_options)
+    target_link_libraries(fpga_analyzer PRIVATE fpga_gui fpga_test_hooks_prod fpga_build_options)
     if(WIN32)
         target_sources(fpga_analyzer PRIVATE
             assets/windows/fpga_analyzer.rc

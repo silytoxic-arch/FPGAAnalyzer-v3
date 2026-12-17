@@ -271,10 +271,17 @@ std::optional<FixedVerilogModuleWidthModel> fixedVerilogModuleWidthModel(
         i = finish;
     }
     const auto declaredWidth = [&](std::size_t at) -> std::optional<std::size_t> {
+        int parenDepth = 0;
         for (auto cursor = at; cursor > begin + 1;) {
             --cursor;
-            if (tokens[cursor].text == ";") break;
             const auto& word = tokens[cursor].text;
+            if (word == ")") { ++parenDepth; continue; }
+            if (word == "(") {
+                if (parenDepth > 0) { --parenDepth; continue; }
+                break; // Do not cross the module port-list '(' into #(parameter ...)
+            }
+            if (parenDepth > 0) continue;
+            if (word == ";") break;
             if (word != "input" && word != "output" && word != "inout" &&
                 word != "wire" && word != "reg" && word != "logic" && word != "tri") continue;
             // A name in an initializer is not a declaration name.
@@ -352,7 +359,20 @@ std::optional<FixedVerilogModuleWidthModel> fixedVerilogModuleWidthModel(
                 model.signalWidths[name] = std::nullopt;
             }
             if (next < finish && tokens[next].text == "=") {
-                while (nameAt < finish && tokens[nameAt].text != ",") ++nameAt;
+                // C-CL05: Track balanced (), [], {} when skipping a net/reg initializer so
+                // commas inside concatenations like `{1'b0, exception_i[3:0]}` are never
+                // mistaken for a new variable declaration in the same statement.
+                int initParens = 0, initBrackets = 0, initBraces = 0;
+                for (nameAt = next + 1; nameAt < finish; ++nameAt) {
+                    const auto& tok = tokens[nameAt].text;
+                    if (tok == "(") ++initParens;
+                    else if (tok == ")" && initParens > 0) --initParens;
+                    else if (tok == "[") ++initBrackets;
+                    else if (tok == "]" && initBrackets > 0) --initBrackets;
+                    else if (tok == "{") ++initBraces;
+                    else if (tok == "}" && initBraces > 0) --initBraces;
+                    else if (tok == "," && initParens == 0 && initBrackets == 0 && initBraces == 0) break;
+                }
             }
         }
         i = finish;
@@ -2004,15 +2024,15 @@ void checkNativeVerilogCaseItemWidths(AnalysisResult& result,
                             if (label < at) {
                                 const auto itemWidth = fixedBoundedExpressionWidth(
                                     *model, label, at, false);
-                                if (itemWidth && (!selectorWidth ||
-                                    *itemWidth != *selectorWidth)) {
-                                    const auto selectorText = selectorWidth
-                                        ? std::to_string(*selectorWidth) + " 位"
-                                        : std::string("未知宽度（原生值 -1）");
+                                // C-CL05: Never treat an unknown selector width (!selectorWidth)
+                                // as a proven width-mismatch error; report only when both selector
+                                // and item widths are statically known and provably unequal.
+                                if (itemWidth && selectorWidth &&
+                                    *itemWidth != *selectorWidth) {
                                     emit(result, "GJB10157.9.2.3", source,
                                          tokens[label].line, tokens[label].column,
                                          "case 选择项为 " + std::to_string(*itemWidth) +
-                                             " 位，选择器为" + selectorText);
+                                             " 位，选择器为 " + std::to_string(*selectorWidth) + " 位");
                                 }
                             }
                             label = at + 1;
@@ -2033,11 +2053,13 @@ void checkNativeVerilogCaseItemWidths(AnalysisResult& result,
 struct ExpandedProjectInputs {
     struct Root {
         parser::FrontendSourceView view;
-        std::vector<parser::HdlToken> tokens;
-        std::vector<parser::DesignUnitInfo> units;
+        std::shared_ptr<const std::vector<parser::HdlToken>> tokensPtr;
+        std::shared_ptr<const std::vector<parser::DesignUnitInfo>> unitsPtr;
         Root(const core::SourceFile& source,const parser::FrontendPreprocessorResult& frame)
-            :view(source,frame),tokens(standardTokens(view.input())),
-             units(parser::parseDesignUnits(view.input())) {}
+            :view(source,frame),tokensPtr(standardTokensView(view.input())),
+             unitsPtr(parser::parseDesignUnitsView(view.input())) {}
+        const std::vector<parser::HdlToken>& tokens() const { return *tokensPtr; }
+        const std::vector<parser::DesignUnitInfo>& units() const { return *unitsPtr; }
     };
     struct Binding { const Root* root;const parser::DesignUnitInfo* unit; };
     std::vector<Root> roots;
@@ -2056,7 +2078,7 @@ struct ExpandedProjectInputs {
             }
             roots.emplace_back(source,*found->second);
         }
-        for(const auto& root:roots)for(const auto& unit:root.units)
+        for(const auto& root:roots)for(const auto& unit:root.units())
             if(unit.kind==parser::DesignUnitKind::VerilogModule)
                 owners[unit.name].push_back({&root,&unit});
     }
@@ -2078,7 +2100,7 @@ void checkNativeVerilogPortConnectionWidths(AnalysisResult& result,
         const auto binding=project.unique(name);
         if(!binding)continue;
         const auto model=fixedVerilogModuleWidthModel(*binding->unit,
-            binding->root->view.input(),binding->root->tokens);
+            binding->root->view.input(),binding->root->tokens());
         if(model)models.emplace(name,*model);
     }
     for(const auto& [name,owners]:project.owners) {
@@ -2143,7 +2165,7 @@ void checkNativeVerilogInoutToUnidirectionalPorts(
         const auto binding=project.unique(name);
         if(!binding)continue;
         const auto& parent=*binding->unit;
-        const auto& tokens=binding->root->tokens;
+        const auto& tokens=binding->root->tokens();
         const auto actualNameAt = [&](const core::SourceLocation& location)
             -> std::optional<std::string> {
             if (location.file.empty()) return std::nullopt;
@@ -2222,22 +2244,24 @@ void checkNativeVerilogParameterReuse(AnalysisResult& result,
     };
     std::map<std::string,std::size_t> ownerCounts;
     for(const auto& root:project.roots) {
-        for(std::size_t at=0;at+1<root.tokens.size();++at) {
-            if(root.tokens[at].text!="module")continue;
+        const auto& toks = root.tokens();
+        for(std::size_t at=0;at+1<toks.size();++at) {
+            if(toks[at].text!="module")continue;
             auto name=at+1;
-            if(root.tokens[name].text=="automatic"||root.tokens[name].text=="static")++name;
-            if(name<root.tokens.size()&&root.tokens[name].kind==parser::HdlTokenKind::Identifier)
-                ++ownerCounts[bareModule(root.tokens[name].text)];
+            if(toks[name].text=="automatic"||toks[name].text=="static")++name;
+            if(name<toks.size()&&toks[name].kind==parser::HdlTokenKind::Identifier)
+                ++ownerCounts[bareModule(toks[name].text)];
         }
     }
     std::vector<Candidate> candidates;
     std::set<std::string> unresolvedNames;
     for(const auto& root:project.roots) {
+        const auto& toks = root.tokens();
         for(const auto& declaration:
-            VerilogNamingDeclarations(root.view.input(),root.tokens,true).collect()) {
+            VerilogNamingDeclarations(root.view.input(),toks,true).collect()) {
             if(declaration.subject!=VerilogNamingSubject::Parameter||
                declaration.normalizedName.empty()||declaration.moduleName.empty())continue;
-            const auto& token=root.tokens[declaration.tokenIndex];
+            const auto& token=toks[declaration.tokenIndex];
             candidates.push_back({&root,token.line,declaration.normalizedName,declaration.moduleName});
             // Unresolved ownership taints this name, without suppressing
             // independent parameter names in unambiguous modules.

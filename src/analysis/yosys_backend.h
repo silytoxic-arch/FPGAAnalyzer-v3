@@ -15,6 +15,7 @@ namespace fpga::analysis {
 struct YosysBackendReport {
     bool available{false};
     bool executed{false};
+    bool skipped{false};
     bool cacheHit{false};
     std::string executablePath;
     std::string statusMessage;
@@ -28,7 +29,53 @@ struct YosysBackendReport {
     double netlistMs{0.0};
     double cleanupMs{0.0};
     std::size_t jsonBytes{0};
+    std::string netlistSource{"none"};
+    bool processSpawned{false};
+    std::string parseStatus{"not_run"};
+    std::string analysisStatus{"not_run"};
+    bool timedOut{false};
+    bool cancelled{false};
+    bool srcIdentityUnverified{false};
+    std::vector<std::string> unverifiedSrcPaths;
+    std::string failureCode;
+    // M3-B-R01 / M3-B-R-F01: All resolved dependencies (headers, ROM/init files) from fresh synthesis
+    // (including Yosys -E deps.d on both Rust ON & OFF) or L2 cache hit.
+    std::vector<std::filesystem::path> resolvedDependencies;
+    bool depFileEvidenceComplete{false};
+    YosysCacheTelemetry cacheTelemetry;
 };
+
+struct ParamEnvTraversalStats {
+    std::size_t budget{0};
+    std::size_t statesProcessed{0};
+    std::size_t statesPending{0};
+    std::size_t statesEnqueued{0};
+    std::size_t statesDeduplicated{0};
+    std::size_t statesPrunedIrrelevant{0};
+    bool limitExceeded{false};
+    std::string stopReason{"not_needed"}; // "not_needed" | "completed" | "budget_exhausted_with_pending"
+};
+
+struct VerilogDependencyDiscovery {
+    std::vector<std::filesystem::path> dependencies;
+    bool incomplete{false};
+    std::string incompleteReason;
+    bool sawReadmem{false};
+    ParamEnvTraversalStats paramEnvStats;
+};
+
+// Macro- and conditional-aware dependency discovery (direct/nested/macro `include + $readmemh/$readmemb)
+// preserving symlink+`..` kernel semantics. Available in both Rust ON and Rust OFF builds.
+// When `alsoDiscoverSourceDirResources` is true, relative `$readmemh`/`$readmemb` paths are checked
+// against BOTH `cwd` (invocation directory) AND the real anchored parent directory of source files
+// within a single pass — without EVER re-anchoring source files or `-I` directories.
+[[nodiscard]] VerilogDependencyDiscovery discoverVerilogDependencies(
+    const std::vector<std::filesystem::path>& verilogFiles,
+    const std::vector<std::filesystem::path>& includeDirs,
+    const std::vector<std::string>& defines,
+    const std::filesystem::path& cwd = {},
+    std::size_t maxParamEnvStates = 256,
+    bool alsoDiscoverSourceDirResources = false);
 
 // Locate a native `yosys` or `yowasp-yosys` executable (optional user hint checked first).
 [[nodiscard]] std::optional<std::filesystem::path>

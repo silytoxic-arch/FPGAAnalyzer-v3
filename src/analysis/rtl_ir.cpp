@@ -828,7 +828,8 @@ void parseVerilogUnit(UnitIr& unit, const TokenIndex& idx,
                             bool isReg, bool isWire, bool isSigned,
                             std::optional<std::pair<std::int64_t, std::int64_t>> range,
                             std::optional<std::pair<std::int64_t, std::int64_t>> arrRange,
-                            const parser::HdlToken& nameTok) {
+                            const parser::HdlToken& nameTok,
+                            bool hasUnpackedArrayDim = false) {
         auto& sig = unit.signals[name];
         if (sig.name.empty()) {
             sig.name = name;
@@ -849,10 +850,12 @@ void parseVerilogUnit(UnitIr& unit, const TokenIndex& idx,
         } else if (!sig.width) {
             sig.width = 1;
         }
-        if (arrRange) {
+        if (arrRange || hasUnpackedArrayDim) {
             sig.isArray = true;
-            sig.arrayLow = std::min(arrRange->first, arrRange->second);
-            sig.arrayHigh = std::max(arrRange->first, arrRange->second);
+            if (arrRange) {
+                sig.arrayLow = std::min(arrRange->first, arrRange->second);
+                sig.arrayHigh = std::max(arrRange->first, arrRange->second);
+            }
         }
     };
 
@@ -954,12 +957,17 @@ void parseVerilogUnit(UnitIr& unit, const TokenIndex& idx,
                 if (tokens[j].kind == parser::HdlTokenKind::Identifier && !isVerilogKeyword(tw)) {
                     const auto nameIdx = j;
                     std::optional<std::pair<std::int64_t, std::int64_t>> arrRange;
+                    bool hasUnpackedArrayDim = false;
                     ++j;
                     if (j < end && tokens[j].text == "[") {
+                        hasUnpackedArrayDim = true;
                         arrRange = parsePackedRange(j, end);
                         j = (idx.closeDelim[j] < end) ? idx.closeDelim[j] + 1 : skipBalanced(tokens, j, end);
+                        while (j < end && tokens[j].text == "[") {
+                            j = (idx.closeDelim[j] < end) ? idx.closeDelim[j] + 1 : skipBalanced(tokens, j, end);
+                        }
                     }
-                    registerDecl(tw, isPort, dir, isReg, isWire, isSigned, range, arrRange, tokens[nameIdx]);
+                    registerDecl(tw, isPort, dir, isReg, isWire, isSigned, range, arrRange, tokens[nameIdx], hasUnpackedArrayDim);
                     // Skip inline initializer `= expr`
                     if (j < end && tokens[j].text == "=") {
                         ++j;
@@ -2469,34 +2477,74 @@ ExprSummary analyzeExpr(const UnitIr& unit, std::size_t begin, std::size_t end) 
             out.referencedKeys.push_back(sigIt->second.key);
             return out;
         }
-        // Single bit-select or slice: sig[i] or sig[msb:lsb] or sig[base +: W]
+        // Single or multi-dimension bit-select / slice / unpacked array indexing:
+        //   packed:   vec[i] -> 1 bit, vec[msb:lsb] -> |msb-lsb|+1, vec[base +: W] -> W
+        //   unpacked: arr[i] -> element width (sig.width),
+        //             arr[i][bit] -> 1 bit, arr[i][msb:lsb] -> |msb-lsb|+1, arr[i][base +: W] -> W
         if (begin + 3 < end && tokens[begin + 1].text == "[" && tokens[end - 1].text == "]") {
-            const std::size_t closeB = skipBalanced(tokens, begin + 1, end);
-            if (closeB == end) {
+            std::vector<std::pair<std::size_t, std::size_t>> dims;
+            std::size_t cur = begin + 1;
+            bool validChain = true;
+            while (cur < end) {
+                if (tokens[cur].text != "[") { validChain = false; break; }
+                const std::size_t closeB = skipBalanced(tokens, cur, end);
+                if (closeB <= cur + 2 || closeB > end) { validChain = false; break; }
+                dims.emplace_back(cur, closeB); // [cur, closeB) where tokens[closeB-1] == "]"
+                cur = closeB;
+            }
+            if (validChain && cur == end && !dims.empty()) {
                 out.hasBitSelectOrSlice = true;
                 if (sigIt != unit.signals.end()) out.referencedKeys.push_back(sigIt->second.key);
-                std::size_t colon = end;
-                bool indexedPart = false;
-                int p = 0;
-                for (std::size_t k = begin + 2; k + 1 < end; ++k) {
-                    if (tokens[k].text == "(") ++p;
-                    else if (tokens[k].text == ")" && p > 0) --p;
-                    else if (p == 0 && (tokens[k].text == "+:" || tokens[k].text == "-:")) {
-                        colon = k; indexedPart = true; break;
-                    } else if (p == 0 && tokens[k].text == ":") {
-                        colon = k; break;
+                const bool isUnpackedArr = (sigIt != unit.signals.end() && sigIt->second.isArray);
+                auto analyzePackedBracket = [&](std::size_t bOpen, std::size_t bCloseEnd) -> std::optional<std::size_t> {
+                    std::size_t colon = bCloseEnd;
+                    bool indexedPart = false;
+                    int p = 0;
+                    for (std::size_t k = bOpen + 1; k + 1 < bCloseEnd; ++k) {
+                        if (tokens[k].text == "(") ++p;
+                        else if (tokens[k].text == ")" && p > 0) --p;
+                        else if (p == 0 && (tokens[k].text == "+:" || tokens[k].text == "-:")) {
+                            colon = k; indexedPart = true; break;
+                        } else if (p == 0 && tokens[k].text == ":") {
+                            colon = k; break;
+                        }
                     }
-                }
-                if (colon == end) {
-                    out.width = 1;
-                } else if (indexedPart) {
-                    if (auto w = evaluateConstExpr(tokens, colon + 1, end - 1, unit.constants, false)) {
-                        if (*w > 0) out.width = static_cast<std::size_t>(*w);
+                    if (colon == bCloseEnd) {
+                        return std::size_t{1};
                     }
-                } else {
-                    auto l = evaluateConstExpr(tokens, begin + 2, colon, unit.constants, false);
-                    auto r = evaluateConstExpr(tokens, colon + 1, end - 1, unit.constants, false);
-                    if (l && r) out.width = static_cast<std::size_t>(std::abs(*l - *r) + 1);
+                    if (indexedPart) {
+                        if (auto w = evaluateConstExpr(tokens, colon + 1, bCloseEnd - 1, unit.constants, false)) {
+                            if (*w > 0) return static_cast<std::size_t>(*w);
+                        }
+                        return std::nullopt;
+                    }
+                    auto l = evaluateConstExpr(tokens, bOpen + 1, colon, unit.constants, false);
+                    auto r = evaluateConstExpr(tokens, colon + 1, bCloseEnd - 1, unit.constants, false);
+                    if (l && r) return static_cast<std::size_t>(std::abs(*l - *r) + 1);
+                    return std::nullopt;
+                };
+                if (isUnpackedArr) {
+                    if (dims.size() == 1) {
+                        // Single index into unpacked array: check if it's a single element or a slice
+                        bool hasColon = false;
+                        int p = 0;
+                        for (std::size_t k = dims[0].first + 1; k + 1 < dims[0].second; ++k) {
+                            if (tokens[k].text == "(") ++p;
+                            else if (tokens[k].text == ")" && p > 0) --p;
+                            else if (p == 0 && (tokens[k].text == ":" || tokens[k].text == "+:" || tokens[k].text == "-:")) {
+                                hasColon = true; break;
+                            }
+                        }
+                        if (!hasColon) {
+                            out.width = sigIt->second.width;
+                            out.isSigned = sigIt->second.isSigned;
+                        }
+                    } else if (dims.size() == 2) {
+                        // Unpacked element followed by packed bit-select/part-select: arr[i][bit] / arr[i][hi:lo]
+                        out.width = analyzePackedBracket(dims[1].first, dims[1].second);
+                    }
+                } else if (dims.size() == 1) {
+                    out.width = analyzePackedBracket(dims[0].first, dims[0].second);
                 }
                 return out;
             }

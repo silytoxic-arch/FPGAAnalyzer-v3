@@ -7,7 +7,14 @@ edition.workspace = true
 name = "fpga_ffi"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = []
+test-panic-injection = []
+
 [dependencies]
 fpga_bits = { path = "../fpga_bits" }
 fpga_json = { path = "../fpga_json" }
 fpga_engine = { path = "../fpga_engine" }
+fpga_cache = { path = "../fpga_cache" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

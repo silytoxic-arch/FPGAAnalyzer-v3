@@ -154,7 +154,21 @@ void writeProblemDescriptions(const analysis::AnalysisResult& result,std::span<c
         const auto standard=v.ruleId.starts_with("GJB10157.")?"GJB-10157":"GJB-9765";
         auto& group=groups[{standard,id[0]=='R'?'0':'1',chapter,item}];group.clause=v.ruleId;group.files[v.file.lexically_normal()].insert(v.line);
     }
-    std::string body="<w:tbl><w:tblPr><w:tblW w:w=\"9026\" w:type=\"dxa\"/><w:tblBorders>";
+    std::string body;
+    // M3-B05: Display completeness status & warning prominently on page 1 of DOCX!
+    if (!result.completeness.complete || !result.completeness.eligibleForProjectGate) {
+        const auto stName = analysis::completenessStatusName(result.completeness.status);
+        body += paragraph(
+            "【分析完整性警示】当前报告基于非完整或受限范围分析结果（status=" +
+            std::string(stName) + "，scope=" + result.completeness.scope +
+            "），不可作为最终质量放行依据。",
+            true, false, true);
+        for (const auto& r : result.completeness.reasons) {
+            body += paragraph("  - [" + r.stage + "/" + r.code + "] " + r.affectedScope + "：" + r.detail);
+        }
+        body += paragraph("");
+    }
+    body += "<w:tbl><w:tblPr><w:tblW w:w=\"9026\" w:type=\"dxa\"/><w:tblBorders>";
     for(auto edge:{"top","left","bottom","right","insideH","insideV"})body+="<w:"+std::string(edge)+" w:val=\"single\" w:sz=\"6\" w:color=\"000000\"/>";
     body+="</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:top w:w=\"120\" w:type=\"dxa\"/><w:left w:w=\"160\" w:type=\"dxa\"/><w:bottom w:w=\"120\" w:type=\"dxa\"/><w:right w:w=\"160\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w=\"9026\"/></w:tblGrid><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"9026\" w:type=\"dxa\"/></w:tcPr><w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r>"+unifiedRunPr()+"<w:t>问题描述</w:t></w:r></w:p></w:tc></w:tr>";
     for(const auto& [key,group]:groups) {

@@ -2719,8 +2719,8 @@ int main() {
     check(count(analyzeVerilog(
               "module probe(output reg q); "
               "always @* case(f()) 3'b001:q=1; default:q=0; endcase endmodule\n"),
-              "GJB10157.9.2.3") == 1,
-          "known case item warns when the native selector width remains minus one");
+              "GJB10157.9.2.3") == 0,
+          "C-CL05: unknown case selector width is not emitted as a proven width mismatch error");
     check(count(analyzeVerilog(
               "module probe(input [2:0] sel, output reg q); "
               "always @* case(sel) f():q=1; default:q=0; endcase endmodule\n"),
@@ -10580,8 +10580,8 @@ int main() {
             return item.ruleId == "GJB10157.5.2.10" &&
                    item.severity == expectedPublicSeverity(item, analysis::Severity::Error) &&
                    item.line == 2 && item.column == 1 &&
-                   item.message == "禁止顶层的输入管脚dead_signal悬空";
-        }), "R-2-10 preserves native severity, declaration line, no-column mapping and exact diagnostic");
+                   item.message == "内部信号 dead_signal 被驱动但无负载（悬空/未使用）";
+        }), "C-CL05: R-2-10 distinguishes internal unloaded signal from top-level input port");
     }
 
     result = analyze(

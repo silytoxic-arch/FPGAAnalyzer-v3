@@ -23,9 +23,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Rust toolchain
+      - name: Pin and verify Rust toolchain (1.88.0)
         shell: pwsh
         run: |
+          rustup toolchain install 1.88.0 --profile minimal --no-self-update
+          rustup default 1.88.0
           rustc --version
           cargo --version
 
@@ -38,6 +40,49 @@ jobs:
           target: 'desktop'
           arch: 'win64_msvc2022_64'
           cache: true
+
+      - name: Download and verify pinned Windows Yosys (OSS CAD Suite 2026-12-14)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "2026-12-14"
+          $ArchiveName = "oss-cad-suite-windows-x64-20261214.tgz"
+          $ExpectedSha256 = "e74a05aefd41193e52de77e0ffa2c5ddb99a3460b6f92727e6a836943a0b3dfb"
+          $Url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/$Tag/$ArchiveName"
+          $YosysRoot = Join-Path $env:RUNNER_TEMP "m3c_yosys_20261214"
+          New-Item -ItemType Directory -Force -Path $YosysRoot | Out-Null
+          $ArchivePath = Join-Path $YosysRoot $ArchiveName
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $ArchivePath $Url
+          $ActualSha = (Get-FileHash -Algorithm SHA256 $ArchivePath).Hash.ToLowerInvariant()
+          if ($ActualSha -ne $ExpectedSha256) {
+            throw "Windows Yosys archive SHA-256 mismatch: expected=$ExpectedSha256 actual=$ActualSha"
+          }
+          tar.exe -xzf $ArchivePath -C $YosysRoot
+          $SuiteDir = Join-Path $YosysRoot "oss-cad-suite"
+          $YosysBinDir = Join-Path $SuiteDir "bin"
+          $YosysLibDir = Join-Path $SuiteDir "lib"
+          $YosysExe = Join-Path $YosysLibDir "yosys.exe"
+          if (-not (Test-Path $YosysExe)) {
+            $YosysExe = Join-Path $YosysBinDir "yosys.exe"
+          }
+          if (-not (Test-Path $YosysExe)) {
+            throw "Extracted yosys.exe not found under $SuiteDir"
+          }
+          $ExtraPathDirs = @($YosysBinDir, $YosysLibDir) | Where-Object { Test-Path $_ }
+          $env:PATH = (($ExtraPathDirs -join ";") + ";" + $env:PATH)
+          $TclLib = Get-ChildItem -Path $YosysLibDir -Directory -Filter "tcl*" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($TclLib) {
+            $env:TCL_LIBRARY = $TclLib.FullName
+            "TCL_LIBRARY=$($TclLib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          & $YosysExe -V
+          if ($LASTEXITCODE -ne 0) { throw "yosys.exe -V failed" }
+          foreach ($d in $ExtraPathDirs) {
+            "$d" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          "FPGA_TEST_YOSYS_PATH=$YosysExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FPGA_BUNDLE_YOSYS_SUITE_DIR=$SuiteDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "QT_QPA_PLATFORM=offscreen" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build, Test, Verify and Package Windows x64
         shell: pwsh

@@ -29,6 +29,9 @@ struct BaselineLoadResult {
 std::size_t applyBaseline(AnalysisResult& result,
                           const std::vector<BaselineEntry>& entries);
 
+[[nodiscard]] std::string serializeBaseline(const AnalysisResult& result,
+                                            const std::filesystem::path& path);
+
 [[nodiscard]] bool writeBaseline(const AnalysisResult& result,
                                  const std::filesystem::path& path,
                                  std::string& error);

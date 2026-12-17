@@ -182,6 +182,14 @@ struct RtlilNetname {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct RtlilPort {
+    #[serde(default)]
+    direction: String,
+    #[serde(default)]
+    bits: Vec<BitRef>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct RtlilCell {
     #[serde(rename = "type", default)]
     cell_type: String,
@@ -199,6 +207,8 @@ struct RtlilCell {
 struct RtlilModule {
     #[serde(default)]
     attributes: HashMap<String, ParamVal>,
+    #[serde(default)]
+    ports: HashMap<String, RtlilPort>,
     #[serde(default)]
     netnames: BTreeMap<String, RtlilNetname>,
     #[serde(default)]
@@ -318,8 +328,370 @@ fn is_arith_cell(t: &str) -> bool {
     matches!(t, "$add" | "$sub" | "$mul" | "$div" | "$mod")
 }
 #[inline]
+fn is_non_synth_meta_cell(t: &str) -> bool {
+    matches!(
+        t,
+        "$scopeinfo"
+            | "$print"
+            | "$check"
+            | "$assert"
+            | "$assume"
+            | "$cover"
+            | "$live"
+            | "$fair"
+            | "$initstate"
+            | "$anyconst"
+            | "$anyseq"
+            | "$allconst"
+            | "$allseq"
+            | "$specify2"
+            | "$specify3"
+            | "$specrule"
+    )
+}
+#[inline]
 fn is_mem_cell(t: &str) -> bool {
     matches!(t, "$memrd" | "$memwr" | "$memrd_v2" | "$memwr_v2")
+}
+
+/// Bit-level combinational dependency summary for an elaborated submodule:
+/// compact flat list of `((out_port_name, out_bit_idx), Vec<(in_port_name, in_bit_idx)>)`
+/// that can reach each output bit purely through combinational paths (stopping at all
+/// sequential boundaries `$dff`/`$adff`/`$sdff`/`$dlatch`/`$mem*` and blackboxes).
+type ModuleCombSummary = Vec<((String, usize), Vec<(String, usize)>)>;
+
+fn is_module_blackbox(module: &RtlilModule) -> bool {
+    module
+        .attributes
+        .get("blackbox")
+        .and_then(ParamVal::as_rtlil_int)
+        .is_some_and(|v| v != 0)
+}
+
+fn add_cell_comb_edges(
+    cell: &RtlilCell,
+    modules: &BTreeMap<String, RtlilModule>,
+    summary_cache: &mut HashMap<String, ModuleCombSummary>,
+    in_progress: &mut HashSet<String>,
+    comb_adj: &mut HashMap<i64, Vec<i64>>,
+    next_virtual_node: &mut i64,
+    in_bits: &mut Vec<i64>,
+    out_bits: &mut Vec<i64>,
+) {
+    let cell_type = cell.cell_type.as_str();
+    if cell_type.is_empty() || cell.connections.is_empty() {
+        return;
+    }
+    // 1. Hierarchical submodule instance defined in the netlist (including `$paramod\...`!)
+    if let Some(child_mod) = modules.get(cell_type) {
+        if is_module_blackbox(child_mod) {
+            return;
+        }
+        ensure_module_comb_summary(cell_type, modules, summary_cache, in_progress);
+        if let Some(summary) = summary_cache.get(cell_type) {
+            for ((out_port, out_idx), in_deps) in summary {
+                let Some(p_out_bits) = cell.connections.get(out_port) else {
+                    continue;
+                };
+                let Some(p_out_bit) = p_out_bits.get(*out_idx).and_then(|b| b.as_id()) else {
+                    continue;
+                };
+                let entry = comb_adj.entry(p_out_bit).or_default();
+                for (in_port, in_idx) in in_deps {
+                    if let Some(p_in_bits) = cell.connections.get(in_port) {
+                        if let Some(p_in_bit) = p_in_bits.get(*in_idx).and_then(|b| b.as_id()) {
+                            entry.push(p_in_bit);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // 2. Built-in Yosys `$` combinational primitive (never unknown/blackbox cells)
+    if !cell_type.starts_with('$') || is_seq_boundary_cell(cell_type) || is_non_synth_meta_cell(cell_type) {
+        return;
+    }
+    in_bits.clear();
+    out_bits.clear();
+    for (pname, bits) in &cell.connections {
+        let is_out = match cell.port_directions.get(pname) {
+            Some(dir) => dir == "output",
+            None => pname == "Y" || pname == "Q",
+        };
+        for b in bits {
+            if let Some(id) = b.as_id() {
+                if is_out {
+                    out_bits.push(id);
+                } else {
+                    in_bits.push(id);
+                }
+            }
+        }
+    }
+    if out_bits.is_empty() || in_bits.is_empty() {
+        return;
+    }
+    if out_bits.len() == 1 {
+        comb_adj
+            .entry(out_bits[0])
+            .or_default()
+            .extend_from_slice(in_bits);
+    } else {
+        let cell_node = *next_virtual_node;
+        *next_virtual_node -= 1;
+        for &ob in out_bits.iter() {
+            comb_adj.entry(ob).or_default().push(cell_node);
+        }
+        comb_adj.insert(cell_node, in_bits.clone());
+    }
+}
+
+fn ensure_module_comb_summary(
+    mod_name: &str,
+    modules: &BTreeMap<String, RtlilModule>,
+    summary_cache: &mut HashMap<String, ModuleCombSummary>,
+    in_progress: &mut HashSet<String>,
+) {
+    if summary_cache.contains_key(mod_name) {
+        return;
+    }
+    let Some(module) = modules.get(mod_name) else {
+        return;
+    };
+    if is_module_blackbox(module) || !in_progress.insert(mod_name.to_string()) {
+        return;
+    }
+
+    let mut summary = ModuleCombSummary::new();
+    let mut input_bit_map: HashMap<i64, Vec<(String, usize)>> = HashMap::new();
+    let mut output_port_bits: Vec<(String, usize, i64)> = Vec::new();
+    for (pname, port) in &module.ports {
+        let is_in = port.direction == "input" || port.direction == "inout";
+        let is_out = port.direction == "output" || port.direction == "inout";
+        for (idx, b) in port.bits.iter().enumerate() {
+            if let Some(id) = b.as_id() {
+                if is_in {
+                    input_bit_map.entry(id).or_default().push((pname.clone(), idx));
+                }
+                if is_out {
+                    output_port_bits.push((pname.clone(), idx, id));
+                }
+            }
+        }
+    }
+
+    if !input_bit_map.is_empty() && !output_port_bits.is_empty() {
+        let mut local_adj: HashMap<i64, Vec<i64>> = HashMap::with_capacity(module.cells.len());
+        let mut next_virtual: i64 = -1;
+        let mut in_bits = Vec::with_capacity(64);
+        let mut out_bits = Vec::with_capacity(64);
+        for cell in module.cells.values() {
+            add_cell_comb_edges(
+                cell,
+                modules,
+                summary_cache,
+                in_progress,
+                &mut local_adj,
+                &mut next_virtual,
+                &mut in_bits,
+                &mut out_bits,
+            );
+        }
+
+        if local_adj.is_empty() {
+            // Fast path: pure registered/feedthrough submodule (no combinational cells at all)
+            for (out_port, out_idx, out_bit) in output_port_bits {
+                if let Some(in_list) = input_bit_map.get(&out_bit) {
+                    let mut deps: Vec<(String, usize)> = in_list
+                        .iter()
+                        .filter(|(ip, iidx)| ip != &out_port || *iidx != out_idx)
+                        .cloned()
+                        .collect();
+                    if !deps.is_empty() {
+                        deps.sort();
+                        deps.dedup();
+                        summary.push(((out_port, out_idx), deps));
+                    }
+                }
+            }
+        } else {
+            // Direct feedthrough (`assign out = in`) shares the exact same net bit ID,
+            // and cell-driven combinational paths are discovered by iterative BFS per output bit.
+            let mut visited_epoch: HashMap<i64, u32> = HashMap::with_capacity(local_adj.len().max(16));
+            let mut queue: Vec<i64> = Vec::with_capacity(128);
+            let mut epoch: u32 = 0;
+
+            for (out_port, out_idx, out_bit) in output_port_bits {
+                if !local_adj.contains_key(&out_bit) {
+                    if let Some(in_list) = input_bit_map.get(&out_bit) {
+                        let mut deps: Vec<(String, usize)> = in_list
+                            .iter()
+                            .filter(|(ip, iidx)| ip != &out_port || *iidx != out_idx)
+                            .cloned()
+                            .collect();
+                        if !deps.is_empty() {
+                            deps.sort();
+                            deps.dedup();
+                            summary.push(((out_port, out_idx), deps));
+                        }
+                    }
+                    continue;
+                }
+                epoch = epoch.wrapping_add(1);
+                if epoch == 0 {
+                    visited_epoch.clear();
+                    epoch = 1;
+                }
+                queue.clear();
+                visited_epoch.insert(out_bit, epoch);
+                queue.push(out_bit);
+
+                let mut deps: Vec<(String, usize)> = Vec::new();
+                let mut head = 0usize;
+                while head < queue.len() {
+                    let cur = queue[head];
+                    head += 1;
+                    if let Some(in_list) = input_bit_map.get(&cur) {
+                        for (ip, iidx) in in_list {
+                            if ip != &out_port || *iidx != out_idx {
+                                deps.push((ip.clone(), *iidx));
+                            }
+                        }
+                    }
+                    if let Some(nbrs) = local_adj.get(&cur) {
+                        for &nxt in nbrs {
+                            if visited_epoch.get(&nxt).copied().unwrap_or(0) != epoch {
+                                visited_epoch.insert(nxt, epoch);
+                                queue.push(nxt);
+                            }
+                        }
+                    }
+                }
+                if !deps.is_empty() {
+                    deps.sort();
+                    deps.dedup();
+                    summary.push(((out_port, out_idx), deps));
+                }
+            }
+        }
+    }
+
+    in_progress.remove(mod_name);
+    summary_cache.insert(mod_name.to_string(), summary);
+}
+
+/// Iterative Tarjan's SCC over `comb_adj` using dense `u32` arrays (O(V+E) time, minimal RSS),
+/// returning every cyclic strongly connected component (size > 1, or size == 1 with a self-loop).
+/// Mathematically invariant to edge/key ordering and stack-overflow-proof.
+fn find_combinational_cycle_sccs(comb_adj: &HashMap<i64, Vec<i64>>) -> Vec<Vec<i64>> {
+    let n = comb_adj.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let mut node_ids: Vec<i64> = Vec::with_capacity(n);
+    let mut id_to_idx: HashMap<i64, u32> = HashMap::with_capacity(n);
+    for (&k, _) in comb_adj.iter() {
+        let idx = node_ids.len() as u32;
+        node_ids.push(k);
+        id_to_idx.insert(k, idx);
+    }
+
+    // Build flat CSR adjacency list containing only edges into nodes present in `comb_adj`
+    // (nodes with out-degree 0 cannot participate in any cycle).
+    let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
+    let mut edges: Vec<u32> = Vec::with_capacity(n * 2);
+    offsets.push(0);
+    for &nid in &node_ids {
+        if let Some(nbrs) = comb_adj.get(&nid) {
+            for &w in nbrs {
+                if let Some(&w_idx) = id_to_idx.get(&w) {
+                    edges.push(w_idx);
+                }
+            }
+        }
+        offsets.push(edges.len() as u32);
+    }
+
+    const UNVISITED: u32 = u32::MAX;
+    let mut index_arr: Vec<u32> = vec![UNVISITED; n];
+    let mut lowlink: Vec<u32> = vec![0; n];
+    let mut on_stack: Vec<u8> = vec![0; n];
+    let mut tarjan_stack: Vec<u32> = Vec::with_capacity(n.min(256));
+    let mut call_stack: Vec<(u32, u32)> = Vec::with_capacity(n.min(256));
+    let mut next_index: u32 = 0;
+    let mut cyclic_sccs: Vec<Vec<i64>> = Vec::new();
+
+    for start in 0..(n as u32) {
+        if index_arr[start as usize] != UNVISITED {
+            continue;
+        }
+        index_arr[start as usize] = next_index;
+        lowlink[start as usize] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start as usize] = 1;
+        call_stack.push((start, offsets[start as usize]));
+
+        while let Some((v, edge_pos)) = call_stack.last_mut() {
+            let cur = *v;
+            let pos = *edge_pos;
+            let end = offsets[cur as usize + 1];
+            if pos < end {
+                let w = edges[pos as usize];
+                *edge_pos = pos + 1;
+                if index_arr[w as usize] == UNVISITED {
+                    index_arr[w as usize] = next_index;
+                    lowlink[w as usize] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w as usize] = 1;
+                    call_stack.push((w, offsets[w as usize]));
+                } else if on_stack[w as usize] != 0 {
+                    let w_idx = index_arr[w as usize];
+                    if w_idx < lowlink[cur as usize] {
+                        lowlink[cur as usize] = w_idx;
+                    }
+                }
+            } else {
+                call_stack.pop();
+                let cur_low = lowlink[cur as usize];
+                let cur_idx = index_arr[cur as usize];
+                if let Some(&(parent, _)) = call_stack.last() {
+                    if cur_low < lowlink[parent as usize] {
+                        lowlink[parent as usize] = cur_low;
+                    }
+                }
+                if cur_low == cur_idx {
+                    let mut scc: Vec<i64> = Vec::new();
+                    let mut single_u: u32 = cur;
+                    while let Some(member) = tarjan_stack.pop() {
+                        on_stack[member as usize] = 0;
+                        single_u = member;
+                        scc.push(node_ids[member as usize]);
+                        if member == cur {
+                            break;
+                        }
+                    }
+                    let is_cyclic = if scc.len() > 1 {
+                        true
+                    } else if scc.len() == 1 {
+                        let s = offsets[single_u as usize] as usize;
+                        let e = offsets[single_u as usize + 1] as usize;
+                        edges[s..e].contains(&single_u)
+                    } else {
+                        false
+                    };
+                    if is_cyclic {
+                        cyclic_sccs.push(scc);
+                    }
+                }
+            }
+        }
+    }
+    cyclic_sccs
 }
 
 /// Parses Yosys RTLIL JSON directly into typed Rust structs via `serde_json` and
@@ -348,13 +720,12 @@ pub fn analyze_yosys_rtlil_json(json_bytes: &[u8]) -> YosysNetlistAnalysis {
     out.executed = true;
     let t_netlist = Instant::now();
 
+    let mut summary_cache: HashMap<String, ModuleCombSummary> = HashMap::new();
+    let mut summary_in_progress: HashSet<String> = HashSet::new();
+    let any_dollar_module = modules.keys().any(|k| k.starts_with('$'));
+
     for (mod_name, module) in &modules {
-        let is_blackbox = module
-            .attributes
-            .get("blackbox")
-            .and_then(ParamVal::as_rtlil_int)
-            .is_some_and(|v| v != 0);
-        if is_blackbox {
+        if is_module_blackbox(module) {
             out.blackbox_modules += 1;
             continue;
         }
@@ -583,50 +954,98 @@ pub fn analyze_yosys_rtlil_json(json_bytes: &[u8]) -> YosysNetlistAnalysis {
                 }
             }
 
-            // 5. Collect output drivers & O(O+I) bipartite combinational dependency edges
-            if cell_type.starts_with('$') && !cell.connections.is_empty() {
-                in_bits.clear();
-                out_bits.clear();
-                for (pname, bits) in &cell.connections {
-                    let is_out = match cell.port_directions.get(pname) {
-                        Some(dir) => dir == "output",
-                        None => pname == "Y" || pname == "Q",
-                    };
-                    for b in bits {
-                        if let Some(id) = b.as_id() {
-                            if is_out {
-                                out_bits.push(id);
-                            } else {
-                                in_bits.push(id);
+            // 5. Collect output drivers & hierarchical-aware combinational dependency edges
+            // in a single pass over `cell.connections`.
+            // Parameterized submodules in Yosys JSON have types like `$paramod\foo\...`
+            // which start with `$` — check `modules.get(cell_type)` FIRST whenever the cell
+            // could be a submodule so submodules are NEVER treated as combinational gates!
+            let child_mod_opt = if !cell_type.starts_with('$') || any_dollar_module {
+                modules.get(cell_type)
+            } else {
+                None
+            };
+            let is_submodule_inst = child_mod_opt.is_some();
+            if !cell.connections.is_empty() && (is_submodule_inst || (cell_type.starts_with('$') && !is_non_synth_meta_cell(cell_type))) {
+                if let Some(child_mod) = child_mod_opt {
+                    out_bits.clear();
+                    for (pname, bits) in &cell.connections {
+                        let is_out = match cell.port_directions.get(pname) {
+                            Some(dir) => dir == "output",
+                            None => child_mod
+                                .ports
+                                .get(pname)
+                                .is_some_and(|p| p.direction == "output"),
+                        };
+                        if is_out {
+                            for b in bits {
+                                if let Some(id) = b.as_id() {
+                                    out_bits.push(id);
+                                }
                             }
                         }
                     }
-                }
-                if cell_type != "$tribuf" {
                     for &ob in &out_bits {
-                        bit_drivers
-                            .entry(ob)
-                            .and_modify(|d| d.count += 1)
-                            .or_insert_with(|| DriverAccum {
-                                count: 1,
-                                first_loc: cell_loc.clone(),
-                            });
                         bit_loc.entry(ob).or_insert_with(|| cell_loc.clone());
                     }
-                }
-                if !is_seq_boundary_cell(cell_type) && !out_bits.is_empty() && !in_bits.is_empty() {
-                    if out_bits.len() == 1 {
-                        comb_adj
-                            .entry(out_bits[0])
-                            .or_default()
-                            .extend_from_slice(&in_bits);
-                    } else {
-                        let cell_node = next_virtual_node;
-                        next_virtual_node -= 1;
-                        for &ob in &out_bits {
-                            comb_adj.entry(ob).or_default().push(cell_node);
+                    add_cell_comb_edges(
+                        cell,
+                        &modules,
+                        &mut summary_cache,
+                        &mut summary_in_progress,
+                        &mut comb_adj,
+                        &mut next_virtual_node,
+                        &mut in_bits,
+                        &mut out_bits,
+                    );
+                } else {
+                    let is_comb_prim = !is_seq_boundary_cell(cell_type);
+                    in_bits.clear();
+                    out_bits.clear();
+                    for (pname, bits) in &cell.connections {
+                        let is_out = match cell.port_directions.get(pname) {
+                            Some(dir) => dir == "output",
+                            None => pname == "Y" || pname == "Q",
+                        };
+                        if is_out {
+                            for b in bits {
+                                if let Some(id) = b.as_id() {
+                                    out_bits.push(id);
+                                }
+                            }
+                        } else if is_comb_prim {
+                            for b in bits {
+                                if let Some(id) = b.as_id() {
+                                    in_bits.push(id);
+                                }
+                            }
                         }
-                        comb_adj.insert(cell_node, in_bits.clone());
+                    }
+                    if cell_type != "$tribuf" {
+                        for &ob in &out_bits {
+                            bit_drivers
+                                .entry(ob)
+                                .and_modify(|d| d.count += 1)
+                                .or_insert_with(|| DriverAccum {
+                                    count: 1,
+                                    first_loc: cell_loc.clone(),
+                                });
+                            bit_loc.entry(ob).or_insert_with(|| cell_loc.clone());
+                        }
+                    }
+                    if is_comb_prim && !out_bits.is_empty() && !in_bits.is_empty() {
+                        if out_bits.len() == 1 {
+                            comb_adj
+                                .entry(out_bits[0])
+                                .or_default()
+                                .extend_from_slice(&in_bits);
+                        } else {
+                            let cell_node = next_virtual_node;
+                            next_virtual_node -= 1;
+                            for &ob in &out_bits {
+                                comb_adj.entry(ob).or_default().push(cell_node);
+                            }
+                            comb_adj.insert(cell_node, in_bits.clone());
+                        }
                     }
                 }
             }
@@ -691,61 +1110,53 @@ pub fn analyze_yosys_rtlil_json(json_bytes: &[u8]) -> YosysNetlistAnalysis {
             });
         }
 
-        // 6. Iterative 3-color DFS combinational loop detection (zero recursion stack overflow risk!)
-        let mut color: HashMap<i64, u8> = HashMap::with_capacity(comb_adj.len());
-        let mut stack: Vec<(i64, usize)> = Vec::with_capacity(128);
-
-        let mut start_nodes: Vec<i64> = comb_adj.keys().copied().filter(|&k| k >= 0).collect();
-        start_nodes.sort_unstable();
-
-        'outer: for start in start_nodes {
-            if color.get(&start).copied().unwrap_or(0) != 0 {
-                continue;
-            }
-            color.insert(start, 1);
-            stack.clear();
-            stack.push((start, 0));
-
-            while let Some((node, edge_idx)) = stack.last_mut() {
-                let cur = *node;
-                let idx = *edge_idx;
-                let next_opt = comb_adj.get(&cur).and_then(|adj| adj.get(idx).copied());
-                match next_opt {
-                    Some(nxt) => {
-                        *edge_idx += 1;
-                        let c = color.get(&nxt).copied().unwrap_or(0);
-                        if c == 1 {
-                            let report_bit = if nxt >= 0 { nxt } else { cur };
-                            let sig = bit_to_signal
-                                .get(&report_bit)
-                                .map(|s| (*s).to_string())
-                                .unwrap_or_else(|| format!("net#{}", report_bit));
-                            let loc = bit_loc.get(&report_bit).unwrap_or(&mod_loc);
-                            out.findings.push(NetlistFinding {
-                                gjb_clause_id: "GJB10157.7.2.2",
-                                generic_rule_id: "RTL-COMBINATIONAL-LOOP",
-                                severity: FindingSeverity::Error,
-                                message: format!("细化网表检出纯组合逻辑环路（经过信号 {}）", sig),
-                                description: "组合逻辑输出直接或间接反馈到自身输入端且未经过寄存器打拍，会导致振荡与时序无法收敛。",
-                                recommendation: "在反馈路径中插入同步寄存器打拍以打断组合环路。",
-                                file: loc.file.clone(),
-                                line: loc.line,
-                                column: loc.column,
-                                module_name: mod_name.clone(),
-                                signal_name: sig,
-                            });
-                            break 'outer;
-                        } else if c == 0 {
-                            color.insert(nxt, 1);
-                            stack.push((nxt, 0));
-                        }
-                    }
-                    None => {
-                        color.insert(cur, 2);
-                        stack.pop();
-                    }
+        // 6. Deterministic iterative Tarjan SCC combinational loop detection:
+        // Reports every distinct real cyclic SCC with a canonical witness selected
+        // by `(is_unnamed, Reverse(line), signal_name, file, column)` — selecting the
+        // feedback-closing statement in source order and breaking ties by signal name,
+        // 100% invariant to JSON key ordering, cell insertion order, and internal bit IDs.
+        let cyclic_sccs = find_combinational_cycle_sccs(&comb_adj);
+        let mut loop_witnesses: Vec<(u8, u64, String, String, u64, u64)> = Vec::new();
+        for scc in cyclic_sccs {
+            let mut best: Option<(u8, u64, String, String, u64, u64)> = None;
+            for node in scc {
+                if node < 0 {
+                    continue;
+                }
+                let (unnamed, sig) = match bit_to_signal.get(&node) {
+                    Some(&n) => (0u8, n.to_string()),
+                    None => (1u8, format!("net#{}", node)),
+                };
+                let loc = bit_loc.get(&node).unwrap_or(&mod_loc);
+                let rev_line = u64::MAX - loc.line;
+                let cand = (unnamed, rev_line, sig, loc.file.clone(), loc.line, loc.column);
+                if best.as_ref().is_none_or(|b| cand < *b) {
+                    best = Some(cand);
                 }
             }
+            if let Some(w) = best {
+                loop_witnesses.push(w);
+            }
+        }
+        loop_witnesses.sort_by(|a, b| (&a.2, &a.3, a.4, a.5).cmp(&(&b.2, &b.3, b.4, b.5)));
+        let mut reported_loop_sigs: HashSet<String> = HashSet::new();
+        for (_, _, sig, file, line, column) in loop_witnesses {
+            if !reported_loop_sigs.insert(sig.clone()) {
+                continue;
+            }
+            out.findings.push(NetlistFinding {
+                gjb_clause_id: "GJB10157.7.2.2",
+                generic_rule_id: "RTL-COMBINATIONAL-LOOP",
+                severity: FindingSeverity::Error,
+                message: format!("细化网表检出纯组合逻辑环路（经过信号 {}）", sig),
+                description: "组合逻辑输出直接或间接反馈到自身输入端且未经过寄存器打拍，会导致振荡与时序无法收敛。",
+                recommendation: "在反馈路径中插入同步寄存器打拍以打断组合环路。",
+                file,
+                line,
+                column,
+                module_name: mod_name.clone(),
+                signal_name: sig,
+            });
         }
     }
 
@@ -789,5 +1200,128 @@ mod tests {
         assert!(res.findings.iter().any(|f| f.gjb_clause_id == "GJB10157.7.2.1" && f.file == "rtl/时钟.v"));
         assert!(res.findings.iter().any(|f| f.gjb_clause_id == "GJB10157.9.1.2"));
         assert!(res.findings.iter().any(|f| f.gjb_clause_id == "GJB10157.7.2.2" && f.signal_name == "loop_sig"));
+    }
+
+    #[test]
+    fn deterministic_tarjan_scc_multi_cycle_and_reordered_nodes() {
+        // Two disjoint combinational loops in one module: (z_sig <-> a_sig) and (m_sig <-> b_sig).
+        // Regardless of JSON key order or bit numbering, canonical witnesses must be `a_sig` and `b_sig`.
+        let json_order_1 = br#"{
+            "modules": {
+                "top": {
+                    "attributes": { "src": "multi.v:1.1-30.10" },
+                    "netnames": {
+                        "z_sig": { "bits": [2] },
+                        "a_sig": { "bits": [3] },
+                        "m_sig": { "bits": [4] },
+                        "b_sig": { "bits": [5] }
+                    },
+                    "cells": {
+                        "$not$1": { "type": "$not", "attributes": { "src": "multi.v:10.1" }, "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [2], "Y": [3] } },
+                        "$not$2": { "type": "$not", "attributes": { "src": "multi.v:11.1" }, "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [3], "Y": [2] } },
+                        "$not$3": { "type": "$not", "attributes": { "src": "multi.v:20.1" }, "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [4], "Y": [5] } },
+                        "$not$4": { "type": "$not", "attributes": { "src": "multi.v:21.1" }, "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [5], "Y": [4] } }
+                    }
+                }
+            }
+        }"#;
+        let json_order_2 = br#"{
+            "modules": {
+                "top": {
+                    "attributes": { "src": "multi.v:1.1-30.10" },
+                    "netnames": {
+                        "b_sig": { "bits": [90] },
+                        "m_sig": { "bits": [80] },
+                        "a_sig": { "bits": [70] },
+                        "z_sig": { "bits": [60] }
+                    },
+                    "cells": {
+                        "$not$9": { "type": "$not", "attributes": { "src": "multi.v:21.1" }, "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [90], "Y": [80] } },
+                        "$not$8": { "type": "$not", "attributes": { "src": "multi.v:20.1" }, "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [80], "Y": [90] } },
+                        "$not$7": { "type": "$not", "attributes": { "src": "multi.v:11.1" }, "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [70], "Y": [60] } },
+                        "$not$6": { "type": "$not", "attributes": { "src": "multi.v:10.1" }, "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [60], "Y": [70] } }
+                    }
+                }
+            }
+        }"#;
+        let r1 = analyze_yosys_rtlil_json(json_order_1);
+        let r2 = analyze_yosys_rtlil_json(json_order_2);
+        let loops1: Vec<&str> = r1.findings.iter().filter(|f| f.gjb_clause_id == "GJB10157.7.2.2").map(|f| f.signal_name.as_str()).collect();
+        let loops2: Vec<&str> = r2.findings.iter().filter(|f| f.gjb_clause_id == "GJB10157.7.2.2").map(|f| f.signal_name.as_str()).collect();
+        assert_eq!(loops1, vec!["m_sig", "z_sig"]);
+        assert_eq!(loops2, vec!["m_sig", "z_sig"]);
+    }
+
+    #[test]
+    fn hierarchical_paramod_registered_vs_combinational_and_blackbox() {
+        // 1. Registered `$paramod\fetch\P=1` breaks feedback -> ZERO loops!
+        let json_reg = br#"{
+            "modules": {
+                "$paramod\\fetch\\P=1": {
+                    "ports": {
+                        "clk": { "direction": "input", "bits": [2] },
+                        "next_pc": { "direction": "input", "bits": [3] },
+                        "pc_o": { "direction": "output", "bits": [4] }
+                    },
+                    "cells": {
+                        "$dff$1": { "type": "$dff", "port_directions": { "CLK": "input", "D": "input", "Q": "output" }, "connections": { "CLK": [2], "D": [3], "Q": [4] } }
+                    }
+                },
+                "frontend": {
+                    "netnames": { "pc_w": { "bits": [10] }, "next_pc_w": { "bits": [11] } },
+                    "cells": {
+                        "u_fetch": { "type": "$paramod\\fetch\\P=1", "port_directions": { "clk": "input", "next_pc": "input", "pc_o": "output" }, "connections": { "clk": [9], "next_pc": [11], "pc_o": [10] } },
+                        "$not$npc": { "type": "$not", "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [10], "Y": [11] } }
+                    }
+                }
+            }
+        }"#;
+        let r_reg = analyze_yosys_rtlil_json(json_reg);
+        assert!(r_reg.findings.iter().all(|f| f.gjb_clause_id != "GJB10157.7.2.2"));
+
+        // 2. Pure combinational `$paramod\pass\P=1` feeds through -> MUST detect loop!
+        let json_comb = br#"{
+            "modules": {
+                "$paramod\\pass\\P=1": {
+                    "ports": {
+                        "a": { "direction": "input", "bits": [3] },
+                        "y": { "direction": "output", "bits": [4] }
+                    },
+                    "cells": {
+                        "$not$in": { "type": "$not", "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [3], "Y": [4] } }
+                    }
+                },
+                "top": {
+                    "netnames": { "loop_a": { "bits": [10] }, "loop_b": { "bits": [11] } },
+                    "cells": {
+                        "u_pass": { "type": "$paramod\\pass\\P=1", "port_directions": { "a": "input", "y": "output" }, "connections": { "a": [11], "y": [10] } },
+                        "$not$fb": { "type": "$not", "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [10], "Y": [11] } }
+                    }
+                }
+            }
+        }"#;
+        let r_comb = analyze_yosys_rtlil_json(json_comb);
+        let loops: Vec<&str> = r_comb.findings.iter().filter(|f| f.gjb_clause_id == "GJB10157.7.2.2").map(|f| f.signal_name.as_str()).collect();
+        assert_eq!(loops, vec!["loop_a"]);
+
+        // 3. Blackbox submodule -> ZERO fabricated loops!
+        let json_bb = br#"{
+            "modules": {
+                "ext_ip": {
+                    "attributes": { "blackbox": 1 },
+                    "ports": { "a": { "direction": "input", "bits": [2] }, "y": { "direction": "output", "bits": [3] } },
+                    "cells": {}
+                },
+                "top": {
+                    "netnames": { "w1": { "bits": [10] }, "w2": { "bits": [11] } },
+                    "cells": {
+                        "u_ip": { "type": "ext_ip", "port_directions": { "a": "input", "y": "output" }, "connections": { "a": [11], "y": [10] } },
+                        "$not$fb": { "type": "$not", "port_directions": { "A": "input", "Y": "output" }, "connections": { "A": [10], "Y": [11] } }
+                    }
+                }
+            }
+        }"#;
+        let r_bb = analyze_yosys_rtlil_json(json_bb);
+        assert!(r_bb.findings.iter().all(|f| f.gjb_clause_id != "GJB10157.7.2.2"));
     }
 }
