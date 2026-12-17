@@ -59,7 +59,7 @@ def query_win_descendants(root_pid: int, force_fail: bool = False) -> dict:
     ps = (
         f"$all = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name; "
         f"$byP = @{{}}; foreach ($p in $all) {{ $pp = [int64]$p.ParentProcessId; if (-not $byP.ContainsKey($pp)) {{ $byP[$pp] = @() }}; $byP[$pp] += $p }}; "
-        f"$stack = New-Object System.Collections.Stack; $stack.Push([int64]{root_pid}); $seen = @{{[int64]{root_pid}=$true}}; $out = @(); "
+        f"$stack = New-Object System.Collections.Stack; $stack.Push([int64]{root_pid}); $seen = @{{[int64]{root_pid}=$true; [int64]$PID=$true}}; $out = @(); "
         f"while ($stack.Count -gt 0) {{ $cur = [int64]$stack.Pop(); if ($byP.ContainsKey($cur)) {{ foreach ($ch in $byP[$cur]) {{ $cp = [int64]$ch.ProcessId; if (-not $seen.ContainsKey($cp)) {{ $seen[$cp]=$true; $out += @{{ProcessId=$cp; ParentProcessId=[int64]$ch.ParentProcessId; Name=$ch.Name}}; $stack.Push($cp) }} }} }} }}; "
         f"if ($out.Count -eq 0) {{ '[]' }} else {{ ConvertTo-Json -InputObject $out -Compress }}"
     )
@@ -342,7 +342,7 @@ def main() -> int:
             if ri.returncode == 0 and o.is_file() and json.loads(o.read_text(encoding="utf-8")).get("analysisCompleteness", {}).get("status") == "complete":
                 cp_ok += 1
         q_after_cp = query_win_descendants(os.getpid())
-        rec(f"win_rf05_crossproc_20x_{args.rust_mode}", cp_ok == 20 and q_after_cp["status"] == "confirmed_none", {"rounds_passed": cp_ok, "proc": q_after_cp["status"]})
+        rec(f"win_rf05_crossproc_20x_{args.rust_mode}", cp_ok == 20 and q_after_cp["status"] == "confirmed_none", {"rounds_passed": cp_ok, "proc": q_after_cp["status"], "descendants": q_after_cp.get("descendants", [])})
 
         if args.rust_mode == "ON":
             o_hit = p_cp / "l2_hit_check.json"
