@@ -67,6 +67,9 @@ public:
     [[nodiscard]] bool exportReportBytesToPath(const QString& target, const QByteArray& bytes, QString& errorOut) const;
     [[nodiscard]] bool isAnalysisRunning() const noexcept { return analysisRunning_; }
     [[nodiscard]] std::uint64_t activeTaskId() const noexcept { return activeTaskId_; }
+    [[nodiscard]] int activeAnalysisStage() const noexcept {
+        return activeStageToken_ ? activeStageToken_->load(std::memory_order_acquire) : 0;
+    }
     [[nodiscard]] const std::optional<analysis::AnalysisResult>& lastAnalysisResult() const noexcept {
         return lastResult_;
     }
@@ -176,6 +179,7 @@ private:
     bool closing_{false};
     std::uint64_t activeTaskId_{0};
     std::shared_ptr<std::atomic<bool>> activeCancelToken_;
+    std::shared_ptr<std::atomic<int>> activeStageToken_;
     std::vector<std::pair<std::shared_ptr<std::atomic<bool>>, QFuture<void>>> inflightTasks_;
     std::optional<analysis::AnalysisResult> lastResult_;
 };

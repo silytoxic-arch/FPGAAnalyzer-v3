@@ -1,6 +1,7 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
     [string]$QtRoot,
+    [string]$YosysSuiteDir = "",
     [switch]$SkipTests,
     [switch]$SkipInstaller
 )
@@ -34,7 +35,16 @@ try {
 
     if (-not $SkipTests) {
         Write-Host "[3/6] 运行全部 CTest 单元测试与 GUI 离屏冒烟测试..."
-        Invoke-Checked "ctest" @("--preset", "windows-release", "--parallel", ([Environment]::ProcessorCount.ToString()))
+        if (-not $env:QT_QPA_PLATFORM) {
+            $env:QT_QPA_PLATFORM = "offscreen"
+        }
+        if ($env:FPGA_TEST_YOSYS_PATH) {
+            if (-not (Test-Path $env:FPGA_TEST_YOSYS_PATH)) {
+                throw "FPGA_TEST_YOSYS_PATH 指向的 Yosys 不存在：$($env:FPGA_TEST_YOSYS_PATH)"
+            }
+            Write-Host "  已配置测试 Yosys：$($env:FPGA_TEST_YOSYS_PATH)"
+        }
+        Invoke-Checked "ctest" @("--preset", "windows-release", "--parallel", ([Environment]::ProcessorCount.ToString()), "--output-on-failure")
     } else {
         Write-Host "[3/6] 已跳过 CTest 测试（-SkipTests）"
     }
@@ -59,6 +69,49 @@ try {
     Copy-Item -Recurse -Force (Join-Path $installDir "bin\*") $releaseDir
     Copy-Item -Force (Join-Path $repoDir "THIRD_PARTY_NOTICES.md") (Join-Path $releaseDir "THIRD_PARTY_NOTICES.md")
     Copy-Item -Force (Join-Path $repoDir "docs\release_policy.md") (Join-Path $releaseDir "发布说明.md")
+
+    # M3-C-R10: Bundle self-contained Windows Yosys runtime when YosysSuiteDir (or env FPGA_BUNDLE_YOSYS_SUITE_DIR) is supplied
+    if ([string]::IsNullOrWhiteSpace($YosysSuiteDir) -and $env:FPGA_BUNDLE_YOSYS_SUITE_DIR) {
+        $YosysSuiteDir = $env:FPGA_BUNDLE_YOSYS_SUITE_DIR
+    }
+    if (-not [string]::IsNullOrWhiteSpace($YosysSuiteDir) -and (Test-Path $YosysSuiteDir)) {
+        Write-Host "  嵌入随包 Windows Yosys 运行时：$YosysSuiteDir"
+        $toolsDir = Join-Path $releaseDir "tools"
+        New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+        $yLib = Join-Path $YosysSuiteDir "lib"
+        $yBin = Join-Path $YosysSuiteDir "bin"
+        $yShare = Join-Path $YosysSuiteDir "share\yosys"
+        $yExeSrc = Join-Path $yLib "yosys.exe"
+        if (-not (Test-Path $yExeSrc)) { $yExeSrc = Join-Path $yBin "yosys.exe" }
+        if (-not (Test-Path $yExeSrc)) { throw "未在 $YosysSuiteDir 中找到 yosys.exe" }
+        Copy-Item -Force $yExeSrc (Join-Path $toolsDir "yosys.exe")
+        foreach ($dllDir in @($yLib, $yBin)) {
+            if (Test-Path $dllDir) {
+                Get-ChildItem -Path $dllDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+                    Copy-Item -Force $_.FullName (Join-Path $toolsDir $_.Name)
+                }
+            }
+        }
+        $tclSub = Get-ChildItem -Path $yLib -Directory -Filter "tcl*" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($tclSub) {
+            Copy-Item -Recurse -Force $tclSub.FullName (Join-Path $toolsDir $tclSub.Name)
+        }
+        if (Test-Path $yShare) {
+            $shareDst = Join-Path $releaseDir "share\yosys"
+            New-Item -ItemType Directory -Force -Path (Split-Path $shareDst) | Out-Null
+            Copy-Item -Recurse -Force $yShare $shareDst
+        }
+        $yVer = (& (Join-Path $toolsDir "yosys.exe") -V 2>&1) -join " "
+        $ySha = (Get-FileHash -Algorithm SHA256 (Join-Path $toolsDir "yosys.exe")).Hash.ToLowerInvariant()
+        @{
+            tool = "yosys"
+            source = "YosysHQ oss-cad-suite-windows-x64-20261214"
+            version = $yVer
+            license = "ISC"
+            bundled_executable_rel = "tools/yosys.exe"
+            bundled_executable_sha256 = $ySha
+        } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $releaseDir "bundled_tools_manifest.json")
+    }
 
     $readmeContent = @"
 双击“fpga_analyzer.exe”启动 FPGA HDL Static Analyzer V3 桌面工作台。本包已自包含全部 Qt 6 运行库与中文界面翻译，无需单独安装 Qt。

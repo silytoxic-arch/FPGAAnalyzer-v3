@@ -707,6 +707,22 @@ target_link_libraries(fpga_m3_b_patch_02_tests PRIVATE fpga_core fpga_build_opti
 add_test(NAME m3_b_patch_02_unit COMMAND fpga_m3_b_patch_02_tests)
 set_tests_properties(m3_b_patch_02_unit PROPERTIES TIMEOUT 180)
 
+add_executable(fpga_m3_c_rom_stress_tests m3_c_rom_stress_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_c_rom_stress_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_c_rom_stress_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_c_rom_stress_unit COMMAND fpga_m3_c_rom_stress_tests)
+set_tests_properties(m3_c_rom_stress_unit PROPERTIES TIMEOUT 180)
+
+add_executable(fpga_m3_c_r_hardening_tests m3_c_r_hardening_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_c_r_hardening_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_c_r_hardening_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_c_r_hardening_unit COMMAND fpga_m3_c_r_hardening_tests)
+set_tests_properties(m3_c_r_hardening_unit PROPERTIES TIMEOUT 180)
+
+add_executable(fpga_m3_c_soak_driver m3_c_soak_driver.cpp)
+target_link_libraries(fpga_m3_c_soak_driver PRIVATE fpga_core fpga_build_options
+    $<$<PLATFORM_ID:Windows>:psapi>)
+
 if(FPGA_ANALYZER_BUILD_GUI)
     add_executable(fpga_gui_m0_5_r_incomplete_tests gui_m0_5_r_incomplete_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
     target_link_libraries(fpga_gui_m0_5_r_incomplete_tests PRIVATE fpga_gui fpga_build_options)
@@ -717,6 +733,16 @@ if(FPGA_ANALYZER_BUILD_GUI)
     target_link_libraries(fpga_gui_m3_b_cancel_state_tests PRIVATE fpga_gui fpga_build_options)
     add_test(NAME gui_m3_b_cancel_state_unit COMMAND fpga_gui_m3_b_cancel_state_tests -platform offscreen)
     set_tests_properties(gui_m3_b_cancel_state_unit PROPERTIES TIMEOUT 60)
+
+    add_executable(fpga_gui_m3_c_responsiveness_tests gui_m3_c_responsiveness_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
+    target_link_libraries(fpga_gui_m3_c_responsiveness_tests PRIVATE fpga_gui fpga_build_options)
+    add_test(NAME gui_m3_c_responsiveness_unit COMMAND fpga_gui_m3_c_responsiveness_tests -platform offscreen)
+    set_tests_properties(gui_m3_c_responsiveness_unit PROPERTIES TIMEOUT 120)
+
+    add_executable(fpga_gui_m3_c_r_real_cancel_tests gui_m3_c_r_real_cancel_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
+    target_link_libraries(fpga_gui_m3_c_r_real_cancel_tests PRIVATE fpga_gui fpga_build_options)
+    add_test(NAME gui_m3_c_r_real_cancel_unit COMMAND fpga_gui_m3_c_r_real_cancel_tests -platform offscreen)
+    set_tests_properties(gui_m3_c_r_real_cancel_unit PROPERTIES TIMEOUT 180)
 endif()
 
 if(FPGA_BUILD_BENCHMARKS)

@@ -623,6 +623,11 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
                 << "）与受保护文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
             return 2;
         }
+        std::string preWriteErr;
+        if (!core::checkTargetWritablePrecheck(*exportRulesetPath, preWriteErr)) {
+            err << "拒绝写入 --export-ruleset 目标：" << preWriteErr << '\n';
+            return 2;
+        }
         auto prof = analysis::buildRulesetFromOptions(analysisOptions, analysisOptions.standardId);
         if (rulesetPath) {
             std::string rsErr;
@@ -783,6 +788,15 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
                         << "）可能为工程隐式依赖。请改用尚不存在的新文件路径、工程外部独立输出目录，或省略 -o 输出至标准输出。\n";
                     return false;
                 }
+            }
+        }
+        // M3-C-R02: Unified non-destructive effective permission & parent-directory pre-check across
+        // ALL enabled output targets BEFORE analysis or ANY disk write (prevents partial writes!).
+        for (const auto& o : outs) {
+            std::string preWriteErr;
+            if (!core::checkTargetWritablePrecheck(o.path, preWriteErr)) {
+                err << "输出目标写前预检失败（" << o.flag << "）：" << preWriteErr << '\n';
+                return false;
             }
         }
         return true;
@@ -1183,25 +1197,8 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         !result.errors.empty() || (!result.noWorkScope && !result.cancelled && result.filesAnalyzed == 0);
     const bool strictIncomplete = requireCompleteAnalysis && !result.completeness.complete;
 
-    if (exportRulesetPath) {
-        if (const auto hit = core::findProtectedPathCollision(*exportRulesetPath, activeProtectedPaths)) {
-            err << "拒绝覆盖受保护文件（写前复核）：--export-ruleset 目标（" << core::pathToUtf8(*exportRulesetPath)
-                << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
-            return 2;
-        }
-        if (activeDiscoveryIncomplete && pathExistsOrSymlink(*exportRulesetPath)) {
-            err << "拒绝覆盖已存在文件（写前复核，依赖发现不完整）：--export-ruleset 目标（"
-                << core::pathToUtf8(*exportRulesetPath) << "）可能为工程隐式依赖。\n";
-            return 2;
-        }
-        const auto prof = analysis::buildRulesetFromOptions(optionsSnapshot, optionsSnapshot.standardId);
-        std::string saveErr;
-        if (!analysis::saveRulesetFile(*exportRulesetPath, prof, &saveErr)) {
-            err << saveErr << '\n';
-            return 2;
-        }
-    }
-
+    // M3-C-R02: Validate ALL gate/completeness refusals and pre-check ALL enabled outputs BEFORE
+    // committing ANY file on disk, then stage and commit all file targets as a unified batch!
     if (fixDryRun || fixApply) {
         if (fixApply && (!result.completeness.complete || hasOperationalError)) {
             err << "拒绝应用自动修复（--fix-apply）：当前分析状态为 "
@@ -1214,6 +1211,14 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
                 << analysis::completenessStatusName(result.completeness.status)
                 << "），--fix-dry-run 返回退出码 3。\n";
             return hasOperationalError ? 2 : 3;
+        }
+        if (exportRulesetPath) {
+            const auto prof = analysis::buildRulesetFromOptions(optionsSnapshot, optionsSnapshot.standardId);
+            std::string saveErr;
+            if (!analysis::saveRulesetFile(*exportRulesetPath, prof, &saveErr)) {
+                err << saveErr << '\n';
+                return 2;
+            }
         }
         const auto plan = analysis::buildAutoFixPlan(result);
         std::ostringstream fixOut;
@@ -1239,70 +1244,82 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         return hasOperationalError ? 2 : 0;
     }
 
-    // M3-B11: Forbid writing baseline whenever analysis is not complete or errored!
-    if (writeBaselinePath) {
-        if (!result.completeness.complete || hasOperationalError) {
-            err << "拒绝生成基线文件（--write-baseline）：当前分析状态为 "
-                << analysis::completenessStatusName(result.completeness.status)
-                << "，仅完整分析结果可写入可信基线。\n";
-            std::string diagPayload, diagErr;
-            if (renderReportToString(result, diagPayload, diagErr)) {
-                (void)emitRenderedPayload(diagPayload);
-            }
-            return hasOperationalError ? 2 : (requireCompleteAnalysis ? 3 : 2);
+    // M3-B11: Forbid writing baseline whenever analysis is not complete or errored (check BEFORE any write)!
+    if (writeBaselinePath && (!result.completeness.complete || hasOperationalError)) {
+        err << "拒绝生成基线文件（--write-baseline）：当前分析状态为 "
+            << analysis::completenessStatusName(result.completeness.status)
+            << "，仅完整分析结果可写入可信基线。\n";
+        std::string diagPayload, diagErr;
+        if (renderReportToString(result, diagPayload, diagErr)) {
+            (void)emitRenderedPayload(diagPayload);
         }
-        if (const auto hit = core::findProtectedPathCollision(*writeBaselinePath, activeProtectedPaths)) {
-            err << "拒绝覆盖受保护文件（写前复核）：--write-baseline 目标（" << core::pathToUtf8(*writeBaselinePath)
-                << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
-            return 2;
-        }
-        if (activeDiscoveryIncomplete && pathExistsOrSymlink(*writeBaselinePath)) {
-            err << "拒绝覆盖已存在文件（写前复核，依赖发现不完整）：--write-baseline 目标（"
-                << core::pathToUtf8(*writeBaselinePath) << "）可能为工程隐式依赖。\n";
-            return 2;
-        }
-        std::string baselineError;
-        if (!analysis::writeBaseline(result, *writeBaselinePath, baselineError)) {
-            err << baselineError << '\n';
-            return 2;
-        }
+        return hasOperationalError ? 2 : (requireCompleteAnalysis ? 3 : 2);
     }
 
     // M3-B03 & M3-B11: Forbid writing protected derived hierarchy XML on strict failure or cancellation!
-    if (exportHierarchyXmlPath) {
-        if (strictIncomplete || hasOperationalError || result.cancelled) {
-            err << "拒绝导出层次结构 XML（--export-hierarchy-xml）：当前分析未满足完整性要求（状态："
-                << analysis::completenessStatusName(result.completeness.status) << "）。\n";
-            std::string diagPayload, diagErr;
-            if (renderReportToString(result, diagPayload, diagErr)) {
-                (void)emitRenderedPayload(diagPayload);
-            }
-            return hasOperationalError ? 2 : 3;
+    if (exportHierarchyXmlPath && (strictIncomplete || hasOperationalError || result.cancelled)) {
+        err << "拒绝导出层次结构 XML（--export-hierarchy-xml）：当前分析未满足完整性要求（状态："
+            << analysis::completenessStatusName(result.completeness.status) << "）。\n";
+        std::string diagPayload, diagErr;
+        if (renderReportToString(result, diagPayload, diagErr)) {
+            (void)emitRenderedPayload(diagPayload);
         }
-        if (const auto hit = core::findProtectedPathCollision(*exportHierarchyXmlPath, activeProtectedPaths)) {
-            err << "拒绝覆盖受保护文件（写前复核）：--export-hierarchy-xml 目标（" << core::pathToUtf8(*exportHierarchyXmlPath)
-                << "）与输入或依赖文件（" << core::pathToUtf8(*hit) << "）指向同一物理目标。\n";
-            return 2;
-        }
-        if (activeDiscoveryIncomplete && pathExistsOrSymlink(*exportHierarchyXmlPath)) {
-            err << "拒绝覆盖已存在文件（写前复核，依赖发现不完整）：--export-hierarchy-xml 目标（"
-                << core::pathToUtf8(*exportHierarchyXmlPath) << "）可能为工程隐式依赖。\n";
-            return 2;
-        }
-        std::string hxmlErr;
-        if (!core::atomicWriteFile(*exportHierarchyXmlPath, report::renderHierarchyXml(result), hxmlErr)) {
-            err << "无法写入层次结构 XML：" << hxmlErr << '\n';
-            return 2;
-        }
+        return hasOperationalError ? 2 : 3;
     }
 
+    // Render all enabled payloads in memory first (zero disk writes yet!).
     std::string renderedPayload, renderErr;
     if (!renderReportToString(result, renderedPayload, renderErr)) {
         err << renderErr << '\n';
         return 2;
     }
-    if (!emitRenderedPayload(renderedPayload)) {
-        return 2;
+
+    std::vector<core::StagedFileWrite> stagedWrites;
+    if (exportRulesetPath) {
+        const auto prof = analysis::buildRulesetFromOptions(optionsSnapshot, optionsSnapshot.standardId);
+        stagedWrites.push_back({"--export-ruleset", *exportRulesetPath,
+                                analysis::serializeRulesetFile(*exportRulesetPath, prof)});
+    }
+    if (writeBaselinePath) {
+        stagedWrites.push_back({"--write-baseline", *writeBaselinePath,
+                                analysis::serializeBaseline(result, *writeBaselinePath)});
+    }
+    if (exportHierarchyXmlPath) {
+        stagedWrites.push_back({"--export-hierarchy-xml", *exportHierarchyXmlPath,
+                                report::renderHierarchyXml(result)});
+    }
+    if (outputPath) {
+        stagedWrites.push_back({"--output", *outputPath, renderedPayload});
+    }
+
+    // Final write-time re-check across ALL enabled file targets (physical identity, incomplete guard,
+    // pairwise alias, and effective write permissions) right before staged batch commit!
+    if (!stagedWrites.empty()) {
+        bool skipFinalGuard = false;
+#if defined(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK)
+        skipFinalGuard = testCacheTrace.mutantSkipSecondary;
+#endif
+        if (!skipFinalGuard) {
+            if (!checkNamedOutputsAgainstProtected(activeProtectedPaths, true)) {
+                return 2;
+            }
+        }
+#if defined(FPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK)
+        if (outputPath) {
+            ++testCacheTrace.writeCalls;
+            testCacheTrace.events.push_back("atomic_write_called");
+        }
+#endif
+        std::string batchErr;
+        if (!core::atomicWriteFilesBatch(stagedWrites, batchErr)) {
+            err << "无法写入输出文件：" << batchErr << '\n';
+            return 2;
+        }
+    }
+    if (!outputPath) {
+        if (!emitRenderedPayload(renderedPayload)) {
+            return 2;
+        }
     }
 
     // Determine whether violation/regression gate triggers (independent of strict completeness check)

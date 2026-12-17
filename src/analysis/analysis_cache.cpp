@@ -523,7 +523,10 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     std::error_code cwdEc;
     const auto invocationCwd = std::filesystem::current_path(cwdEc);
     if (cwdEc || invocationCwd.empty()) return std::nullopt;
-    hashBytes(h, "disk-report-v6-anchored-patch02");
+    // M3-C-R01: Bump semantic fingerprint domain tag (v6 -> v7) so any historical M3-C static cache
+    // entry that could have omitted Unicode-equivalent secondary ROM dependencies (e.g. U+212A Kelvin)
+    // is strictly isolated read-only without modifying or deleting user cache files.
+    hashBytes(h, "disk-report-v7-unicode-safe-m3cr");
     hashBytes(h, kDiskCacheMagic);
     hashBytes(h, info.version);
     hashBytes(h, format);
@@ -875,6 +878,12 @@ ProtectedDependencyDiscovery discoverProtectedInputsAndDependencies(
         const auto st = std::filesystem::status(in, ec);
         if (ec) {
             addProt(in);
+            if (ec != std::errc::no_such_file_or_directory) {
+                out.incomplete = true;
+                if (out.incompleteReason.empty()) {
+                    out.incompleteReason = "input_status_failed:" + core::pathToGenericUtf8(in);
+                }
+            }
             continue;
         }
         if (std::filesystem::is_directory(st)) {

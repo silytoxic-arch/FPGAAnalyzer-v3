@@ -815,6 +815,26 @@ findYosysExecutable(const std::optional<std::filesystem::path>& hint) {
             for (const auto& candidate : bundledCandidates) {
                 if (isExecutableFile(candidate)) return candidate.lexically_normal();
             }
+            // M3-C-R08 / R10: If this binary belongs to a self-contained packaged distribution
+            // (indicated by bundled_tools_manifest.json) and its bundled Yosys is missing,
+            // refuse silent fallback to host/dev-machine Homebrew/PATH tools so missing bundled
+            // tools are reported explicitly as unavailable/incomplete.
+            const std::vector<std::filesystem::path> manifestMarkers{
+#ifdef _WIN32
+                *exeDir / "bundled_tools_manifest.json",
+                *exeDir / "tools" / "bundled_tools_manifest.json",
+#else
+                *exeDir / ".." / "Resources" / "bundled_tools_manifest.json",
+                *exeDir / "FPGA HDL Static Analyzer.app" / "Contents" / "Resources" / "bundled_tools_manifest.json",
+                *exeDir / "bundled_tools_manifest.json",
+#endif
+            };
+            for (const auto& marker : manifestMarkers) {
+                std::error_code mEc;
+                if (std::filesystem::is_regular_file(marker, mEc) && !mEc) {
+                    return std::nullopt;
+                }
+            }
         }
 
 #ifdef _WIN32
@@ -3007,6 +3027,100 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         return macros;
     };
 
+    // M3-C02 / M3-C-R01: Deduplicate primary/secondary ROM probes and lazily build a pure-ASCII
+    // inverted directory index once across multi-directory projects.
+    // Safety invariant (R01): An indexed directory may skip direct OS probing for a pure-ASCII
+    // filename ONLY when directory enumeration completed cleanly AND EVERY entry name in that
+    // directory is pure ASCII (0x20..0x7E). Any directory containing ANY non-ASCII entry (e.g.
+    // U+212A Kelvin sign "K.hex" which folds to ASCII "K.hex" on macOS APFS) or encountering ANY
+    // enumeration error is placed into `fallbackDirIndices` and ALWAYS probed directly via the OS
+    // filesystem; enumeration errors also mark `uncertainDynamicDep = true` (fail-closed).
+    // Likewise, non-ASCII queries, subdirectories, Win32 8.3 '~' aliases, or trailing dot/space
+    // names always bypass the index and probe all directories directly via the OS.
+    std::unordered_set<std::string> seenPrimaryRomSpecs;
+    std::unordered_set<std::string> seenSecondaryRomKeys;
+    bool secondaryDirIndexBuilt = false;
+    std::unordered_map<std::string, std::vector<std::size_t>> asciiNameToDirIndices;
+    std::vector<std::size_t> fallbackDirIndices;
+
+    auto toAsciiLower = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (const unsigned char ch : s) {
+            out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch));
+        }
+        return out;
+    };
+
+    auto isPureAsciiEntryName = [](std::string_view s) {
+        if (s.empty()) return false;
+        for (const unsigned char ch : s) {
+            if (ch < 0x20 || ch > 0x7E) return false;
+        }
+        return true;
+    };
+
+    auto isPlainAsciiFilename = [](const std::filesystem::path& rel) {
+        if (rel.empty() || rel.is_absolute() || rel.has_parent_path()) return false;
+        const std::string s = core::pathToUtf8(rel);
+        if (s.empty() || s == "." || s == "..") return false;
+        if (s.back() == '.' || s.back() == ' ') return false; // Win32 strips trailing dots/spaces
+        for (const unsigned char ch : s) {
+            if (ch < 0x20 || ch > 0x7E || ch == '/' || ch == '\\' ||
+                ch == '~' || ch == ':' || ch == '*' || ch == '?' ||
+                ch == '"' || ch == '<' || ch == '>' || ch == '|') {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto ensureSecondaryDirIndex = [&]() {
+        if (secondaryDirIndexBuilt) return;
+        secondaryDirIndexBuilt = true;
+        const std::size_t n = extraSourceResourceDirs.size();
+        for (std::size_t idx = 0; idx < n; ++idx) {
+            std::error_code dirEc;
+            std::filesystem::directory_iterator it(extraSourceResourceDirs[idx], dirEc);
+            if (dirEc) {
+                fallbackDirIndices.push_back(idx);
+                if (dirEc != std::errc::no_such_file_or_directory) {
+                    res.uncertainDynamicDep = true;
+                    if (res.uncertainReason.empty()) {
+                        res.uncertainReason = "secondary_dir_enum_failed:" + core::pathToUtf8(extraSourceResourceDirs[idx]);
+                    }
+                }
+                continue;
+            }
+            bool ok = true;
+            bool hasNonAsciiEntry = false;
+            std::unordered_set<std::string> dirLowerNames;
+            for (const auto end = std::filesystem::directory_iterator{}; it != end; it.increment(dirEc)) {
+                if (dirEc) {
+                    ok = false;
+                    res.uncertainDynamicDep = true;
+                    if (res.uncertainReason.empty()) {
+                        res.uncertainReason = "secondary_dir_enum_failed:" + core::pathToUtf8(extraSourceResourceDirs[idx]);
+                    }
+                    break;
+                }
+                const std::string fname = core::pathToUtf8(it->path().filename());
+                if (!isPureAsciiEntryName(fname)) {
+                    hasNonAsciiEntry = true;
+                    break; // Non-ASCII entry may fold/normalize to an ASCII query on APFS/NTFS
+                }
+                dirLowerNames.insert(toAsciiLower(fname));
+            }
+            if (!ok || hasNonAsciiEntry) {
+                fallbackDirIndices.push_back(idx);
+            } else {
+                for (const auto& lowerName : dirLowerNames) {
+                    asciiNameToDirIndices[lowerName].push_back(idx);
+                }
+            }
+        }
+    };
+
     auto recordResolvedRomPath = [&](const std::string& romSpec,
                                      const std::filesystem::path& callerDir) {
         if (romSpec.empty()) {
@@ -3016,23 +3130,25 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         }
         const auto romRel = core::pathFromUtf8(romSpec);
         // 1. Primary resolution against original invocationCwd (exact Yosys runtime semantics)
-        const auto romPath = joinPreservingSymlinkDotDot(invocationCwd, romRel);
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(romPath, ec) && !ec) {
-            addUniqueDep(res, seenRaw, romPath);
-        } else {
-            std::error_code lsec;
-            const auto lst = std::filesystem::symlink_status(romPath, lsec);
-            const bool cleanlyAbsent =
-                (lst.type() == std::filesystem::file_type::not_found) &&
-                (!lsec || lsec == std::errc::no_such_file_or_directory);
-            if (!cleanlyAbsent) {
-                res.uncertainDynamicDep = true;
-                if (res.uncertainReason.empty()) {
-                    res.uncertainReason = "unverifiable_readmem_candidate:" + core::pathToUtf8(romPath);
-                }
+        if (seenPrimaryRomSpecs.insert(romSpec).second) {
+            const auto romPath = joinPreservingSymlinkDotDot(invocationCwd, romRel);
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(romPath, ec) && !ec) {
+                addUniqueDep(res, seenRaw, romPath);
             } else {
-                addUniqueNegProbe(res, seenNeg, romPath);
+                std::error_code lsec;
+                const auto lst = std::filesystem::symlink_status(romPath, lsec);
+                const bool cleanlyAbsent =
+                    (lst.type() == std::filesystem::file_type::not_found) &&
+                    (!lsec || lsec == std::errc::no_such_file_or_directory);
+                if (!cleanlyAbsent) {
+                    res.uncertainDynamicDep = true;
+                    if (res.uncertainReason.empty()) {
+                        res.uncertainReason = "unverifiable_readmem_candidate:" + core::pathToUtf8(romPath);
+                    }
+                } else {
+                    addUniqueNegProbe(res, seenNeg, romPath);
+                }
             }
         }
         // 2. When protecting assets across external working directories, also discover real existing
@@ -3041,6 +3157,10 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         if (alsoDiscoverSourceDirResources && !romRel.is_absolute()) {
             auto checkSecondaryDir = [&](const std::filesystem::path& baseDir) {
                 if (baseDir.empty() || baseDir == invocationCwd) return;
+                std::string pairKey = core::pathToUtf8(baseDir);
+                pairKey.push_back('\0');
+                pairKey.append(romSpec);
+                if (!seenSecondaryRomKeys.insert(std::move(pairKey)).second) return;
                 const auto cand = joinPreservingSymlinkDotDot(baseDir, romRel);
                 std::error_code sec;
                 if (std::filesystem::is_regular_file(cand, sec) && !sec) {
@@ -3060,8 +3180,36 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
                 }
             };
             checkSecondaryDir(callerDir);
-            for (const auto& extraDir : extraSourceResourceDirs) {
-                if (extraDir != callerDir) checkSecondaryDir(extraDir);
+            if (extraSourceResourceDirs.size() >= 4 && isPlainAsciiFilename(romRel)) {
+                ensureSecondaryDirIndex();
+                const std::string lowerName = toAsciiLower(romSpec);
+                const auto itMatched = asciiNameToDirIndices.find(lowerName);
+                const std::vector<std::size_t>* matchedDirs =
+                    (itMatched != asciiNameToDirIndices.end()) ? &itMatched->second : nullptr;
+                // Two-pointer merge preserves exact ascending extraSourceResourceDirs search order
+                // without scanning non-matching pure-ASCII directories.
+                std::size_t mi = 0;
+                std::size_t fi = 0;
+                const std::size_t mSize = matchedDirs ? matchedDirs->size() : 0;
+                const std::size_t fSize = fallbackDirIndices.size();
+                while (mi < mSize || fi < fSize) {
+                    std::size_t nextIdx = 0;
+                    if (fi >= fSize || (mi < mSize && (*matchedDirs)[mi] < fallbackDirIndices[fi])) {
+                        nextIdx = (*matchedDirs)[mi++];
+                    } else if (mi >= mSize || fallbackDirIndices[fi] < (*matchedDirs)[mi]) {
+                        nextIdx = fallbackDirIndices[fi++];
+                    } else {
+                        nextIdx = (*matchedDirs)[mi++];
+                        ++fi;
+                    }
+                    const auto& extraDir = extraSourceResourceDirs[nextIdx];
+                    if (extraDir == callerDir) continue;
+                    checkSecondaryDir(extraDir);
+                }
+            } else {
+                for (const auto& extraDir : extraSourceResourceDirs) {
+                    if (extraDir != callerDir) checkSecondaryDir(extraDir);
+                }
             }
         }
     };

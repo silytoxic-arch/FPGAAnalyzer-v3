@@ -128,8 +128,15 @@ struct AnalysisOptions {
     // M3-B: Cooperative cancellation token, Yosys monotonic timeout (0 = explicit unlimited),
     // and explicit project root for cross-version file identity.
     std::shared_ptr<std::atomic<bool>> cancelToken;
+    // M3-C-R06: Read-only observational stage marker (0=Idle, 1=Preprocess, 2=ParseAndFileRules,
+    // 3=StandardRules, 4=Yosys, 5=Done). Never alters execution, scheduling, or ownership.
+    std::shared_ptr<std::atomic<int>> activeStageToken;
     std::uint64_t yosysTimeoutMs{300000ULL};
     std::optional<std::filesystem::path> projectRoot;
+
+    void reportActiveStage(int stage) const noexcept {
+        if (activeStageToken) activeStageToken->store(stage, std::memory_order_release);
+    }
 
     [[nodiscard]] bool isCancelled() const noexcept {
         return cancelToken && cancelToken->load(std::memory_order_acquire);

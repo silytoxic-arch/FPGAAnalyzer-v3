@@ -149,8 +149,7 @@ std::size_t applyBaseline(AnalysisResult& result, const std::vector<BaselineEntr
     return before - result.violations.size();
 }
 
-bool writeBaseline(const AnalysisResult& result, const std::filesystem::path& path,
-                   std::string& error) {
+std::string serializeBaseline(const AnalysisResult& result, const std::filesystem::path& path) {
     std::ostringstream output;
     output << Header << '\n';
     for (const auto& violation : result.violations) {
@@ -161,7 +160,12 @@ bool writeBaseline(const AnalysisResult& result, const std::filesystem::path& pa
                << escape(violation.module.value_or("")) << '\t'
                << escape(violation.signal.value_or("")) << '\n';
     }
-    return core::atomicWriteFile(path, output.str(), error);
+    return output.str();
+}
+
+bool writeBaseline(const AnalysisResult& result, const std::filesystem::path& path,
+                   std::string& error) {
+    return core::atomicWriteFile(path, serializeBaseline(result, path), error);
 }
 
 } // namespace fpga::analysis

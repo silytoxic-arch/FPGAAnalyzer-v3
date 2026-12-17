@@ -402,8 +402,7 @@ std::optional<RulesetProfile> loadRulesetFile(const std::filesystem::path& path,
     return profile;
 }
 
-bool saveRulesetFile(const std::filesystem::path& path, const RulesetProfile& profile,
-                     std::string* errorOut) {
+std::string serializeRulesetFile(const std::filesystem::path& path, const RulesetProfile& profile) {
     std::ostringstream ofs;
     const auto ext = lowerAscii(core::pathToUtf8(path.extension()));
     if (ext == ".xml" || ext == ".lprp") {
@@ -457,8 +456,13 @@ bool saveRulesetFile(const std::filesystem::path& path, const RulesetProfile& pr
                 << "severity = \"" << severityName(st.severity) << "\"\n\n";
         }
     }
+    return ofs.str();
+}
+
+bool saveRulesetFile(const std::filesystem::path& path, const RulesetProfile& profile,
+                     std::string* errorOut) {
     std::string writeErr;
-    if (!core::atomicWriteFile(path, ofs.str(), writeErr)) {
+    if (!core::atomicWriteFile(path, serializeRulesetFile(path, profile), writeErr)) {
         if (errorOut) *errorOut = writeErr;
         return false;
     }

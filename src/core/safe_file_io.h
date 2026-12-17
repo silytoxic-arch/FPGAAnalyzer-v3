@@ -59,17 +59,42 @@ private:
     std::optional<std::filesystem::path> prevMatch_;
 };
 
+// M3-C-R02: Non-destructive pre-check of effective write permissions, read-only attributes,
+// directory/symlink validity, and writable parent/ancestor directory for `targetPath`.
+// Does NOT modify target permissions, create directories, or write any bytes.
+[[nodiscard]] bool
+checkTargetWritablePrecheck(const std::filesystem::path& targetPath,
+                            std::string& errorOut);
+
 // Atomically writes `content` to `targetPath`:
-// 1. Creates a unique temporary file in the same parent directory (`O_CREAT|O_EXCL|O_NOFOLLOW` on POSIX,
+// 1. Runs `checkTargetWritablePrecheck` (effective OS write permission & parent writability).
+// 2. Creates a unique temporary file in the same parent directory (`O_CREAT|O_EXCL|O_NOFOLLOW` on POSIX,
 //    `CREATE_NEW` on Windows).
-// 2. Writes all bytes checking short writes and I/O errors.
-// 3. Flushes / syncs / closes checking close errors.
-// 4. Atomically replaces `targetPath` (`rename` on POSIX, `MoveFileExW(MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)` on Windows).
-// 5. On ANY failure, removes the temporary file so no partial artifact or orphan temp file remains,
+// 3. Writes all bytes checking short writes and I/O errors.
+// 4. Flushes / syncs / closes checking close errors.
+// 5. Atomically replaces `targetPath` (`rename` on POSIX, `MoveFileExW(MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)` on Windows).
+// 6. On ANY failure, removes the temporary file so no partial artifact or orphan temp file remains,
 //    leaving an existing target byte-for-byte untouched and a non-existent target still absent.
 [[nodiscard]] bool
 atomicWriteFile(const std::filesystem::path& targetPath,
                 std::string_view content,
                 std::string& errorOut);
+
+struct StagedFileWrite {
+    std::string label;
+    std::filesystem::path targetPath;
+    std::string content;
+};
+
+// M3-C-R02: Multi-target precheck + stage + commit with best-effort rollback on mid-commit failure.
+// 1. Pre-checks ALL targets (effective permissions, parent dirs, no cross-target physical aliasing)
+//    BEFORE touching any file or creating any directory.
+// 2. Stages ALL payloads into unique sibling temp files and fsyncs/closes them BEFORE replacing any target.
+// 3. Captures backups of existing targets, then commits replacements; if any mid-commit replacement fails,
+//    removes remaining staged temps and restores/removes already-committed targets on a best-effort basis,
+//    reporting exact rollback status in `errorOut`.
+[[nodiscard]] bool
+atomicWriteFilesBatch(const std::vector<StagedFileWrite>& writes,
+                      std::string& errorOut);
 
 } // namespace fpga::core

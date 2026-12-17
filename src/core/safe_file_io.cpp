@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstring>
+#include <fstream>
 #include <random>
 
 #ifdef _WIN32
@@ -156,30 +157,184 @@ findProtectedPathCollision(const std::filesystem::path& outputPath,
     return std::nullopt;
 }
 
-bool atomicWriteFile(const std::filesystem::path& targetPath,
-                     std::string_view content,
-                     std::string& errorOut) {
+bool checkTargetWritablePrecheck(const std::filesystem::path& targetPath,
+                                 std::string& errorOut) {
     errorOut.clear();
     if (targetPath.empty()) {
         errorOut = "目标文件路径为空";
         return false;
     }
 
-    // Determine parent directory (for same-directory atomic temp file & rename).
-    std::error_code ec;
+    std::error_code symEc;
+    const auto symStatus = std::filesystem::symlink_status(targetPath, symEc);
+    if (symEc && symEc != std::errc::no_such_file_or_directory) {
+        errorOut = "无法检查目标文件状态 " + pathToUtf8(targetPath) + "：" + symEc.message();
+        return false;
+    }
+    const bool entryExists = (!symEc && symStatus.type() != std::filesystem::file_type::not_found);
+
+    std::error_code stEc;
+    const auto targetStatus = std::filesystem::status(targetPath, stEc);
+    if (entryExists && !stEc && targetStatus.type() == std::filesystem::file_type::directory) {
+        errorOut = "目标路径是目录，不能作为输出文件覆盖：" + pathToUtf8(targetPath);
+        return false;
+    }
+
+    const bool targetExists = (!stEc && targetStatus.type() != std::filesystem::file_type::not_found);
+    if (targetExists) {
+#ifdef _WIN32
+        const std::wstring wide = targetPath.wstring();
+        const DWORD attrs = ::GetFileAttributesW(wide.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                errorOut = "目标路径是目录，不能作为输出文件覆盖：" + pathToUtf8(targetPath);
+                return false;
+            }
+            if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+                errorOut = "拒绝覆盖只读目标文件：" + pathToUtf8(targetPath);
+                return false;
+            }
+        }
+        // Non-destructive effective ACL write check (does not truncate or alter metadata/permissions)
+        HANDLE h = ::CreateFileW(
+            wide.c_str(),
+            FILE_WRITE_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            const DWORD lastErr = ::GetLastError();
+            if (lastErr == ERROR_ACCESS_DENIED || lastErr == ERROR_SHARING_VIOLATION ||
+                lastErr == ERROR_WRITE_PROTECT) {
+                errorOut = "拒绝覆盖无有效写权限的目标文件：" + pathToUtf8(targetPath) +
+                           "（Win32 错误码 " + std::to_string(lastErr) + "）";
+                return false;
+            }
+        } else {
+            ::CloseHandle(h);
+        }
+#else
+        // Real OS effective write permission check (catches 0444, 0464 owner-ro/group-rw, ACLs,
+        // read-only mounts, and symlinks pointing to read-only files without modifying permissions).
+        if (::access(targetPath.c_str(), W_OK) != 0) {
+            const int saved = errno;
+            errorOut = "拒绝覆盖无有效写权限的目标文件：" + pathToUtf8(targetPath) +
+                       "（" + std::strerror(saved) + "）";
+            return false;
+        }
+        // Extra guard for privileged users (e.g. root) when file has zero write bits at all.
+        if (targetStatus.type() == std::filesystem::file_type::regular) {
+            const auto perms = targetStatus.permissions();
+            const bool anyWritePerm =
+                (perms & (std::filesystem::perms::owner_write |
+                          std::filesystem::perms::group_write |
+                          std::filesystem::perms::others_write)) != std::filesystem::perms::none;
+            if (!anyWritePerm) {
+                errorOut = "拒绝覆盖只读目标文件：" + pathToUtf8(targetPath);
+                return false;
+            }
+        }
+#endif
+    }
+
+    // Check nearest existing parent/ancestor directory writability (needed for sibling temp file & rename).
     const std::filesystem::path parentDir = targetPath.has_parent_path()
         ? targetPath.parent_path()
         : std::filesystem::path(".");
-    if (!parentDir.empty() && !std::filesystem::exists(parentDir, ec)) {
-        std::filesystem::create_directories(parentDir, ec);
-        if (ec) {
-            errorOut = "无法创建输出目录 " + pathToUtf8(parentDir) + "：" + ec.message();
+    std::filesystem::path ancestor = parentDir;
+    while (!ancestor.empty()) {
+        std::error_code aEc;
+        const auto aSt = std::filesystem::status(ancestor, aEc);
+        if (!aEc && aSt.type() != std::filesystem::file_type::not_found) {
+            if (aSt.type() != std::filesystem::file_type::directory) {
+                errorOut = "输出父路径不是有效目录：" + pathToUtf8(ancestor);
+                return false;
+            }
+#ifdef _WIN32
+            HANDLE hDir = ::CreateFileW(
+                ancestor.wstring().c_str(),
+                FILE_ADD_FILE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                nullptr);
+            if (hDir == INVALID_HANDLE_VALUE) {
+                const DWORD lastErr = ::GetLastError();
+                if (lastErr == ERROR_ACCESS_DENIED || lastErr == ERROR_WRITE_PROTECT) {
+                    errorOut = "输出父目录不可写：" + pathToUtf8(ancestor) +
+                               "（Win32 错误码 " + std::to_string(lastErr) + "）";
+                    return false;
+                }
+            } else {
+                ::CloseHandle(hDir);
+            }
+#else
+            if (::access(ancestor.c_str(), W_OK | X_OK) != 0) {
+                const int saved = errno;
+                errorOut = "输出父目录不可写：" + pathToUtf8(ancestor) +
+                           "（" + std::strerror(saved) + "）";
+                return false;
+            }
+#endif
+            break;
+        }
+        if (aEc && aEc != std::errc::no_such_file_or_directory) {
+            errorOut = "无法访问输出父目录 " + pathToUtf8(ancestor) + "：" + aEc.message();
             return false;
+        }
+        const auto up = ancestor.parent_path();
+        if (up == ancestor) break;
+        ancestor = up;
+    }
+
+    return true;
+}
+
+namespace {
+
+bool stageTempFilePayload(const std::filesystem::path& targetPath,
+                          std::string_view content,
+                          std::filesystem::path& tempPathOut,
+                          std::vector<std::filesystem::path>* createdDirsOut,
+                          std::string& errorOut) {
+    errorOut.clear();
+    tempPathOut.clear();
+
+    const std::filesystem::path parentDir = targetPath.has_parent_path()
+        ? targetPath.parent_path()
+        : std::filesystem::path(".");
+    std::error_code ec;
+    if (!parentDir.empty() && !std::filesystem::exists(parentDir, ec)) {
+        // Track which directories did not exist so failed batch staging can clean them up cleanly.
+        if (createdDirsOut) {
+            std::vector<std::filesystem::path> missingDirs;
+            std::filesystem::path cur = parentDir;
+            while (!cur.empty()) {
+                std::error_code mEc;
+                if (std::filesystem::exists(cur, mEc)) break;
+                missingDirs.push_back(cur);
+                const auto up = cur.parent_path();
+                if (up == cur) break;
+                cur = up;
+            }
+            std::filesystem::create_directories(parentDir, ec);
+            if (ec) {
+                errorOut = "无法创建输出目录 " + pathToUtf8(parentDir) + "：" + ec.message();
+                return false;
+            }
+            for (const auto& d : missingDirs) createdDirsOut->push_back(d);
+        } else {
+            std::filesystem::create_directories(parentDir, ec);
+            if (ec) {
+                errorOut = "无法创建输出目录 " + pathToUtf8(parentDir) + "：" + ec.message();
+                return false;
+            }
         }
     }
 
-    // If targetPath is a symlink, refuse to silently follow symlink to an unexpected target
-    // unless caller already checked collisions; atomic rename replaces the symlink or target cleanly.
     static std::atomic<std::uint64_t> s_seq{0};
     std::random_device rd;
     const std::uint64_t rnd = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
@@ -257,27 +412,6 @@ bool atomicWriteFile(const std::filesystem::path& targetPath,
         return false;
     }
     hFile = INVALID_HANDLE_VALUE;
-
-    if (faultMatches(targetPath) && g_injectedFault == AtomicWriteFault::InterruptBeforeReplace) {
-        cleanupTemp();
-        errorOut = "写入在替换前中断（注入故障：模拟原子提交前中断）";
-        return false;
-    }
-    if (faultMatches(targetPath) && g_injectedFault == AtomicWriteFault::ReplaceFailure) {
-        cleanupTemp();
-        errorOut = "原子替换目标文件失败（注入故障：模拟替换失败）";
-        return false;
-    }
-
-    if (!::MoveFileExW(tempPath.wstring().c_str(), targetPath.wstring().c_str(),
-                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD lastErr = ::GetLastError();
-        cleanupTemp();
-        errorOut = "原子替换目标文件失败 " + pathToUtf8(targetPath) +
-                   "（Win32 错误码 " + std::to_string(lastErr) + "）";
-        return false;
-    }
-    return true;
 #else
     const unsigned long pid = static_cast<unsigned long>(::getpid());
     int fd = -1;
@@ -345,27 +479,198 @@ bool atomicWriteFile(const std::filesystem::path& targetPath,
         return false;
     }
     fd = -1;
+#endif
+    tempPathOut = std::move(tempPath);
+    return true;
+}
 
+bool replaceTempOntoTarget(const std::filesystem::path& tempPath,
+                           const std::filesystem::path& targetPath,
+                           std::string& errorOut) {
+    errorOut.clear();
     if (faultMatches(targetPath) && g_injectedFault == AtomicWriteFault::InterruptBeforeReplace) {
-        cleanupTemp();
+        std::error_code rmEc;
+        std::filesystem::remove(tempPath, rmEc);
         errorOut = "写入在替换前中断（注入故障：模拟原子提交前中断）";
         return false;
     }
     if (faultMatches(targetPath) && g_injectedFault == AtomicWriteFault::ReplaceFailure) {
-        cleanupTemp();
+        std::error_code rmEc;
+        std::filesystem::remove(tempPath, rmEc);
         errorOut = "原子替换目标文件失败（注入故障：模拟替换失败）";
         return false;
     }
-
+#ifdef _WIN32
+    if (!::MoveFileExW(tempPath.wstring().c_str(), targetPath.wstring().c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD lastErr = ::GetLastError();
+        std::error_code rmEc;
+        std::filesystem::remove(tempPath, rmEc);
+        errorOut = "原子替换目标文件失败 " + pathToUtf8(targetPath) +
+                   "（Win32 错误码 " + std::to_string(lastErr) + "）";
+        return false;
+    }
+    return true;
+#else
     if (::rename(tempPath.c_str(), targetPath.c_str()) != 0) {
         const int saved = errno;
-        cleanupTemp();
+        ::unlink(tempPath.c_str());
         errorOut = "原子替换目标文件失败 " + pathToUtf8(targetPath) +
                    "：" + std::strerror(saved);
         return false;
     }
     return true;
 #endif
+}
+
+} // namespace
+
+bool atomicWriteFile(const std::filesystem::path& targetPath,
+                     std::string_view content,
+                     std::string& errorOut) {
+    if (!checkTargetWritablePrecheck(targetPath, errorOut)) {
+        return false;
+    }
+    std::filesystem::path tempPath;
+    if (!stageTempFilePayload(targetPath, content, tempPath, nullptr, errorOut)) {
+        return false;
+    }
+    return replaceTempOntoTarget(tempPath, targetPath, errorOut);
+}
+
+bool atomicWriteFilesBatch(const std::vector<StagedFileWrite>& writes,
+                           std::string& errorOut) {
+    errorOut.clear();
+    if (writes.empty()) return true;
+
+    // Phase 1: Unified non-destructive pre-check across ALL targets BEFORE creating any dirs or files.
+    for (std::size_t i = 0; i < writes.size(); ++i) {
+        std::string preErr;
+        if (!checkTargetWritablePrecheck(writes[i].targetPath, preErr)) {
+            errorOut = (writes[i].label.empty() ? "" : (writes[i].label + "：")) + preErr;
+            return false;
+        }
+        for (std::size_t j = i + 1; j < writes.size(); ++j) {
+            if (pathsResolveToSameTarget(writes[i].targetPath, writes[j].targetPath)) {
+                errorOut = "多目标输出路径冲突：" + writes[i].label + " 与 " + writes[j].label +
+                           " 指向同一物理目标（" + pathToUtf8(writes[i].targetPath) + "）";
+                return false;
+            }
+        }
+    }
+
+    // Phase 2: Stage ALL payloads into sibling temp files BEFORE committing ANY target.
+    struct StagedItem {
+        std::filesystem::path tempPath;
+        bool existedBefore{false};
+        bool wasSymlink{false};
+        std::filesystem::path symlinkTarget;
+        std::string origBytes;
+        std::filesystem::perms origPerms{std::filesystem::perms::unknown};
+        bool committed{false};
+    };
+    std::vector<StagedItem> staged(writes.size());
+    std::vector<std::filesystem::path> createdDirs;
+
+    auto cleanupUncommittedTemps = [&]() {
+        for (auto& s : staged) {
+            if (!s.committed && !s.tempPath.empty()) {
+                std::error_code rmEc;
+                std::filesystem::remove(s.tempPath, rmEc);
+                s.tempPath.clear();
+            }
+        }
+    };
+    auto cleanupCreatedEmptyDirs = [&]() {
+        for (const auto& d : createdDirs) {
+            std::error_code rmEc;
+            std::filesystem::remove(d, rmEc); // removes only if empty
+        }
+    };
+
+    for (std::size_t i = 0; i < writes.size(); ++i) {
+        // Capture pre-commit state for rollback if a later target fails during commit
+        std::error_code lsec;
+        const auto lst = std::filesystem::symlink_status(writes[i].targetPath, lsec);
+        if (!lsec && lst.type() != std::filesystem::file_type::not_found) {
+            staged[i].existedBefore = true;
+            if (lst.type() == std::filesystem::file_type::symlink) {
+                staged[i].wasSymlink = true;
+                std::error_code rlEc;
+                staged[i].symlinkTarget = std::filesystem::read_symlink(writes[i].targetPath, rlEc);
+            } else if (lst.type() == std::filesystem::file_type::regular) {
+                staged[i].origPerms = lst.permissions();
+                std::ifstream ifs(writes[i].targetPath, std::ios::binary);
+                if (ifs) {
+                    staged[i].origBytes.assign(
+                        std::istreambuf_iterator<char>(ifs),
+                        std::istreambuf_iterator<char>());
+                }
+            }
+        }
+
+        std::string stageErr;
+        if (!stageTempFilePayload(writes[i].targetPath, writes[i].content, staged[i].tempPath,
+                                  &createdDirs, stageErr)) {
+            cleanupUncommittedTemps();
+            cleanupCreatedEmptyDirs();
+            errorOut = (writes[i].label.empty() ? "" : (writes[i].label + "：")) + stageErr;
+            return false;
+        }
+    }
+
+    // Phase 3: Commit all staged temp files; if ANY commit fails mid-batch, roll back prior commits.
+    for (std::size_t i = 0; i < writes.size(); ++i) {
+        std::string repErr;
+        if (!replaceTempOntoTarget(staged[i].tempPath, writes[i].targetPath, repErr)) {
+            staged[i].tempPath.clear();
+            cleanupUncommittedTemps();
+
+            // Best-effort rollback of already-committed targets [0 .. i-1]
+            std::size_t rollbackOkCount = 0;
+            std::size_t rollbackFailCount = 0;
+            // Temporarily disable injected fault during rollback so recovery writes can actually execute
+            ScopedAtomicWriteFault clearFaultForRollback(AtomicWriteFault::None);
+            for (std::size_t k = i; k > 0; --k) {
+                const std::size_t idx = k - 1;
+                if (!staged[idx].committed) continue;
+                bool rbOk = false;
+                if (!staged[idx].existedBefore) {
+                    std::error_code rmEc;
+                    std::filesystem::remove(writes[idx].targetPath, rmEc);
+                    rbOk = !rmEc;
+                } else if (staged[idx].wasSymlink && !staged[idx].symlinkTarget.empty()) {
+                    std::error_code rmEc, slEc;
+                    std::filesystem::remove(writes[idx].targetPath, rmEc);
+                    std::filesystem::create_symlink(staged[idx].symlinkTarget, writes[idx].targetPath, slEc);
+                    rbOk = !rmEc && !slEc;
+                } else {
+                    std::string rbErr;
+                    std::filesystem::path rbTmp;
+                    if (stageTempFilePayload(writes[idx].targetPath, staged[idx].origBytes, rbTmp, nullptr, rbErr) &&
+                        replaceTempOntoTarget(rbTmp, writes[idx].targetPath, rbErr)) {
+                        if (staged[idx].origPerms != std::filesystem::perms::unknown) {
+                            std::error_code pEc;
+                            std::filesystem::permissions(writes[idx].targetPath, staged[idx].origPerms,
+                                                         std::filesystem::perm_options::replace, pEc);
+                        }
+                        rbOk = true;
+                    }
+                }
+                if (rbOk) ++rollbackOkCount;
+                else ++rollbackFailCount;
+            }
+            cleanupCreatedEmptyDirs();
+
+            errorOut = (writes[i].label.empty() ? "" : (writes[i].label + "：")) + repErr +
+                       "（多目标提交中途回退：已恢复 " + std::to_string(rollbackOkCount) +
+                       " 项，回退失败 " + std::to_string(rollbackFailCount) + " 项）";
+            return false;
+        }
+        staged[i].committed = true;
+        staged[i].tempPath.clear();
+    }
+    return true;
 }
 
 } // namespace fpga::core

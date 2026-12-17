@@ -342,11 +342,13 @@ QStringList splitListField(const QString& text, bool splitSpaces) {
 analysis::AnalysisResult analyzeProject(const QString& projectPath, const QStringList& sourcePaths,
                                        const QString& standardId,
                                        const GuiProjectOverrides& overrides,
-                                       const std::shared_ptr<std::atomic<bool>>& cancelToken = nullptr) {
+                                       const std::shared_ptr<std::atomic<bool>>& cancelToken = nullptr,
+                                       const std::shared_ptr<std::atomic<int>>& stageToken = nullptr) {
     const auto root = filesystemPath(projectPath);
     analysis::AnalysisOptions options;
     options.standardId = standardId.toStdString();
     options.cancelToken = cancelToken;
+    options.activeStageToken = stageToken;
     options.projectRoot = root;
     std::optional<std::filesystem::path> baselinePath;
     std::vector<std::filesystem::path> fileListInputs;
@@ -2119,7 +2121,9 @@ void MainWindow::runAnalysis() {
     }
     const std::uint64_t taskId = ++activeTaskId_;
     auto cancelToken = std::make_shared<std::atomic<bool>>(false);
+    auto stageToken = std::make_shared<std::atomic<int>>(0);
     activeCancelToken_ = cancelToken;
+    activeStageToken_ = stageToken;
 
     if (messagesLog_) {
         messagesLog_->appendPlainText(tr("[分析启动 #%1] 工程：%2 · 标准：%3 · 文件数：%4")
@@ -2129,10 +2133,11 @@ void MainWindow::runAnalysis() {
     const auto standardId = standardSelector_->currentData().toString();
     const auto overrides = projectOverrides_;
     QPointer<MainWindow> self(this);
-    auto fut = QtConcurrent::run([self, taskId, cancelToken, path = projectPath_, files = sourcePaths_, standardId, overrides] {
+    auto fut = QtConcurrent::run([self, taskId, cancelToken, stageToken, path = projectPath_, files = sourcePaths_, standardId, overrides] {
         analysis::AnalysisResult res;
         try {
-            res = analyzeProject(path, files, standardId, overrides, cancelToken);
+            res = analyzeProject(path, files, standardId, overrides, cancelToken, stageToken);
+            stageToken->store(5, std::memory_order_release);
         } catch (const std::exception& ex) {
             res.errors.push_back(std::string("分析过程发生异常：") + ex.what());
             res.fatalFailure = true;

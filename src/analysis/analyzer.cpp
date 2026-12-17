@@ -1928,9 +1928,11 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         return combined;
     }
     const auto tPreprocStart = Clock::now();
+    options_.reportActiveStage(1); // Preprocess
     const auto frontendInputs=prepareFrontendInputs(sources,options_);
     const auto tPreprocEnd = Clock::now();
     combined.timings.preprocessMs = elapsedMs(tPreprocStart, tPreprocEnd);
+    options_.reportActiveStage(2); // ParseAndFileRules
     std::vector<const parser::FrontendPreprocessorResult*> frontendViews;
     frontendViews.reserve(sources.size());
     {
@@ -2141,6 +2143,7 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         combined.completeness = reduceAnalysisCompleteness(combined, options_);
         return combined;
     }
+    options_.reportActiveStage(3); // StandardRules
     const auto tStdStart = Clock::now();
     applyStandardProfile(combined,sources,options_,frontendViews,std::move(boundProject.structure));
     combined.timings.standardRulesMs = elapsedMs(tStdStart, Clock::now());
@@ -2149,6 +2152,7 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         populateGenericVisualSummaries(sources, projectConstraintsPtr, combined);
     }
     if (options_.enableYosysBackend) {
+        options_.reportActiveStage(4); // Yosys
         combined.yosysBackendRequested = true;
         const auto tYosysStart = Clock::now();
         const auto yosysReport = runYosysNetlistEnhancement(sources, options_, combined);
