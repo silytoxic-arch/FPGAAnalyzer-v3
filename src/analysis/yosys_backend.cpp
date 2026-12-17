@@ -4,6 +4,7 @@
 #include "analysis/standard_profiles.h"
 #include "core/mini_json.h"
 #include "core/platform_path.h"
+#include "core/safe_file_io.h"
 #include "parser/design_parser.h"
 #if defined(FPGA_HAS_RUST_KERNEL)
 #include "rust_bridge/fpga_rust_ffi.h"
@@ -3080,14 +3081,23 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
         secondaryDirIndexBuilt = true;
         const std::size_t n = extraSourceResourceDirs.size();
         for (std::size_t idx = 0; idx < n; ++idx) {
+            const auto& dirPath = extraSourceResourceDirs[idx];
             std::error_code dirEc;
-            std::filesystem::directory_iterator it(extraSourceResourceDirs[idx], dirEc);
+            if (core::detail::queryInjectedDirEnumStartFault(dirPath, dirEc)) {
+                fallbackDirIndices.push_back(idx);
+                res.uncertainDynamicDep = true;
+                if (res.uncertainReason.empty()) {
+                    res.uncertainReason = "secondary_dir_enum_failed:" + core::pathToUtf8(dirPath);
+                }
+                continue;
+            }
+            std::filesystem::directory_iterator it(dirPath, dirEc);
             if (dirEc) {
                 fallbackDirIndices.push_back(idx);
                 if (dirEc != std::errc::no_such_file_or_directory) {
                     res.uncertainDynamicDep = true;
                     if (res.uncertainReason.empty()) {
-                        res.uncertainReason = "secondary_dir_enum_failed:" + core::pathToUtf8(extraSourceResourceDirs[idx]);
+                        res.uncertainReason = "secondary_dir_enum_failed:" + core::pathToUtf8(dirPath);
                     }
                 }
                 continue;
@@ -3095,23 +3105,41 @@ PreDiscoveryResult discoverPreSynthesisDependencies(
             bool ok = true;
             bool hasNonAsciiEntry = false;
             std::unordered_set<std::string> dirLowerNames;
-            for (const auto end = std::filesystem::directory_iterator{}; it != end; it.increment(dirEc)) {
-                if (dirEc) {
-                    ok = false;
-                    res.uncertainDynamicDep = true;
-                    if (res.uncertainReason.empty()) {
-                        res.uncertainReason = "secondary_dir_enum_failed:" + core::pathToUtf8(extraSourceResourceDirs[idx]);
-                    }
-                    break;
-                }
+            const auto end = std::filesystem::directory_iterator{};
+            std::size_t completedEntries = 0;
+            // M3-C-RF03: Per C++ [fs.dir.itr.members], `it.increment(dirEc)` sets BOTH `dirEc != 0`
+            // AND resets `it` to `end` on error. Checking `dirEc` ONLY inside a `for (; it != end; it.increment(dirEc))`
+            // body misses errors that transition `it` to `end`! Always inspect `dirEc` immediately
+            // after EVERY increment AND after loop exit; NEVER index a partially enumerated directory.
+            while (it != end) {
                 const std::string fname = core::pathToUtf8(it->path().filename());
                 if (!isPureAsciiEntryName(fname)) {
                     hasNonAsciiEntry = true;
                     break; // Non-ASCII entry may fold/normalize to an ASCII query on APFS/NTFS
                 }
                 dirLowerNames.insert(toAsciiLower(fname));
+                ++completedEntries;
+                dirEc.clear();
+                it.increment(dirEc);
+                if (!dirEc && core::detail::queryInjectedDirEnumIncrementFault(
+                                  dirPath, completedEntries, it == end, dirEc)) {
+                    it = end; // Mirror exact C++ standard behavior: increment error sets it = end
+                }
+                if (dirEc) {
+                    ok = false;
+                    break;
+                }
             }
-            if (!ok || hasNonAsciiEntry) {
+            if (dirEc) {
+                ok = false;
+            }
+            if (!ok) {
+                res.uncertainDynamicDep = true;
+                if (res.uncertainReason.empty()) {
+                    res.uncertainReason = "secondary_dir_enum_failed:" + core::pathToUtf8(dirPath);
+                }
+                fallbackDirIndices.push_back(idx);
+            } else if (hasNonAsciiEntry) {
                 fallbackDirIndices.push_back(idx);
             } else {
                 for (const auto& lowerName : dirLowerNames) {

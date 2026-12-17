@@ -1,20 +1,28 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace fpga::core {
 
-// Returns a stable OS physical identity key for an existing path:
+// Returns a stable OS physical identity key for an existing path (following symlinks):
 // - POSIX: "I:<st_dev>:<st_ino>"
 // - Windows: "W128:<vol>:<hex16>" or "W64:<vol>:<hi>:<lo>"
 // Returns std::nullopt if the path does not exist or metadata cannot be read.
 [[nodiscard]] std::optional<std::string>
 physicalFileIdentityKey(const std::filesystem::path& path);
+
+// Returns a stable OS physical identity key for the directory entry itself (NOT following symlinks):
+// - POSIX: lstat -> "L:<st_dev>:<st_ino>"
+// - Windows: FILE_FLAG_OPEN_REPARSE_POINT -> "WL128:..." / "WL64:..."
+[[nodiscard]] std::optional<std::string>
+linkEntryIdentityKey(const std::filesystem::path& path);
 
 // Returns a best-effort normalized identity key for a path that may or may not exist:
 // - If the path exists, returns physicalFileIdentityKey(path).
@@ -26,10 +34,24 @@ targetIdentityKeyForWrite(const std::filesystem::path& path);
 
 // Returns true if `a` and `b` refer to the same physical file or would resolve to the
 // same target location upon creation (covering symlinks, hard links, directory aliases,
-// case aliases on case-insensitive volumes, and relative/absolute forms).
+// actual volume case/Unicode/NFC semantics, and relative/absolute forms).
 [[nodiscard]] bool
 pathsResolveToSameTarget(const std::filesystem::path& a,
                          const std::filesystem::path& b);
+
+// M3-C-RF02: Unified conflict check between two output paths BEFORE any directory or file creation.
+// Detects:
+// 1. Same physical file / symlink / hardlink / dangling-symlink destination collision.
+// 2. Parent-child / file-vs-ancestor-directory collision (e.g. `out` vs `out/file.json` in either order,
+//    including through symlinked/junctioned ancestors and `..`).
+// 3. Uncreated sibling name equivalence under the target directory's ACTUAL OS volume semantics
+//    (e.g. `K.xml` vs `K.xml`, `Report` vs `report`, NFC vs NFD on APFS; Win32 case/trailing dot/space/8.3).
+// Returns true if a conflict exists (or equivalence cannot be safely disproved — fail-closed)
+// and populates `reasonOut`.
+[[nodiscard]] bool
+checkOutputPathPairConflict(const std::filesystem::path& a,
+                            const std::filesystem::path& b,
+                            std::string& reasonOut);
 
 // Checks whether `outputPath` collides with any path in `protectedPaths`.
 // If a collision is found, returns the colliding protected path.
@@ -37,15 +59,21 @@ pathsResolveToSameTarget(const std::filesystem::path& a,
 findProtectedPathCollision(const std::filesystem::path& outputPath,
                            const std::vector<std::filesystem::path>& protectedPaths);
 
-// Controlled fault-injection mode for unit tests (NEVER exhausts real disk!).
+// Controlled fault-injection modes — ONLY active in test builds linking `fpga_test_hooks_test`.
+// Production binaries (`fpga_analyzer_cli`, `fpga_analyzer`) link `fpga_test_hooks_prod`, where
+// all fault queries unconditionally return None / false with zero fault-injection capability.
 enum class AtomicWriteFault {
     None,
     DiskFullOnWrite,
     ReplaceFailure,
-    InterruptBeforeReplace
+    InterruptBeforeReplace,
+    BackupFailure,
+    BackupShortRead,
+    RollbackFailure,
+    ConcurrentTargetReplace
 };
 
-// Scoped fault-injection guard for unit tests only.
+// Scoped fault-injection guard for unit tests ONLY (implemented exclusively in `fpga_test_hooks_test`).
 class ScopedAtomicWriteFault {
 public:
     explicit ScopedAtomicWriteFault(AtomicWriteFault fault,
@@ -59,22 +87,70 @@ private:
     std::optional<std::filesystem::path> prevMatch_;
 };
 
-// M3-C-R02: Non-destructive pre-check of effective write permissions, read-only attributes,
-// directory/symlink validity, and writable parent/ancestor directory for `targetPath`.
-// Does NOT modify target permissions, create directories, or write any bytes.
+// Optional independent rollback-failure guard so tests can trigger commit failure on target B
+// while simultaneously injecting rollback failure on target A (test-only build unit).
+class ScopedRollbackFailureFault {
+public:
+    explicit ScopedRollbackFailureFault(std::optional<std::filesystem::path> targetMatch = std::nullopt);
+    ~ScopedRollbackFailureFault();
+    ScopedRollbackFailureFault(const ScopedRollbackFailureFault&) = delete;
+    ScopedRollbackFailureFault& operator=(const ScopedRollbackFailureFault&) = delete;
+
+private:
+    bool prevEnabled_;
+    std::optional<std::filesystem::path> prevMatch_;
+};
+
+// M3-C-RF03: Controlled directory-enumeration fault modes for testing `directory_iterator` error
+// handling (start failure, after-first, middle, last-increment where `it == end && ec != 0`).
+// ONLY active in test builds linking `fpga_test_hooks_test`.
+enum class DirEnumFaultMode {
+    None,
+    StartFailure,
+    FailAfterStep,      // fails increment after N entries (stepIndex == targetStep)
+    FailOnLastIncrement // fails on the final increment that transitions iterator to end
+};
+
+class ScopedDirEnumFault {
+public:
+    explicit ScopedDirEnumFault(DirEnumFaultMode mode,
+                                std::optional<std::filesystem::path> dirMatch = std::nullopt,
+                                std::size_t targetStep = 1);
+    ~ScopedDirEnumFault();
+    ScopedDirEnumFault(const ScopedDirEnumFault&) = delete;
+    ScopedDirEnumFault& operator=(const ScopedDirEnumFault&) = delete;
+
+private:
+    DirEnumFaultMode prevMode_;
+    std::optional<std::filesystem::path> prevMatch_;
+    std::size_t prevStep_;
+};
+
+namespace detail {
+[[nodiscard]] AtomicWriteFault queryInjectedAtomicWriteFault(const std::filesystem::path& targetPath);
+[[nodiscard]] bool queryInjectedRollbackFailure(const std::filesystem::path& targetPath);
+[[nodiscard]] bool queryInjectedDirEnumStartFault(const std::filesystem::path& dirPath, std::error_code& ecOut);
+[[nodiscard]] bool queryInjectedDirEnumIncrementFault(const std::filesystem::path& dirPath,
+                                                      std::size_t completedEntries,
+                                                      bool iteratorReachedEnd,
+                                                      std::error_code& ecOut);
+} // namespace detail
+
+// M3-C-R02 / M3-C-RF02: Non-destructive pre-check of target type (rejects directories, FIFOs,
+// sockets, block/char devices, Win32 pipes/devices, and unknown types without blocking or opening
+// special files), effective write permissions, read-only attributes, and writable parent/ancestor
+// directory for `targetPath`. Does NOT modify target permissions, create directories, or write bytes.
 [[nodiscard]] bool
 checkTargetWritablePrecheck(const std::filesystem::path& targetPath,
                             std::string& errorOut);
 
 // Atomically writes `content` to `targetPath`:
-// 1. Runs `checkTargetWritablePrecheck` (effective OS write permission & parent writability).
-// 2. Creates a unique temporary file in the same parent directory (`O_CREAT|O_EXCL|O_NOFOLLOW` on POSIX,
-//    `CREATE_NEW` on Windows).
-// 3. Writes all bytes checking short writes and I/O errors.
-// 4. Flushes / syncs / closes checking close errors.
-// 5. Atomically replaces `targetPath` (`rename` on POSIX, `MoveFileExW(MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)` on Windows).
-// 6. On ANY failure, removes the temporary file so no partial artifact or orphan temp file remains,
-//    leaving an existing target byte-for-byte untouched and a non-existent target still absent.
+// 1. Runs `checkTargetWritablePrecheck` (special-file guard, effective OS write perms, parent writability).
+// 2. Snapshots pre-commit target identity and rejects concurrent target replacement right before commit.
+// 3. Stages payload into a unique sibling temp file (`O_CREAT|O_EXCL|O_NOFOLLOW` / `CREATE_NEW`),
+//    verifies complete write, fsyncs/flushes, and closes checking errors.
+// 4. Atomically replaces `targetPath` (`rename` / `MoveFileExW`).
+// 5. On ANY failure, removes the temporary file so no partial artifact or orphan temp file remains.
 [[nodiscard]] bool
 atomicWriteFile(const std::filesystem::path& targetPath,
                 std::string_view content,
@@ -86,13 +162,18 @@ struct StagedFileWrite {
     std::string content;
 };
 
-// M3-C-R02: Multi-target precheck + stage + commit with best-effort rollback on mid-commit failure.
-// 1. Pre-checks ALL targets (effective permissions, parent dirs, no cross-target physical aliasing)
-//    BEFORE touching any file or creating any directory.
-// 2. Stages ALL payloads into unique sibling temp files and fsyncs/closes them BEFORE replacing any target.
-// 3. Captures backups of existing targets, then commits replacements; if any mid-commit replacement fails,
-//    removes remaining staged temps and restores/removes already-committed targets on a best-effort basis,
-//    reporting exact rollback status in `errorOut`.
+// M3-C-RF01 / M3-C-RF02: Multi-target precheck + stage + same-volume backup + commit + verified rollback.
+// 1. Phase 1: Pre-checks ALL targets (special files, effective perms, parent dirs) AND pairwise conflicts
+//    (same physical file, parent-child directory/file conflicts, real-volume uncreated sibling equivalence)
+//    BEFORE creating any directory or temp file.
+// 2. Phase 2: Stages ALL payloads into unique sibling temp files and snapshots pre-commit target identity.
+// 3. Phase 3a: Verifies no concurrent replacement and creates reliable same-volume backups of ALL existing
+//    targets BEFORE overwriting ANY target (preserving unreadable 0200 files, hardlink inodes, symlinks,
+//    permissions, and ACLs without treating failed reads as empty files). Any backup failure aborts cleanly
+//    with zero targets committed.
+// 4. Phase 3b: Commits all replacements; on mid-batch failure, rolls back in reverse order, verifies every
+//    restored target's identity/type/size/perms/link, NEVER deletes an unverified sole backup, and reports
+//    exact recovery counts plus preserved backup locations on rollback failure.
 [[nodiscard]] bool
 atomicWriteFilesBatch(const std::vector<StagedFileWrite>& writes,
                       std::string& errorOut);

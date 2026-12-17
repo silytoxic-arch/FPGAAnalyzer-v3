@@ -523,10 +523,10 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     std::error_code cwdEc;
     const auto invocationCwd = std::filesystem::current_path(cwdEc);
     if (cwdEc || invocationCwd.empty()) return std::nullopt;
-    // M3-C-R01: Bump semantic fingerprint domain tag (v6 -> v7) so any historical M3-C static cache
-    // entry that could have omitted Unicode-equivalent secondary ROM dependencies (e.g. U+212A Kelvin)
+    // M3-C-R01 / M3-C-RF03: Bump semantic fingerprint domain tag (v7 -> v8) so any historical
+    // M3-C / M3-C-R static cache entry produced before the directory_iterator::increment(ec) fix
     // is strictly isolated read-only without modifying or deleting user cache files.
-    hashBytes(h, "disk-report-v7-unicode-safe-m3cr");
+    hashBytes(h, "disk-report-v8-rf03-enum-safe");
     hashBytes(h, kDiskCacheMagic);
     hashBytes(h, info.version);
     hashBytes(h, format);

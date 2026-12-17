@@ -759,12 +759,13 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
         if (exportRulesetPath) outs.push_back({"--export-ruleset", *exportRulesetPath});
         if (outs.empty()) return true;
 
-        // Pairwise output alias / physical collision check
+        // Pairwise output alias / parent-child / real-volume uncreated sibling collision check (M3-C-RF02)
         for (std::size_t i = 0; i < outs.size(); ++i) {
             for (std::size_t j = i + 1; j < outs.size(); ++j) {
-                if (core::pathsResolveToSameTarget(outs[i].path, outs[j].path)) {
-                    err << "输出路径冲突：" << outs[i].flag << " 与 " << outs[j].flag
-                        << " 指向同一物理文件（" << core::pathToUtf8(outs[i].path) << "）。\n";
+                std::string conflictReason;
+                if (core::checkOutputPathPairConflict(outs[i].path, outs[j].path, conflictReason)) {
+                    err << "输出路径冲突（" << outs[i].flag << " 与 " << outs[j].flag
+                        << "）：" << conflictReason << "。\n";
                     return false;
                 }
             }

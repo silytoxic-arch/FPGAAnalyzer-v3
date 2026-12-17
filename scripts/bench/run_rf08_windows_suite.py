@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""M3-C-RF08 Windows Non-Release Verification Suite (runs on windows-2022 runner).
+Covers:
+- RF01: Real NTFS Deny-Read write-only ACL (icacls /deny user:(R)) counterpart of POSIX 0200,
+        READONLY attribute (+R), NTFS Deny-Write ACL (icacls /deny user:(W)), hardlink preservation
+- RF02: out vs out/file.json fwd/rev, Report.out vs report.out, K.xml vs Kelvin volume probe,
+        NTFS Junction (mklink /J), trailing dot/space, 8.3 short name probe, Win32 NUL/CON,
+        valid distinct 4-target export (JSON + XML + Baseline + Ruleset)
+- RF03: 3/4/5/10/100 dirs case-alias ROM protection + volume probe + ON L2 cold/hit/ROM-modify
+- RF05: Win32 [int64] 2-level process-tree negative controls (leaked, confirmed_none, unconfirmed),
+        20x cross-process start/stop, verified-hit-before-corruption L2 recovery (ON)
+- RF08: Relocated Chinese+space portable bundle causal bundled tools/yosys.exe (clean PATH/env),
+        REAL cross-version sandbox upgrade (official verified v3.1.0 Setup.exe -> Final 3.2.0 Setup.exe)
+        with config/project preservation, version transition check, bundled Yosys check, & silent uninstall."""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+
+
+def sha256_file(p: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for ch in iter(lambda: f.read(65536), b""):
+            h.update(ch)
+    return h.hexdigest()
+
+
+def run_cmd(cmd: list[str], cwd: pathlib.Path | None = None, env: dict | None = None, timeout: int = 180) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+
+
+def get_short_path_win(p: pathlib.Path) -> str | None:
+    if os.name != "nt":
+        return None
+    buf = ctypes.create_unicode_buffer(1024)
+    n = ctypes.windll.kernel32.GetShortPathNameW(str(p), buf, len(buf))
+    if n <= 0 or n >= len(buf):
+        return None
+    return buf.value
+
+
+def query_win_descendants(root_pid: int, force_fail: bool = False) -> dict:
+    """Real Windows descendant process-tree check via PowerShell CIM (checks exit code; NEVER hardcodes 0!)."""
+    if force_fail:
+        r = run_cmd(["cmd", "/c", "exit", "7"])
+        return {"status": "unconfirmed", "query_rc": r.returncode, "descendants": []}
+    ps = (
+        f"$all = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name; "
+        f"$byP = @{{}}; foreach ($p in $all) {{ $pp = [int64]$p.ParentProcessId; if (-not $byP.ContainsKey($pp)) {{ $byP[$pp] = @() }}; $byP[$pp] += $p }}; "
+        f"$stack = New-Object System.Collections.Stack; $stack.Push([int64]{root_pid}); $seen = @{{[int64]{root_pid}=$true}}; $out = @(); "
+        f"while ($stack.Count -gt 0) {{ $cur = [int64]$stack.Pop(); if ($byP.ContainsKey($cur)) {{ foreach ($ch in $byP[$cur]) {{ $cp = [int64]$ch.ProcessId; if (-not $seen.ContainsKey($cp)) {{ $seen[$cp]=$true; $out += @{{ProcessId=$cp; ParentProcessId=[int64]$ch.ParentProcessId; Name=$ch.Name}}; $stack.Push($cp) }} }} }} }}; "
+        f"if ($out.Count -eq 0) {{ '[]' }} else {{ ConvertTo-Json -InputObject $out -Compress }}"
+    )
+    r = run_cmd(["pwsh", "-NoProfile", "-Command", ps], timeout=30)
+    if r.returncode != 0:
+        return {"status": "unconfirmed", "query_rc": r.returncode, "stderr": r.stderr[:200], "descendants": []}
+    raw = r.stdout.strip()
+    if not raw or raw == "null" or raw == "[]":
+        return {"status": "confirmed_none", "query_rc": 0, "descendants": []}
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        data = [data]
+    desc = [d for d in data if str(d.get("Name", "")).lower() not in ("pwsh.exe", "powershell.exe", "conhost.exe")]
+    return {"status": "confirmed_none" if not desc else "leaked", "query_rc": 0, "descendants": desc}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cli", required=True)
+    ap.add_argument("--rust-mode", choices=["ON", "OFF"], required=True)
+    ap.add_argument("--yosys", required=True)
+    ap.add_argument("--out-json", required=True)
+    ap.add_argument("--portable-zip", default="")
+    ap.add_argument("--setup-exe", default="")
+    ap.add_argument("--old-v310-setup-exe", default="")
+    args = ap.parse_args()
+
+    cli = pathlib.Path(args.cli).resolve()
+    yosys = pathlib.Path(args.yosys).resolve()
+    out_json = pathlib.Path(args.out_json).resolve()
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    work = pathlib.Path(tempfile.mkdtemp(prefix="fpga_rf08_win_"))
+
+    checks = []
+    cur_user = os.environ.get("USERNAME", "")
+
+    def rec(name: str, ok: bool, detail: dict):
+        checks.append({"name": name, "passed": ok, **detail})
+        print(f"[{'PASS' if ok else 'FAIL'}] {name}: {detail}", flush=True)
+
+    try:
+        # 0. Volume capability probe
+        vprobe = work / "vol_probe"
+        vprobe.mkdir()
+        (vprobe / "K.hex").write_text("V\n", encoding="utf-8")
+        case_insens = (vprobe / "k.hex").exists()
+        kelvin_equiv = (vprobe / "\u212a.hex").exists()
+        (vprobe / "caf\u00e9.hex").write_text("V\n", encoding="utf-8")
+        nfc_nfd_equiv = (vprobe / "cafe\u0301.hex").exists()
+        long_probe = vprobe / "LongFilenameFor83Probe.txt"
+        long_probe.write_text("SHORT\n", encoding="utf-8")
+        sp = get_short_path_win(long_probe)
+        short83_enabled = bool(sp and pathlib.Path(sp).name != long_probe.name and "~" in pathlib.Path(sp).name)
+        rec("win_volume_capability_probe", True, {
+            "case_insensitive": case_insens,
+            "kelvin_equiv": kelvin_equiv,
+            "nfc_nfd_equiv": nfc_nfd_equiv,
+            "short83_enabled": short83_enabled,
+            "short83_sample": pathlib.Path(sp).name if sp else "",
+        })
+
+        # 1. RF01 Windows P0 Counterpart: NTFS Deny-Read (write-only ACL) base.json + out vs out/file.json
+        p_rf01 = work / "rf01_win"
+        p_rf01.mkdir()
+        top_v = p_rf01 / "top.v"
+        top_v.write_text("module top(input wire clk, input wire d, output reg q); always @(posedge clk) q = d; endmodule\n", encoding="utf-8")
+        base_j = p_rf01 / "base.json"
+        r_seed = run_cmd([str(cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
+                          "--write-baseline", str(base_j), str(top_v)], cwd=p_rf01)
+        assert r_seed.returncode == 0 and base_j.is_file() and base_j.stat().st_size > 0
+        orig_bytes = base_j.read_bytes()
+        orig_sha = sha256_file(base_j)
+
+        r_dr = run_cmd(["icacls", str(base_j), "/deny", f"{cur_user}:(RD)"])
+        if r_dr.returncode == 0:
+            # Verify base.json is unreadable now
+            unreadable_confirmed = False
+            try:
+                base_j.read_bytes()
+            except PermissionError:
+                unreadable_confirmed = True
+            r_p0 = run_cmd([str(cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
+                            "--write-baseline", str(base_j),
+                            "--export-hierarchy-xml", str(p_rf01 / "out"),
+                            "-o", str(p_rf01 / "out/file.json"),
+                            str(top_v)], cwd=p_rf01)
+            run_cmd(["icacls", str(base_j), "/remove:d", cur_user])
+            after_bytes = base_j.read_bytes()
+            rec("win_rf01_ntfs_deny_read_p0_counterexample",
+                unreadable_confirmed and r_p0.returncode == 2 and after_bytes == orig_bytes and sha256_file(base_j) == orig_sha and not (p_rf01 / "out").exists(),
+                {"unreadable_confirmed": unreadable_confirmed, "rc": r_p0.returncode, "orig_len": len(orig_bytes), "after_len": len(after_bytes), "sha_intact": sha256_file(base_j) == orig_sha, "stderr": r_p0.stderr[:220]})
+        else:
+            rec("win_rf01_ntfs_deny_read_p0_counterexample", False, {"icacls_err": r_dr.stderr})
+
+        # RF01 READONLY (+R) + NTFS Deny-Write ACL + Hardlink preservation
+        xml_ex = p_rf01 / "hier.xml"
+        xml_ex.write_text("ORIG_XML\n", encoding="utf-8")
+        xml_hl = p_rf01 / "hier_hl.xml"
+        r_hl = run_cmd(["cmd", "/c", "mklink", "/H", str(xml_hl), str(xml_ex)])
+        xml_sha = sha256_file(xml_ex)
+        ro_rep = p_rf01 / "ro_rep.json"
+        ro_rep.write_text("ORIG_RO\n", encoding="utf-8")
+        run_cmd(["attrib", "+R", str(ro_rep)])
+        r_ro = run_cmd([str(cli), "--format", "json", "--fail-on", "none", "--export-hierarchy-xml", str(xml_ex), "-o", str(ro_rep), str(top_v)], cwd=p_rf01)
+        run_cmd(["attrib", "-R", str(ro_rep)])
+        rec("win_rf01_readonly_multi_target_and_hardlink",
+            r_ro.returncode == 2 and sha256_file(xml_ex) == xml_sha and (not xml_hl.exists() or os.path.samefile(xml_ex, xml_hl)) and ro_rep.read_text() == "ORIG_RO\n",
+            {"rc": r_ro.returncode, "xml_intact": sha256_file(xml_ex) == xml_sha, "hl_created": r_hl.returncode == 0})
+
+        acl_rep = p_rf01 / "acl_deny_write.json"
+        acl_rep.write_text("ORIG_ACL\n", encoding="utf-8")
+        r_dw = run_cmd(["icacls", str(acl_rep), "/deny", f"{cur_user}:(W)"])
+        if r_dw.returncode == 0:
+            r_acl = run_cmd([str(cli), "--format", "json", "--fail-on", "none", "--export-hierarchy-xml", str(xml_ex), "-o", str(acl_rep), str(top_v)], cwd=p_rf01)
+            run_cmd(["icacls", str(acl_rep), "/remove:d", cur_user])
+            rec("win_rf01_ntfs_acl_deny_write_no_partial_write",
+                r_acl.returncode == 2 and sha256_file(xml_ex) == xml_sha and acl_rep.read_text() == "ORIG_ACL\n",
+                {"rc": r_acl.returncode, "xml_intact": sha256_file(xml_ex) == xml_sha})
+        else:
+            rec("win_rf01_ntfs_acl_deny_write_no_partial_write", False, {"icacls_err": r_dw.stderr})
+
+        # 2. RF02 Windows Conflicts: out vs out/file.json fwd/rev, case, Kelvin volume probe, Junction, trailing dot/space, 8.3, NUL/CON, valid 4-target
+        p_rf02 = work / "rf02_win"
+        p_rf02.mkdir()
+        for rev in (False, True):
+            d = p_rf02 / ("pc_rev" if rev else "pc_fwd")
+            d.mkdir()
+            pA = d / ("out/file.json" if rev else "out")
+            pB = d / ("out" if rev else "out/file.json")
+            r = run_cmd([str(cli), "--format", "json", "--fail-on", "none", "--export-hierarchy-xml", str(pA), "-o", str(pB), str(top_v)], cwd=d)
+            rec(f"win_rf02_parent_child_{'rev' if rev else 'fwd'}", r.returncode == 2 and not (d / "out").exists(), {"rc": r.returncode})
+
+        d_case = p_rf02 / "case_pair"
+        d_case.mkdir()
+        r_case = run_cmd([str(cli), "--format", "json", "--fail-on", "none",
+                          "--export-hierarchy-xml", str(d_case / "Report.out"),
+                          "-o", str(d_case / "report.out"), str(top_v)], cwd=d_case)
+        rec("win_rf02_uncreated_case_pair", r_case.returncode == 2 and not (d_case / "Report.out").exists(), {"rc": r_case.returncode})
+
+        d_kel = p_rf02 / "kelvin_pair"
+        d_kel.mkdir()
+        r_kel = run_cmd([str(cli), "--format", "json", "--fail-on", "none",
+                         "--export-hierarchy-xml", str(d_kel / "K.xml"),
+                         "-o", str(d_kel / "\u212a.xml"), str(top_v)], cwd=d_kel)
+        kel_ok = (r_kel.returncode == 2) if kelvin_equiv else (r_kel.returncode == 0 and (d_kel / "K.xml").is_file() and (d_kel / "\u212a.xml").is_file())
+        rec("win_rf02_uncreated_kelvin_matches_volume", kel_ok, {"kelvin_equiv": kelvin_equiv, "rc": r_kel.returncode})
+
+        # Junction (mklink /J) to input source directory
+        d_junc = p_rf02 / "junc_test"
+        d_junc.mkdir()
+        junc_link = d_junc / "src_junction"
+        r_mkj = run_cmd(["cmd", "/c", "mklink", "/J", str(junc_link), str(p_rf01)])
+        if r_mkj.returncode == 0:
+            top_sha = sha256_file(top_v)
+            r_j = run_cmd([str(cli), "--format", "json", "--fail-on", "none", "-o", str(junc_link / "top.v"), str(top_v)], cwd=d_junc)
+            rec("win_rf02_junction_protects_input", r_j.returncode == 2 and sha256_file(top_v) == top_sha, {"rc": r_j.returncode})
+        else:
+            rec("win_rf02_junction_protects_input", False, {"mklink_err": r_mkj.stderr})
+
+        # Trailing dot / space alias
+        d_tr = p_rf02 / "trailing"
+        d_tr.mkdir()
+        r_tr = run_cmd([str(cli), "--format", "json", "--fail-on", "none",
+                        "--export-hierarchy-xml", str(d_tr / "rep.out"),
+                        "-o", str(d_tr / "rep.out."), str(top_v)], cwd=d_tr)
+        rec("win_rf02_trailing_dot_conflict", r_tr.returncode == 2 and not (d_tr / "rep.out").exists(), {"rc": r_tr.returncode})
+
+        # 8.3 short name alias if enabled on runner volume
+        if short83_enabled:
+            d_83 = p_rf02 / "short83"
+            d_83.mkdir()
+            long_v = d_83 / "VeryLongVerilogSourceName.v"
+            long_v.write_text("module longm(input wire a, output wire y); assign y = a; endmodule\n", encoding="utf-8")
+            sp_v = get_short_path_win(long_v)
+            long_sha = sha256_file(long_v)
+            r_83 = run_cmd([str(cli), "--format", "json", "--fail-on", "none", "-o", str(sp_v), str(long_v)], cwd=d_83)
+            rec("win_rf02_83_short_name_protects_input", r_83.returncode == 2 and sha256_file(long_v) == long_sha, {"rc": r_83.returncode, "short_path": sp_v})
+        else:
+            rec("win_rf02_83_short_name_probe_not_enabled_on_volume", True, {"short83_enabled": False, "note": "NTFS runner volume has 8.3 short names disabled"})
+
+        # Win32 reserved device NUL rejected (non-blocking)
+        r_nul = run_cmd([str(cli), "--format", "json", "--fail-on", "none", "-o", "NUL", str(top_v)], cwd=p_rf02)
+        rec("win_rf02_reserved_device_nul_rejected", r_nul.returncode == 2, {"rc": r_nul.returncode, "stderr": r_nul.stderr[:160]})
+
+        # Valid 4 distinct outputs simultaneously
+        d_ok4 = p_rf02 / "valid_4"
+        (d_ok4 / "dirA").mkdir(parents=True)
+        (d_ok4 / "dirB").mkdir(parents=True)
+        r_4 = run_cmd([str(cli), "--format", "json", "--fail-on", "none",
+                       "--export-hierarchy-xml", str(d_ok4 / "dirA/same.out"),
+                       "-o", str(d_ok4 / "dirB/same.out"),
+                       "--write-baseline", str(d_ok4 / "base.json"),
+                       "--export-ruleset", str(d_ok4 / "rules.json"),
+                       str(top_v)], cwd=d_ok4)
+        ok4 = (
+            r_4.returncode == 0
+            and "<DesignHierarchy" in (d_ok4 / "dirA/same.out").read_text(encoding="utf-8")
+            and "summary" in json.loads((d_ok4 / "dirB/same.out").read_text(encoding="utf-8"))
+            and "fpga-lint-baseline" in (d_ok4 / "base.json").read_text(encoding="utf-8")
+            and "rules" in json.loads((d_ok4 / "rules.json").read_text(encoding="utf-8"))
+        )
+        rec("win_rf02_valid_4_distinct_outputs", ok4, {"rc": r_4.returncode})
+
+        # 3. RF03 Multi-dir ROM protection (3, 4, 5, 10, 100 dirs) + ON L2 cold/hit/ROM-modify
+        for ndirs in (3, 4, 5, 10, 100):
+            pr = work / f"rom_{ndirs}d"
+            pkg = pr / "pkg"
+            for i in range(ndirs):
+                d = pkg / f"d{i}"
+                d.mkdir(parents=True)
+                if i == 0:
+                    (d / "m0.v").write_text('module m0(input wire clk, output reg [7:0] q); reg [7:0] mem[0:1]; initial $readmemh("K.hex", mem); always @(posedge clk) q <= mem[0]; endmodule\n', encoding="utf-8")
+                else:
+                    (d / f"m{i}.v").write_text(f"module m{i}(input wire a, output wire y); assign y = a; endmodule\n", encoding="utf-8")
+            rom_case = pkg / "d1" / "k.hex"
+            rom_case.write_text("AA\nBB\n", encoding="utf-8")
+            orig_rom_sha = sha256_file(rom_case)
+            r = run_cmd([str(cli), "--format", "json", "--fail-on", "none", "-o", str(rom_case), str(pkg)], cwd=pr)
+            ok = (r.returncode == 2 and sha256_file(rom_case) == orig_rom_sha) if case_insens else (r.returncode == 0)
+            rec(f"win_rf03_case_alias_{ndirs}d", ok, {"rc": r.returncode, "sha_intact": sha256_file(rom_case) == orig_rom_sha})
+
+        if args.rust_mode == "ON":
+            pr4 = work / "rom_4d"
+            pkg4 = pr4 / "pkg"
+            rom4 = pkg4 / "d1" / "k.hex"
+            l2_rom = work / "rf03_l2_rom"
+            o1, o2, o3, o4 = work / "rf03_cold.json", work / "rf03_hit.json", work / "rf03_mod.json", work / "rf03_nc.json"
+            r1 = run_cmd([str(cli), "--standard", "GJB10157-2021", "--yosys", "--yosys-path", str(yosys), "--yosys-cache-dir", str(l2_rom), "--format", "json", "--fail-on", "none", "-o", str(o1), str(pkg4)], cwd=pkg4 / "d1")
+            r2 = run_cmd([str(cli), "--standard", "GJB10157-2021", "--yosys", "--yosys-path", str(yosys), "--yosys-cache-dir", str(l2_rom), "--format", "json", "--fail-on", "none", "-o", str(o2), str(pkg4)], cwd=pkg4 / "d1")
+            rom4.write_text("CC\nDD\n", encoding="utf-8")
+            r3 = run_cmd([str(cli), "--standard", "GJB10157-2021", "--yosys", "--yosys-path", str(yosys), "--yosys-cache-dir", str(l2_rom), "--format", "json", "--fail-on", "none", "-o", str(o3), str(pkg4)], cwd=pkg4 / "d1")
+            r4 = run_cmd([str(cli), "--standard", "GJB10157-2021", "--yosys", "--yosys-path", str(yosys), "--no-yosys-cache", "--format", "json", "--fail-on", "none", "-o", str(o4), str(pkg4)], cwd=pkg4 / "d1")
+            j1, j2, j3, j4 = [json.loads(p.read_text(encoding="utf-8")) for p in (o1, o2, o3, o4)]
+            rec("win_rf03_yosys_l2_cold_hit_rom_invalidate",
+                r1.returncode == 0 and r2.returncode == 0 and r3.returncode == 0 and r4.returncode == 0
+                and j1["yosysCache"]["outcome"] == "miss_committed"
+                and j2["yosysCache"]["outcome"] == "hit" and j2["yosysBackend"]["processSpawned"] is False
+                and j3["yosysBackend"]["processSpawned"] is True and j3["violations"] == j4["violations"],
+                {"cold": j1["yosysCache"]["outcome"], "hit": j2["yosysCache"]["outcome"], "mod": j3["yosysCache"]["outcome"]})
+
+        # 4. RF05 Windows Process-Tree Negative Controls + 20x Cross-Proc + L2 Corruption Recovery
+        leaker = subprocess.Popen(
+            [sys.executable, "-c", "import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']); time.sleep(20)"],
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        try:
+            time.sleep(0.8)
+            q_leak = query_win_descendants(leaker.pid)
+        finally:
+            run_cmd(["taskkill", "/F", "/T", "/PID", str(leaker.pid)])
+            try:
+                leaker.wait(timeout=10)
+            except Exception:
+                pass
+        time.sleep(0.3)
+        q_clean = query_win_descendants(leaker.pid)
+        q_fail = query_win_descendants(os.getpid(), force_fail=True)
+        rec("win_rf05_proc_tree_neg_controls",
+            q_leak["status"] == "leaked" and len(q_leak.get("descendants", [])) >= 1 and q_clean["status"] == "confirmed_none" and q_fail["status"] == "unconfirmed",
+            {"during": q_leak["status"], "during_count": len(q_leak.get("descendants", [])), "after": q_clean["status"], "failed_query": q_fail["status"]})
+
+        p_cp = work / "crossproc_20x"
+        p_cp.mkdir()
+        (p_cp / "rom.hex").write_text("AA\nBB\n", encoding="utf-8")
+        (p_cp / "top.v").write_text(
+            'module top(input wire clk, input wire a, input wire en, output reg [7:0] q);\n'
+            '  reg [7:0] mem [0:1]; initial $readmemh("rom.hex", mem);\n'
+            '  always @(*) if (en) q = mem[a];\n'
+            'endmodule\n', encoding="utf-8",
+        )
+        cp_l2 = p_cp / "l2"
+        cp_ok = 0
+        for i in range(20):
+            o = p_cp / f"r{i:02d}.json"
+            if args.rust_mode == "ON" and i % 2 == 1:
+                cargs = ["--standard", "GJB10157-2021", "--yosys", "--yosys-path", str(yosys), "--yosys-cache-dir", str(cp_l2), "--format", "json", "--fail-on", "none", "-o", str(o), str(p_cp / "top.v")]
+            else:
+                cargs = ["--standard", "GJB10157-2021", "--yosys", "--yosys-path", str(yosys), "--no-yosys-cache", "--format", "json", "--fail-on", "none", "-o", str(o), str(p_cp / "top.v")]
+            ri = run_cmd([str(cli), *cargs], cwd=p_cp)
+            if ri.returncode == 0 and o.is_file() and json.loads(o.read_text(encoding="utf-8")).get("analysisCompleteness", {}).get("status") == "complete":
+                cp_ok += 1
+        q_after_cp = query_win_descendants(os.getpid())
+        rec(f"win_rf05_crossproc_20x_{args.rust_mode}", cp_ok == 20 and q_after_cp["status"] == "confirmed_none", {"rounds_passed": cp_ok, "proc": q_after_cp["status"]})
+
+        if args.rust_mode == "ON":
+            o_hit = p_cp / "l2_hit_check.json"
+            r_hit = run_cmd([str(cli), "--standard", "GJB10157-2021", "--yosys", "--yosys-path", str(yosys), "--yosys-cache-dir", str(cp_l2), "--format", "json", "--fail-on", "none", "-o", str(o_hit), str(p_cp / "top.v")], cwd=p_cp)
+            jh = json.loads(o_hit.read_text(encoding="utf-8"))
+            hit_ok = (r_hit.returncode == 0 and jh["yosysCache"]["outcome"] == "hit" and jh["yosysBackend"]["processSpawned"] is False)
+            corrupted = 0
+            for lf in cp_l2.rglob("*"):
+                if lf.is_file() and lf.stat().st_size > 64:
+                    lf.write_bytes(b"{CORRUPT_L2_WIN")
+                    corrupted += 1
+            o_rec = p_cp / "l2_rec.json"
+            r_rec = run_cmd([str(cli), "--standard", "GJB10157-2021", "--yosys", "--yosys-path", str(yosys), "--yosys-cache-dir", str(cp_l2), "--format", "json", "--fail-on", "none", "-o", str(o_rec), str(p_cp / "top.v")], cwd=p_cp)
+            jr = json.loads(o_rec.read_text(encoding="utf-8"))
+            rec("win_rf05_verified_hit_then_corrupt_l2_recover",
+                hit_ok and corrupted > 0 and r_rec.returncode == 0 and jr["yosysBackend"]["processSpawned"] is True and jr["violations"] == jh["violations"],
+                {"hit_ok": hit_ok, "corrupted_files": corrupted, "rec_outcome": jr["yosysCache"]["outcome"]})
+
+        # 5. RF08 Portable Dev Bundle Relocation (Chinese + space path, clean env, causal bundled Yosys, export & restart)
+        if args.portable_zip and pathlib.Path(args.portable_zip).is_file():
+            reloc_dir = work / "便携包 中文 空格"
+            shutil.unpack_archive(args.portable_zip, reloc_dir)
+            cli_candidates = list(reloc_dir.rglob("fpga_analyzer_cli.exe"))
+            assert cli_candidates, "fpga_analyzer_cli.exe not found in portable zip"
+            reloc_cli = cli_candidates[0]
+            reloc_root = reloc_cli.parent
+            bundled_yosys = reloc_root / "tools/yosys.exe"
+
+            clean_env = {
+                "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+                "COMSPEC": os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+                "PATH": r"C:\Windows\System32;C:\Windows",
+                "TEMP": str(work),
+                "TMP": str(work),
+                "USERPROFILE": str(work / "clean_profile"),
+                "QT_QPA_PLATFORM": "offscreen",
+            }
+            (work / "clean_profile").mkdir(exist_ok=True)
+            o_bun = work / "bundled_yosys_out.json"
+            r_bun = run_cmd([str(reloc_cli), "--standard", "GJB10157-2021", "--yosys", "--no-yosys-cache", "--require-complete-analysis", "--format", "json", "--fail-on", "none", "-o", str(o_bun), str(p_cp / "top.v")], cwd=p_cp, env=clean_env)
+            jb = json.loads(o_bun.read_text(encoding="utf-8")) if o_bun.is_file() else {}
+            bak = work / "yosys_bak.exe"
+            shutil.move(str(bundled_yosys), str(bak))
+            o_rem = work / "bundled_removed.json"
+            r_rem = run_cmd([str(reloc_cli), "--standard", "GJB10157-2021", "--yosys", "--no-yosys-cache", "--require-complete-analysis", "--format", "json", "--fail-on", "none", "-o", str(o_rem), str(p_cp / "top.v")], cwd=p_cp, env=clean_env)
+            j_rem = json.loads(o_rem.read_text(encoding="utf-8")) if o_rem.is_file() else {}
+            shutil.move(str(bak), str(bundled_yosys))
+            o_res = work / "bundled_restored.json"
+            r_res = run_cmd([str(reloc_cli), "--standard", "GJB10157-2021", "--yosys", "--no-yosys-cache", "--require-complete-analysis", "--format", "json", "--fail-on", "none", "-o", str(o_res), str(p_cp / "top.v")], cwd=p_cp, env=clean_env)
+            j_res = json.loads(o_res.read_text(encoding="utf-8")) if o_res.is_file() else {}
+            causal_bundled_ok = (
+                r_bun.returncode == 0
+                and jb.get("analysisCompleteness", {}).get("complete") is True
+                and jb.get("yosysBackend", {}).get("state") == "succeeded"
+                and jb.get("yosysBackend", {}).get("processSpawned") is True
+                and r_rem.returncode == 3
+                and j_rem.get("analysisCompleteness", {}).get("complete") is False
+                and r_res.returncode == 0
+                and j_res.get("yosysBackend", {}).get("state") == "succeeded"
+                and j_res.get("violations") == jb.get("violations")
+            )
+            rec("win_rf08_portable_bundle_reloc_chinese_causal_yosys",
+                causal_bundled_ok,
+                {"bun_rc": r_bun.returncode, "rem_rc": r_rem.returncode, "res_rc": r_res.returncode, "bundled_yosys": str(bundled_yosys)})
+
+        # 6. RF08 REAL Cross-Version Sandbox Upgrade (official verified v3.1.0 -> Final 3.2.0) + Config/Project Preservation + Silent Uninstall
+        if args.setup_exe and pathlib.Path(args.setup_exe).is_file():
+            sandbox_inst = work / "sandbox_upgrade 中文 空格"
+            user_data = work / "sandbox_user_data"
+            user_data.mkdir()
+            user_cfg = user_data / "user_config.json"
+            user_cfg.write_text(json.dumps({"standard": "GJB10157-2021", "note": "preserve_across_upgrade"}), encoding="utf-8")
+            user_cfg_sha = sha256_file(user_cfg)
+            user_proj = user_data / "user_top.v"
+            user_proj.write_text((p_cp / "top.v").read_text(encoding="utf-8"), encoding="utf-8")
+            user_proj_sha = sha256_file(user_proj)
+            (user_data / "rom.hex").write_text("AA\nBB\n", encoding="utf-8")
+
+            clean_env = {
+                "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+                "COMSPEC": os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+                "PATH": r"C:\Windows\System32;C:\Windows",
+                "TEMP": str(work), "TMP": str(work),
+                "USERPROFILE": str(work / "clean_profile"),
+            }
+            (work / "clean_profile").mkdir(exist_ok=True)
+
+            old_ver_str = ""
+            old_cli_sha = ""
+            old_rep_sha = ""
+            old_install_ok = False
+            if args.old_v310_setup_exe and pathlib.Path(args.old_v310_setup_exe).is_file():
+                r_old = run_cmd([args.old_v310_setup_exe, "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES", f"/DIR={sandbox_inst}"], timeout=180)
+                inst_cli = sandbox_inst / "fpga_analyzer_cli.exe"
+                if r_old.returncode == 0 and inst_cli.is_file():
+                    old_cli_sha = sha256_file(inst_cli)
+                    rv = run_cmd([str(inst_cli), "--version"], env=clean_env)
+                    old_ver_str = (rv.stdout + rv.stderr).strip()
+                    o_old = user_data / "v310_report.json"
+                    r_orun = run_cmd([str(inst_cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", "-o", str(o_old), str(user_proj)], cwd=user_data, env=clean_env)
+                    if r_orun.returncode == 0 and o_old.is_file():
+                        old_rep_sha = sha256_file(o_old)
+                        old_install_ok = True
+
+            # Upgrade in-place to Final 3.2.0!
+            r_upg = run_cmd([args.setup_exe, "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES", f"/DIR={sandbox_inst}"], timeout=180)
+            inst_cli = sandbox_inst / "fpga_analyzer_cli.exe"
+            inst_yosys = sandbox_inst / "tools/yosys.exe"
+            inst_yosys_present_before_uninstall = inst_yosys.is_file()
+            new_cli_sha = sha256_file(inst_cli) if inst_cli.is_file() else ""
+            rv_new = run_cmd([str(inst_cli), "--version"], env=clean_env) if inst_cli.is_file() else None
+            new_ver_str = ((rv_new.stdout + rv_new.stderr).strip()) if rv_new else ""
+            o_new = user_data / "v320_upgraded_report.json"
+            r_nrun = run_cmd([str(inst_cli), "--standard", "GJB10157-2021", "--yosys", "--no-yosys-cache", "--require-complete-analysis", "--format", "json", "--fail-on", "none", "-o", str(o_new), str(user_proj)], cwd=user_data, env=clean_env) if inst_cli.is_file() else None
+            jn = json.loads(o_new.read_text(encoding="utf-8")) if o_new.is_file() else {}
+
+            data_preserved = (
+                sha256_file(user_cfg) == user_cfg_sha
+                and sha256_file(user_proj) == user_proj_sha
+                and (not old_rep_sha or sha256_file(user_data / "v310_report.json") == old_rep_sha)
+            )
+            # Silent uninstall
+            unins = sandbox_inst / "unins000.exe"
+            r_unins = run_cmd([str(unins), "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES"], timeout=180) if unins.is_file() else None
+            time.sleep(2.0)
+            cleaned = (not inst_cli.exists()) and (not inst_yosys.exists())
+            data_preserved_after_uninstall = (sha256_file(user_cfg) == user_cfg_sha and sha256_file(user_proj) == user_proj_sha)
+
+            cross_ver_ok = (
+                old_install_ok
+                and "3.1.0" in old_ver_str
+                and r_upg.returncode == 0
+                and "3.2.0" in new_ver_str
+                and new_cli_sha == sha256_file(cli)
+                and new_cli_sha != old_cli_sha
+                and inst_yosys_present_before_uninstall
+                and r_nrun is not None and r_nrun.returncode == 0
+                and jn.get("analysisCompleteness", {}).get("complete") is True
+                and jn.get("yosysBackend", {}).get("state") == "succeeded"
+                and data_preserved
+                and r_unins is not None and r_unins.returncode == 0
+                and cleaned
+                and data_preserved_after_uninstall
+            )
+            rec("win_rf08_real_cross_version_upgrade_v310_to_final_320",
+                cross_ver_ok,
+                {
+                    "old_install_ok": old_install_ok,
+                    "old_version": old_ver_str,
+                    "old_cli_sha256": old_cli_sha,
+                    "upgrade_rc": r_upg.returncode,
+                    "new_version": new_ver_str,
+                    "new_cli_sha256": new_cli_sha,
+                    "matches_built_cli_sha256": new_cli_sha == sha256_file(cli),
+                    "upgraded_yosys_rc": r_nrun.returncode if r_nrun else -1,
+                    "data_preserved_upgrade": data_preserved,
+                    "uninstall_rc": r_unins.returncode if r_unins else -1,
+                    "cleaned_after_uninstall": cleaned,
+                    "data_preserved_uninstall": data_preserved_after_uninstall,
+                })
+
+        all_passed = all(c["passed"] for c in checks)
+        out_json.write_text(json.dumps({
+            "captured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "rust_mode": args.rust_mode,
+            "cli_sha256": sha256_file(cli),
+            "yosys_sha256": sha256_file(yosys),
+            "passed": sum(1 for c in checks if c["passed"]),
+            "total": len(checks),
+            "all_passed": all_passed,
+            "checks": checks,
+        }, indent=2, ensure_ascii=False), encoding="utf-8")
+        return 0 if all_passed else 1
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

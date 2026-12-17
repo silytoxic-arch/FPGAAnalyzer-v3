@@ -1,9 +1,9 @@
-name: M3-C-R Windows Verification (Non-Release)
+name: M3-C-R-Final Windows Verification (Non-Release)
 
 on:
   push:
     branches:
-      - ci/m3-c-r-win-verify
+      - ci/m3-c-r-final-win-verify
 
 permissions:
   contents: read
@@ -19,8 +19,30 @@ jobs:
         rust: ["ON", "OFF"]
 
     steps:
-      - name: Checkout isolated verification branch
+      - name: Checkout isolated verification branch (no credential persistence)
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Record runner, compiler, and tool versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3crf_ci_evidence"
+          New-Item -ItemType Directory -Force -Path $EvDir | Out-Null
+          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $VsVer = if (Test-Path $VsWhere) { (& $VsWhere -latest -property catalog_productDisplayVersion) -join " " } else { "unknown" }
+          @{
+            runner_os = $env:RUNNER_OS
+            runner_arch = $env:RUNNER_ARCH
+            image_os = $env:ImageOS
+            image_version = $env:ImageVersion
+            vs_version = $VsVer
+            cmake_version = ((cmake --version) | Select-Object -First 1)
+            python_version = ((python --version) -join " ")
+            git_sha = $env:GITHUB_SHA
+            rust_mode = "${{ matrix.rust }}"
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $EvDir "windows_env_versions_${{ matrix.rust }}.json")
 
       - name: Pin and verify Rust toolchain (1.88.0)
         if: matrix.rust == 'ON'
@@ -49,7 +71,7 @@ jobs:
           $Archive = "oss-cad-suite-windows-x64-20261214.tgz"
           $ExpectedSha = "e74a05aefd41193e52de77e0ffa2c5ddb99a3460b6f92727e6a836943a0b3dfb"
           $Url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/$Tag/$Archive"
-          $YosysRoot = Join-Path $env:RUNNER_TEMP "m3cr_yosys_20261214"
+          $YosysRoot = Join-Path $env:RUNNER_TEMP "m3crf_yosys_20261214"
           New-Item -ItemType Directory -Force -Path $YosysRoot | Out-Null
           $TgzPath = Join-Path $YosysRoot $Archive
           curl.exe -fsSL --retry 3 --retry-delay 5 -o $TgzPath $Url
@@ -71,7 +93,7 @@ jobs:
           }
           $VerOut = (& $YosysExe -V 2>&1) -join "`n"
           if ($LASTEXITCODE -ne 0) { throw "yosys.exe -V failed" }
-          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3cr_ci_evidence"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3crf_ci_evidence"
           New-Item -ItemType Directory -Force -Path $EvDir | Out-Null
           @{
             release_tag = $Tag
@@ -86,18 +108,31 @@ jobs:
           "QT_QPA_PLATFORM=offscreen" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "PYTHONUTF8=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Rust ON — Reuse Official package_windows.ps1 (Non-Release Build, Full CTest, Verify & Package)
+      - name: Download and verify official v3.1.0 Setup.exe for cross-version sandbox upgrade
         if: matrix.rust == 'ON'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3cr_ci_evidence"
+          $Url = "https://github.com/silytoxic-arch/FPGAAnalyzer-v3/releases/download/v3.1.0/FPGA-HDL-Static-Analyzer-3.1.0-Windows-x64-Setup.exe"
+          $ExpectedSha = "b5f308f43225e4dd798b5f01f32384eb4d948525395808449d1896a40aaef191"
+          $Dest = Join-Path $env:RUNNER_TEMP "FPGA-HDL-Static-Analyzer-3.1.0-Windows-x64-Setup.exe"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $Dest $Url
+          $ActualSha = (Get-FileHash -Path $Dest -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($ActualSha -ne $ExpectedSha) { throw "v3.1.0 installer SHA-256 mismatch: $ActualSha" }
+          "FPGA_OLD_V310_SETUP_EXE=$Dest" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Rust ON — Non-Release Build, Full CTest (178), Locked Cargo Test, 35-Pair Suite & RF08 Verification
+        if: matrix.rust == 'ON'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3crf_ci_evidence"
           New-Item -ItemType Directory -Force -Path $EvDir | Out-Null
 
           .\scripts\package_windows.ps1 -QtRoot "$env:QT_ROOT_DIR" -YosysSuiteDir "$env:FPGA_BUNDLE_YOSYS_SUITE_DIR" 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "package_windows_on.log")
           if ($LASTEXITCODE -ne 0) { throw "package_windows.ps1 failed" }
 
-          # Export exact CTest name list & re-verify Run 49559405038 original 7 tests individually
+          # Export exact CTest name list & re-verify Run 49559405038 original 7 tests + new m3_c_r_final_hardening_unit
           ctest --preset windows-release -N | Out-File -FilePath (Join-Path $EvDir "ctest_names_ON.txt") -Encoding utf8
           $Run7 = @(
             "m0_5_correctness_unit",
@@ -106,21 +141,22 @@ jobs:
             "m1_persistent_cache_unit",
             "m1_r_final_unit",
             "gui_m0_5_r_incomplete_unit",
-            "gui_m3_b_cancel_state_unit"
+            "gui_m3_b_cancel_state_unit",
+            "m3_c_r_final_hardening_unit"
           )
           $Orig7Results = @()
           foreach ($t in $Run7) {
-            ctest --preset windows-release -R "^$t$" --output-on-failure 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "run49559405038_$t.log")
+            ctest --preset windows-release -R "^$t$" --output-on-failure 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "targeted_$t.log")
             $Orig7Results += @{ test = $t; rc = $LASTEXITCODE; passed = ($LASTEXITCODE -eq 0) }
           }
-          $Orig7Results | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $EvDir "run_49559405038_7tests_verdict.json")
-          if (($Orig7Results | Where-Object { -not $_.passed }).Count -gt 0) { throw "One of Run 49559405038 7 tests failed" }
+          $Orig7Results | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $EvDir "run_49559405038_7tests_and_rf_verdict.json")
+          if (($Orig7Results | Where-Object { -not $_.passed }).Count -gt 0) { throw "One of targeted CTest units failed" }
 
           # Run locked Rust workspace tests
-          cargo test --locked --manifest-path rust/Cargo.toml --target-dir "build/windows-vs2022/rust-target" -- --nocapture 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cargo_test_ON.log")
-          if ($LASTEXITCODE -ne 0) { throw "cargo test --locked failed" }
+          cargo test --workspace --locked --manifest-path rust/Cargo.toml --target-dir "build/windows-vs2022/rust-target" -- --nocapture 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cargo_test_ON.log")
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --workspace --locked failed" }
 
-          # Record binary & non-release package hashes (do NOT upload distributable packages!)
+          # Record binary & non-release package hashes (NEVER upload binaries/packages!)
           $Zip = Get-ChildItem "releases\FPGA-HDL-Static-Analyzer-*-Windows-x64.zip" | Select-Object -First 1
           $Setup = Get-ChildItem "releases\FPGA-HDL-Static-Analyzer-*-Windows-x64-Setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           $Cli = "build\windows-vs2022\Release\fpga_analyzer_cli.exe"
@@ -134,22 +170,27 @@ jobs:
             setup_sha256 = if ($Setup) { (Get-FileHash $Setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() } else { "" }
           } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $EvDir "windows_on_hashes.json")
 
-          # Run M3-C-R10 Windows suite (relocated portable bundle + bundled Yosys + sandbox install/upgrade/uninstall)
+          # Run upgraded 35-pair rule suite (actual execution + per-case archive!)
+          python scripts/bench/run_rf06_35pairs.py --cli $Cli --yosys $env:FPGA_TEST_YOSYS_PATH --rust-mode ON --out-json (Join-Path $EvDir "rf08_35pairs_ON.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "rf08_35pairs_ON.log")
+          if ($LASTEXITCODE -ne 0) { throw "rf08_35pairs_ON failed" }
+
+          # Run RF08 Windows suite (RF01-RF03/RF05/portable/v3.1.0->3.2.0 upgrade)
           $SuiteArgs = @(
-            "scripts/bench/run_m3cr_windows_suite.py",
+            "scripts/bench/run_rf08_windows_suite.py",
             "--cli", $Cli,
             "--rust-mode", "ON",
             "--yosys", $env:FPGA_TEST_YOSYS_PATH,
-            "--out-json", (Join-Path $EvDir "m3cr_windows_suite_ON.json")
+            "--out-json", (Join-Path $EvDir "rf08_windows_suite_ON.json")
           )
           if ($Zip) { $SuiteArgs += @("--portable-zip", $Zip.FullName) }
           if ($Setup) { $SuiteArgs += @("--setup-exe", $Setup.FullName) }
-          python @SuiteArgs 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3cr_windows_suite_ON.log")
-          if ($LASTEXITCODE -ne 0) { throw "m3cr_windows_suite_ON failed" }
+          if ($env:FPGA_OLD_V310_SETUP_EXE) { $SuiteArgs += @("--old-v310-setup-exe", $env:FPGA_OLD_V310_SETUP_EXE) }
+          python @SuiteArgs 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "rf08_windows_suite_ON.log")
+          if ($LASTEXITCODE -ne 0) { throw "rf08_windows_suite_ON failed" }
 
           # Run 20-round in-process soak on Windows ON
           $SoakExe = "build\windows-vs2022\tests\Release\fpga_m3_c_soak_driver.exe"
-          $SoakWork = Join-Path $env:RUNNER_TEMP "m3cr_soak_on"
+          $SoakWork = Join-Path $env:RUNNER_TEMP "m3crf_soak_on"
           New-Item -ItemType Directory -Force -Path $SoakWork | Out-Null
           $MiniRef = Join-Path $SoakWork "mini_ref"
           $Mini10k = Join-Path $SoakWork "mini_10k"
@@ -158,14 +199,14 @@ jobs:
           & $SoakExe --ref23 (Join-Path $MiniRef "src") --10k-src (Join-Path $Mini10k "src") --10k-inc (Join-Path $Mini10k "include") --work-dir (Join-Path $SoakWork "run") --out-jsonl (Join-Path $EvDir "soak_20r_ON.jsonl") --yosys $env:FPGA_TEST_YOSYS_PATH --min-seconds 1 --min-rounds 20 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "soak_20r_ON.log")
           if ($LASTEXITCODE -ne 0) { throw "Windows ON 20-round soak failed" }
 
-      - name: Rust OFF — Build Compatible CLI, Run Full Applicable CTest & Windows Suite
+      - name: Rust OFF — Build Compatible CLI, Full Applicable CTest (170), 35-Pair Suite & RF08 Verification
         if: matrix.rust == 'OFF'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3cr_ci_evidence"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3crf_ci_evidence"
           New-Item -ItemType Directory -Force -Path $EvDir | Out-Null
-          $BuildDir = "build/m3cr-win-rust-OFF"
+          $BuildDir = "build/m3crf-win-rust-OFF"
           cmake -S . -B $BuildDir -G "Visual Studio 17 2022" -A x64 -DFPGA_ENABLE_RUST=OFF -DFPGA_ANALYZER_BUILD_GUI=OFF -DBUILD_TESTING=ON 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cmake_configure_OFF.log")
           if ($LASTEXITCODE -ne 0) { throw "CMake OFF configure failed" }
           cmake --build $BuildDir --config Release --parallel 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cmake_build_OFF.log")
@@ -177,11 +218,15 @@ jobs:
           $Cli = "$BuildDir\Release\fpga_analyzer_cli.exe"
           @{ cli_sha256 = (Get-FileHash $Cli -Algorithm SHA256).Hash.ToLowerInvariant(); gui_built = $false } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $EvDir "windows_off_hashes.json")
 
-          python scripts/bench/run_m3cr_windows_suite.py --cli $Cli --rust-mode OFF --yosys $env:FPGA_TEST_YOSYS_PATH --out-json (Join-Path $EvDir "m3cr_windows_suite_OFF.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3cr_windows_suite_OFF.log")
-          if ($LASTEXITCODE -ne 0) { throw "m3cr_windows_suite_OFF failed" }
+          # Run upgraded 35-pair rule suite (actual execution + per-case archive!)
+          python scripts/bench/run_rf06_35pairs.py --cli $Cli --yosys $env:FPGA_TEST_YOSYS_PATH --rust-mode OFF --out-json (Join-Path $EvDir "rf08_35pairs_OFF.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "rf08_35pairs_OFF.log")
+          if ($LASTEXITCODE -ne 0) { throw "rf08_35pairs_OFF failed" }
+
+          python scripts/bench/run_rf08_windows_suite.py --cli $Cli --rust-mode OFF --yosys $env:FPGA_TEST_YOSYS_PATH --out-json (Join-Path $EvDir "rf08_windows_suite_OFF.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "rf08_windows_suite_OFF.log")
+          if ($LASTEXITCODE -ne 0) { throw "rf08_windows_suite_OFF failed" }
 
           $SoakExe = "$BuildDir\tests\Release\fpga_m3_c_soak_driver.exe"
-          $SoakWork = Join-Path $env:RUNNER_TEMP "m3cr_soak_off"
+          $SoakWork = Join-Path $env:RUNNER_TEMP "m3crf_soak_off"
           New-Item -ItemType Directory -Force -Path $SoakWork | Out-Null
           $MiniRef = Join-Path $SoakWork "mini_ref"
           $Mini10k = Join-Path $SoakWork "mini_10k"
@@ -190,10 +235,10 @@ jobs:
           & $SoakExe --ref23 (Join-Path $MiniRef "src") --10k-src (Join-Path $Mini10k "src") --10k-inc (Join-Path $Mini10k "include") --work-dir (Join-Path $SoakWork "run") --out-jsonl (Join-Path $EvDir "soak_20r_OFF.jsonl") --yosys $env:FPGA_TEST_YOSYS_PATH --min-seconds 1 --min-rounds 20 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "soak_20r_OFF.log")
           if ($LASTEXITCODE -ne 0) { throw "Windows OFF 20-round soak failed" }
 
-      - name: Upload Desensitized Verification Logs & Evidence Only (No Binaries/Packages)
+      - name: Upload Desensitized Verification Logs & Evidence Only (Zero Binaries/Installers)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: m3cr-windows-evidence-rust-${{ matrix.rust }}
-          path: m3cr_ci_evidence/
+          name: m3crf-windows-evidence-rust-${{ matrix.rust }}
+          path: m3crf_ci_evidence/
           retention-days: 14

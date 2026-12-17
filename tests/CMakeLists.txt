@@ -1,4 +1,7 @@
 # Internal detector regression runner is test-only and never installed or packaged.
+# Link test-only fault-injection hooks into test binaries ONLY (production CLI/GUI link `fpga_test_hooks_prod`).
+link_libraries(fpga_test_hooks_test)
+
 add_executable(fpga_detector_regression_driver ../src/cli/main.cpp ../src/cli/command_line.cpp)
 target_compile_definitions(fpga_detector_regression_driver PRIVATE FPGA_INTERNAL_DETECTOR_TESTS=1)
 target_link_libraries(fpga_detector_regression_driver PRIVATE fpga_core fpga_build_options
@@ -718,6 +721,12 @@ target_compile_definitions(fpga_m3_c_r_hardening_tests PRIVATE FPGA_SOURCE_DIR="
 target_link_libraries(fpga_m3_c_r_hardening_tests PRIVATE fpga_core fpga_build_options)
 add_test(NAME m3_c_r_hardening_unit COMMAND fpga_m3_c_r_hardening_tests)
 set_tests_properties(m3_c_r_hardening_unit PROPERTIES TIMEOUT 180)
+
+add_executable(fpga_m3_c_r_final_hardening_tests m3_c_r_final_hardening_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_c_r_final_hardening_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_c_r_final_hardening_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_c_r_final_hardening_unit COMMAND fpga_m3_c_r_final_hardening_tests)
+set_tests_properties(m3_c_r_final_hardening_unit PROPERTIES TIMEOUT 180)
 
 add_executable(fpga_m3_c_soak_driver m3_c_soak_driver.cpp)
 target_link_libraries(fpga_m3_c_soak_driver PRIVATE fpga_core fpga_build_options

@@ -123,8 +123,16 @@ if(FPGA_ENABLE_RUST)
                 --target-dir "${FPGA_RUST_TARGET_DIR}")
 endif()
 
+add_library(fpga_test_hooks_prod STATIC src/core/test_fault_hooks_prod.cpp)
+target_include_directories(fpga_test_hooks_prod PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(fpga_test_hooks_prod PRIVATE fpga_build_options)
+
+add_library(fpga_test_hooks_test STATIC src/core/test_fault_hooks_test.cpp)
+target_include_directories(fpga_test_hooks_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(fpga_test_hooks_test PRIVATE fpga_build_options)
+
 add_executable(fpga_analyzer_cli src/cli/main.cpp src/cli/command_line.cpp)
-target_link_libraries(fpga_analyzer_cli PRIVATE fpga_core fpga_build_options
+target_link_libraries(fpga_analyzer_cli PRIVATE fpga_core fpga_test_hooks_prod fpga_build_options
     $<$<PLATFORM_ID:Windows>:shell32>)
 if(WIN32)
     target_sources(fpga_analyzer_cli PRIVATE
@@ -143,7 +151,7 @@ if(FPGA_ANALYZER_BUILD_GUI)
     add_library(fpga_branding OBJECT ${FPGA_BRANDING_RESOURCES})
     target_link_libraries(fpga_branding PRIVATE Qt6::Core)
     add_executable(fpga_analyzer WIN32 MACOSX_BUNDLE src/gui/main.cpp $<TARGET_OBJECTS:fpga_branding>)
-    target_link_libraries(fpga_analyzer PRIVATE fpga_gui fpga_build_options)
+    target_link_libraries(fpga_analyzer PRIVATE fpga_gui fpga_test_hooks_prod fpga_build_options)
     if(WIN32)
         target_sources(fpga_analyzer PRIVATE
             assets/windows/fpga_analyzer.rc
