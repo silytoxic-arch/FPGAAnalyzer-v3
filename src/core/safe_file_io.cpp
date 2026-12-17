@@ -900,6 +900,18 @@ bool checkOutputPathPairConflict(const std::filesystem::path& a,
         return true;
     }
 
+    // O(1) fast path: if BOTH paths resolve to distinct existing regular files (neither is a directory),
+    // they cannot be volume-name-equivalent and neither can be an ancestor directory of the other.
+    if (physA.has_value() && physB.has_value()) {
+        std::error_code ecA, ecB;
+        const auto stA = std::filesystem::status(a, ecA);
+        const auto stB = std::filesystem::status(b, ecB);
+        if (!ecA && stA.type() == std::filesystem::file_type::regular &&
+            !ecB && stB.type() == std::filesystem::file_type::regular) {
+            return false;
+        }
+    }
+
     // Also resolve dangling symlinks to their effective destinations
     const auto effA = resolveDanglingSymlinkTarget(a).value_or(a);
     const auto effB = resolveDanglingSymlinkTarget(b).value_or(b);
@@ -1032,27 +1044,46 @@ bool pathsResolveToSameTarget(const std::filesystem::path& a,
 std::optional<std::filesystem::path>
 findProtectedPathCollision(const std::filesystem::path& outputPath,
                            const std::vector<std::filesystem::path>& protectedPaths) {
-    if (outputPath.empty()) return std::nullopt;
+    if (outputPath.empty() || protectedPaths.empty()) return std::nullopt;
     const auto outPhys = physicalFileIdentityKey(outputPath);
     const auto outLink = linkEntryIdentityKey(outputPath);
-    const std::string outKey = targetIdentityKeyForWrite(outputPath);
+
+    bool outIsDir = false;
+    if (outPhys.has_value()) {
+        std::error_code stEc;
+        const auto st = std::filesystem::status(outputPath, stEc);
+        outIsDir = (!stEc && st.type() == std::filesystem::file_type::directory);
+    }
+
+    // Hoist anchor resolution ONCE outside the loop so O(N) protected paths stay O(1) per entry.
+    const auto outAnc = resolveTargetAnchorAndTail(outputPath);
+    const std::optional<std::string> nonDirParentPhys =
+        outAnc.parentIsNonDirectory ? physicalFileIdentityKey(outAnc.nonDirParentPath) : std::nullopt;
 
     for (const auto& prot : protectedPaths) {
         if (prot.empty()) continue;
-        if (outPhys.has_value()) {
-            if (const auto protPhys = physicalFileIdentityKey(prot); protPhys.has_value() && *protPhys == *outPhys) {
-                return prot;
-            }
+        const auto protPhys = physicalFileIdentityKey(prot);
+        if (outPhys.has_value() && protPhys.has_value() && *protPhys == *outPhys) {
+            return prot;
+        }
+        if (nonDirParentPhys.has_value() && protPhys.has_value() && *protPhys == *nonDirParentPhys) {
+            return prot;
         }
         if (outLink.has_value()) {
             if (const auto protLink = linkEntryIdentityKey(prot); protLink.has_value() && *protLink == *outLink) {
                 return prot;
             }
         }
-        if (targetIdentityKeyForWrite(prot) == outKey) {
-            return prot;
+        // Fast path:
+        // - If `outputPath` exists as a non-directory and `prot` exists with a distinct physical ID,
+        //   they cannot collide or have a parent-child relationship.
+        // - If `outputPath` does NOT exist at all (neither regular/dir nor symlink) and `prot` DOES exist,
+        //   real OS lookup (`physicalFileIdentityKey(outputPath)`) already proved `outputPath` is not an
+        //   OS-equivalent alias of `prot`, and `nonDirParentPhys` already handled `prot/child`.
+        if (protPhys.has_value() && !outIsDir && (outPhys.has_value() || !outLink.has_value())) {
+            continue;
         }
-        // Also check parent-child collision against protected files (e.g. `-o proj/src` vs `proj/src/top.v`)
+        // Slow path only for directories, dangling symlinks, or non-existent protected targets.
         std::string conflictReason;
         if (checkOutputPathPairConflict(outputPath, prot, conflictReason)) {
             return prot;
