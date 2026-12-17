@@ -153,8 +153,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $SoakWork | Out-Null
           $MiniRef = Join-Path $SoakWork "mini_ref"
           $Mini10k = Join-Path $SoakWork "mini_10k"
-          python scripts/bench/gen_hdl_workload.py --out-dir $MiniRef --lines 1000 --lang verilog --seed 20261211
-          python scripts/bench/gen_hdl_workload.py --out-dir $Mini10k --lines 2000 --lang verilog --seed 20261212
+          python scripts/bench/gen_hdl_workload.py --out-dir $MiniRef --lines 1000 --lang verilog --seed 20261211 --same-dir-headers
+          python scripts/bench/gen_hdl_workload.py --out-dir $Mini10k --lines 6000 --lang verilog --seed 20261212
           & $SoakExe --ref23 (Join-Path $MiniRef "src") --10k-src (Join-Path $Mini10k "src") --10k-inc (Join-Path $Mini10k "include") --work-dir (Join-Path $SoakWork "run") --out-jsonl (Join-Path $EvDir "soak_20r_ON.jsonl") --yosys $env:FPGA_TEST_YOSYS_PATH --min-seconds 1 --min-rounds 20 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "soak_20r_ON.log")
           if ($LASTEXITCODE -ne 0) { throw "Windows ON 20-round soak failed" }
 
@@ -185,8 +185,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $SoakWork | Out-Null
           $MiniRef = Join-Path $SoakWork "mini_ref"
           $Mini10k = Join-Path $SoakWork "mini_10k"
-          python scripts/bench/gen_hdl_workload.py --out-dir $MiniRef --lines 1000 --lang verilog --seed 20261211
-          python scripts/bench/gen_hdl_workload.py --out-dir $Mini10k --lines 2000 --lang verilog --seed 20261212
+          python scripts/bench/gen_hdl_workload.py --out-dir $MiniRef --lines 1000 --lang verilog --seed 20261211 --same-dir-headers
+          python scripts/bench/gen_hdl_workload.py --out-dir $Mini10k --lines 6000 --lang verilog --seed 20261212
           & $SoakExe --ref23 (Join-Path $MiniRef "src") --10k-src (Join-Path $Mini10k "src") --10k-inc (Join-Path $Mini10k "include") --work-dir (Join-Path $SoakWork "run") --out-jsonl (Join-Path $EvDir "soak_20r_OFF.jsonl") --yosys $env:FPGA_TEST_YOSYS_PATH --min-seconds 1 --min-rounds 20 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "soak_20r_OFF.log")
           if ($LASTEXITCODE -ne 0) { throw "Windows OFF 20-round soak failed" }
 

@@ -47,16 +47,16 @@ def query_win_descendants(root_pid: int, force_fail: bool = False) -> dict:
         return {"status": "unconfirmed", "query_rc": r.returncode, "descendants": []}
     ps = (
         f"$all = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name; "
-        f"$byP = @{{}}; foreach ($p in $all) {{ if (-not $byP[$p.ParentProcessId]) {{ $byP[$p.ParentProcessId] = @() }}; $byP[$p.ParentProcessId] += $p }}; "
-        f"$stack = New-Object System.Collections.Stack; $stack.Push({root_pid}); $seen = @{{{root_pid}=$true}}; $out = @(); "
-        f"while ($stack.Count -gt 0) {{ $cur = $stack.Pop(); foreach ($ch in $byP[$cur]) {{ if (-not $seen[$ch.ProcessId]) {{ $seen[$ch.ProcessId]=$true; $out += $ch; $stack.Push($ch.ProcessId) }} }} }}; "
-        f"$out | ConvertTo-Json -Compress"
+        f"$byP = @{{}}; foreach ($p in $all) {{ $pp = [int64]$p.ParentProcessId; if (-not $byP.ContainsKey($pp)) {{ $byP[$pp] = @() }}; $byP[$pp] += $p }}; "
+        f"$stack = New-Object System.Collections.Stack; $stack.Push([int64]{root_pid}); $seen = @{{[int64]{root_pid}=$true}}; $out = @(); "
+        f"while ($stack.Count -gt 0) {{ $cur = [int64]$stack.Pop(); if ($byP.ContainsKey($cur)) {{ foreach ($ch in $byP[$cur]) {{ $cp = [int64]$ch.ProcessId; if (-not $seen.ContainsKey($cp)) {{ $seen[$cp]=$true; $out += @{{ProcessId=$cp; ParentProcessId=[int64]$ch.ParentProcessId; Name=$ch.Name}}; $stack.Push($cp) }} }} }} }}; "
+        f"if ($out.Count -eq 0) {{ '[]' }} else {{ ConvertTo-Json -InputObject $out -Compress }}"
     )
     r = run_cmd(["pwsh", "-NoProfile", "-Command", ps], timeout=30)
     if r.returncode != 0:
         return {"status": "unconfirmed", "query_rc": r.returncode, "stderr": r.stderr[:200], "descendants": []}
     raw = r.stdout.strip()
-    if not raw or raw == "null":
+    if not raw or raw == "null" or raw == "[]":
         return {"status": "confirmed_none", "query_rc": 0, "descendants": []}
     data = json.loads(raw)
     if isinstance(data, dict):
@@ -145,20 +145,26 @@ def main() -> int:
         else:
             rec("win_r02_ntfs_acl_deny_write_no_partial_write", False, {"icacls_err": r_deny.stderr})
 
-        # 3. Windows Process-Tree Negative Controls (leaked child & failed query)
-        leaker = subprocess.Popen(["cmd", "/c", "ping -n 15 127.0.0.1 >nul"], creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        # 3. Windows Process-Tree Negative Controls (leaked child + grandchild & failed query)
+        leaker = subprocess.Popen(
+            [sys.executable, "-c", "import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']); time.sleep(20)"],
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
         try:
-            time.sleep(0.5)
+            time.sleep(0.8)
             q_leak = query_win_descendants(leaker.pid)
         finally:
             run_cmd(["taskkill", "/F", "/T", "/PID", str(leaker.pid)])
-            leaker.wait(timeout=10)
-        time.sleep(0.2)
+            try:
+                leaker.wait(timeout=10)
+            except Exception:
+                pass
+        time.sleep(0.3)
         q_clean = query_win_descendants(leaker.pid)
         q_fail = query_win_descendants(os.getpid(), force_fail=True)
         rec("win_r05_proc_tree_neg_controls",
-            q_leak["status"] == "leaked" and q_clean["status"] == "confirmed_none" and q_fail["status"] == "unconfirmed",
-            {"during": q_leak["status"], "after": q_clean["status"], "failed_query": q_fail["status"]})
+            q_leak["status"] == "leaked" and len(q_leak.get("descendants", [])) >= 1 and q_clean["status"] == "confirmed_none" and q_fail["status"] == "unconfirmed",
+            {"during": q_leak["status"], "during_count": len(q_leak.get("descendants", [])), "after": q_clean["status"], "failed_query": q_fail["status"]})
 
         # 4. 20x Cross-Process Start/Stop + Real Yosys + Verified-Hit Cache Corruption (ON)
         p_cp = work / "crossproc_20x"
@@ -182,7 +188,7 @@ def main() -> int:
             if ri.returncode == 0 and o.is_file() and json.loads(o.read_text(encoding="utf-8")).get("analysisCompleteness", {}).get("status") == "complete":
                 cp_ok += 1
         q_after_cp = query_win_descendants(os.getpid())
-        rec(f"win_r05_crossproc_20x_{args.rust_mode}", cp_ok == 20 and q_after_cp["status"] == "confirmed_none", {"passed": cp_ok, "proc": q_after_cp["status"]})
+        rec(f"win_r05_crossproc_20x_{args.rust_mode}", cp_ok == 20 and q_after_cp["status"] == "confirmed_none", {"rounds_passed": cp_ok, "proc": q_after_cp["status"]})
 
         # Verified-hit-before-corruption on ON L2
         if args.rust_mode == "ON":
