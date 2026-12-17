@@ -103,7 +103,7 @@ def run_cl01_real_proc_win(cli: pathlib.Path, work: pathlib.Path) -> tuple[bool,
         "deadline = time.monotonic() + 20.0\n"
         "while time.monotonic() < deadline:\n"
         "    try:\n"
-        "        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n"
+        "        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0))\n"
         "        try:\n"
         "            os.write(fd, payload)\n"
         "            os.fsync(fd)\n"
