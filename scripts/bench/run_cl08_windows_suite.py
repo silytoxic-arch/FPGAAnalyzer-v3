@@ -79,76 +79,99 @@ def query_win_descendants(root_pid: int, force_fail: bool = False) -> dict:
 
 
 def run_cl01_real_proc_win(cli: pathlib.Path, work: pathlib.Path) -> tuple[bool, dict]:
-    """Real independent-process CL01 conflict on unmodified production fpga_analyzer_cli.exe."""
+    """Real independent-process CL01 conflict on unmodified production fpga_analyzer_cli.exe.
+    Uses exact CLI batch order: target 0 (--export-ruleset) is small existing file moved to
+    backup FIRST in Phase 3a; targets 1..3 (--write-baseline, --export-hierarchy-xml, --output)
+    are 8 MiB existing files whose Phase 3a backup/SHA-256 opens a real ~40ms window where an
+    independent Python process spinning on O_CREAT|O_EXCL creates target 0 with CONCURRENT payload."""
     d = work / "cl01_real_proc"
     d.mkdir(parents=True, exist_ok=True)
     top_v = d / "top.v"
     top_v.write_text("module top(input wire clk, input wire d, output reg q); always @(posedge clk) q = d; endmodule\n", encoding="utf-8")
 
-    # Pre-populate targets 1-3 with 12 MiB files so Phase 3a snapshot hashing/copying opens a natural real window
-    # without ANY test hooks in production CLI.
-    pad = b"ORIG_PRE_TARGET_" * (768 * 1024)  # 12 MiB
+    pad_base = b"OLD_BASE_" + (b"B" * (8 * 1024 * 1024))
+    pad_hier = b"OLD_HIER_" + (b"H" * (8 * 1024 * 1024))
+    pad_rep = b"OLD_REP_" + (b"R" * (8 * 1024 * 1024))
     conc_payload = b"CONCURRENT_EXTERNAL_PROCESS_PAYLOAD_WIN32_MUST_NOT_BE_OVERWRITTEN\n"
     conc_sha = hashlib.sha256(conc_payload).hexdigest()
+    orig_t0 = b"ORIGINAL_T0_RULESET_WIN32\n"
+    orig_t0_sha = hashlib.sha256(orig_t0).hexdigest()
+
+    racer_code = (
+        "import os, pathlib, sys, time\n"
+        "target = sys.argv[1]; payload = sys.argv[2].encode('utf-8')\n"
+        "deadline = time.monotonic() + 20.0\n"
+        "while time.monotonic() < deadline:\n"
+        "    try:\n"
+        "        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n"
+        "        try:\n"
+        "            os.write(fd, payload)\n"
+        "            os.fsync(fd)\n"
+        "        finally:\n"
+        "            os.close(fd)\n"
+        "        print('WON_EXCL')\n"
+        "        sys.exit(0)\n"
+        "    except FileExistsError:\n"
+        "        continue\n"
+        "    except OSError:\n"
+        "        time.sleep(0.0005)\n"
+        "print('TIMEOUT')\n"
+        "sys.exit(1)\n"
+    )
 
     attempts = 0
-    for attempt in range(1, 16):
+    for attempt in range(1, 21):
         attempts = attempt
         ad = d / f"try_{attempt:02d}"
         ad.mkdir(parents=True, exist_ok=True)
-        t1 = ad / "t1_rules.json"
-        t2 = ad / "t2_base.json"
-        t3 = ad / "t3_hier.xml"
-        t4 = ad / "t4_report.json"
-        t1.write_bytes(pad)
-        t2.write_bytes(pad)
-        t3.write_bytes(pad)
-        t4.write_bytes(b"ORIGINAL_T4_CONTENT_WIN32\n")
+        t0 = ad / "t0_rules.json"
+        t1 = ad / "t1_base.json"
+        t2 = ad / "t2_hier.xml"
+        t3 = ad / "t3_report.json"
+        t0.write_bytes(orig_t0)
+        t1.write_bytes(pad_base)
+        t2.write_bytes(pad_hier)
+        t3.write_bytes(pad_rep)
         s1, s2, s3 = sha256_file(t1), sha256_file(t2), sha256_file(t3)
 
-        # Spawn independent writer process that waits until a .fpga_snap_ or .fpga_tmp_ sibling appears for t1..t3,
-        # then atomically replaces t4 with conc_payload!
-        racer_code = (
-            "import os, pathlib, sys, time\n"
-            "ad = pathlib.Path(sys.argv[1]); t4 = ad / 't4_report.json'; payload = sys.argv[2].encode('utf-8')\n"
-            "deadline = time.monotonic() + 15.0\n"
-            "while time.monotonic() < deadline:\n"
-            "    names = [p.name for p in ad.iterdir()]\n"
-            "    if any('.fpga_snap_' in n or '.fpga_bak_' in n for n in names):\n"
-            "        tmp = ad / 'ext_concurrent.tmp'\n"
-            "        tmp.write_bytes(payload)\n"
-            "        os.replace(tmp, t4)\n"
-            "        print('SWAPPED')\n"
-            "        sys.exit(0)\n"
-            "    time.sleep(0.001)\n"
-            "print('TIMEOUT')\n"
-            "sys.exit(1)\n"
-        )
         racer = subprocess.Popen(
-            [sys.executable, "-c", racer_code, str(ad), conc_payload.decode("utf-8")],
+            [sys.executable, "-c", racer_code, str(t0), conc_payload.decode("utf-8")],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
+        time.sleep(0.05)  # let racer process start spinning before launching CLI
         p_cli = subprocess.run(
             [str(cli), "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-             "--export-ruleset", str(t1), "--write-baseline", str(t2),
-             "--export-hierarchy-xml", str(t3), "-o", str(t4), str(top_v)],
+             "--export-ruleset", str(t0), "--write-baseline", str(t1),
+             "--export-hierarchy-xml", str(t2), "-o", str(t3), str(top_v)],
             cwd=ad, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120
         )
-        r_out, _ = racer.communicate(timeout=20)
-        if "SWAPPED" in r_out and p_cli.returncode == 2:
-            t4_after = sha256_file(t4) if t4.is_file() else ""
+        if racer.poll() is None:
+            racer.terminate()
+        r_out, _ = racer.communicate(timeout=10)
+        if "WON_EXCL" in r_out:
+            t0_after = sha256_file(t0) if t0.is_file() else ""
             t1_ok = t1.is_file() and sha256_file(t1) == s1
             t2_ok = t2.is_file() and sha256_file(t2) == s2
             t3_ok = t3.is_file() and sha256_file(t3) == s3
-            if t4_after == conc_sha and t1_ok and t2_ok and t3_ok:
+            rec_siblings = [p.name for p in ad.iterdir() if p.is_file() and (".fpga_bak_" in p.name or ".fpga_snap_" in p.name) and sha256_file(p) == orig_t0_sha]
+            if p_cli.returncode == 2 and t0_after == conc_sha and t1_ok and t2_ok and t3_ok and len(rec_siblings) >= 1:
                 return True, {
                     "attempt": attempt,
                     "cli_rc": p_cli.returncode,
-                    "concurrent_t4_untouched": True,
+                    "concurrent_t0_untouched": True,
                     "targets_1_2_3_restored": True,
+                    "original_t0_recoverable_siblings": rec_siblings,
                     "stderr_excerpt": p_cli.stderr[:240],
                 }
-    return False, {"attempts": attempts, "note": "Could not trigger real independent-process conflict within 15 attempts"}
+            return False, {
+                "attempt": attempt,
+                "cli_rc": p_cli.returncode,
+                "concurrent_t0_untouched": t0_after == conc_sha,
+                "t1_ok": t1_ok, "t2_ok": t2_ok, "t3_ok": t3_ok,
+                "rec_siblings": rec_siblings,
+                "stderr_excerpt": p_cli.stderr[:240],
+            }
+    return False, {"attempts": attempts, "note": "Could not trigger real independent-process conflict within 20 attempts"}
 
 
 def main() -> int:
