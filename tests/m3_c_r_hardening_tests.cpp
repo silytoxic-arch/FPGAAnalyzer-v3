@@ -130,10 +130,16 @@ void testR01UnicodeAndRomProtection() {
     const bool volEquivKelvin = idKelvin.has_value() && idAscii.has_value() && (*idKelvin == *idAscii);
     std::cout << "[INFO] Volume U+212A<->U+004B equivalence: " << (volEquivKelvin ? "true" : "false") << "\n";
 
-    // Also probe ASCII case-insensitivity ('K.hex' vs 'k.hex')
-    const fs::path lowerProbe = probeDir / "k.hex";
-    const auto idLower = fpga::core::physicalFileIdentityKey(lowerProbe);
-    const bool volCaseInsensitive = idAscii.has_value() && idLower.has_value() && (*idAscii == *idLower);
+    // Also probe ASCII case-insensitivity ('K.hex' vs 'k.hex') using an explicit ASCII file
+    // (critical on Windows NTFS where U+212A != 'K' so asciiProbe above does not exist!)
+    const fs::path caseProbeDir = tmp.dir / "vol_case_probe";
+    fs::create_directories(caseProbeDir);
+    const fs::path upperCaseProbe = caseProbeDir / "K.hex";
+    const fs::path lowerCaseProbe = caseProbeDir / "k.hex";
+    writeText(upperCaseProbe, "CASE_PROBE\n");
+    const auto idUpperCase = fpga::core::physicalFileIdentityKey(upperCaseProbe);
+    const auto idLowerCase = fpga::core::physicalFileIdentityKey(lowerCaseProbe);
+    const bool volCaseInsensitive = idUpperCase.has_value() && idLowerCase.has_value() && (*idUpperCase == *idLowerCase);
     std::cout << "[INFO] Volume ASCII case-insensitive: " << (volCaseInsensitive ? "true" : "false") << "\n";
 
     // 2. Test 3, 4, 5, 10 dirs with Kelvin U+212A file and ASCII K.hex reference

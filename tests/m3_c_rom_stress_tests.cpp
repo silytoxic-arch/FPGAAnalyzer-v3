@@ -2,6 +2,7 @@
 #include "analysis/analyzer.h"
 #include "analysis/yosys_backend.h"
 #include "cli/command_line.h"
+#include "core/platform_path.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -122,9 +123,9 @@ void test100DirsDuplicateAndUnique() {
     // 3. Missing-then-appears + same-name diff-content + cache invalidation + symlink alias + subdir + non-ASCII ROM
     const fs::path pEdge = root / "edge10";
     buildMultiDirRomProject(pEdge, 6, 1, true);
-    // Add subdir ROM & non-ASCII ROM in d000
+    // Add subdir ROM & non-ASCII ROM in d000 (use pathFromUtf8 for cross-platform UTF-8 on Windows MSVC!)
     writeText(pEdge / "pkg/d000/sub/nested.hex", "AA\nBB\n");
-    writeText(pEdge / "pkg/d000/中文_rom.hex", "CC\nDD\n");
+    writeText(pEdge / fpga::core::pathFromUtf8("pkg/d000/中文_rom.hex"), "CC\nDD\n");
     writeText(pEdge / "pkg/d000/extra.v",
               "module extra(input wire a, output wire [7:0] q);\n"
               "  reg [7:0] r1 [0:1]; reg [7:0] r2 [0:1]; reg [7:0] r3 [0:1];\n"
@@ -136,14 +137,14 @@ void test100DirsDuplicateAndUnique() {
     const fs::path cdir = root / "edge_cache";
     {
         const int rc1 = runCliInCwd(pEdge, {"--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                                            "--cache-dir", cdir.string(), "pkg", "-o", "r1.json"});
+                                            "--cache-dir", fpga::core::pathToUtf8(cdir), "pkg", "-o", "r1.json"});
         check(rc1 == 0, "Edge project cold cache build succeeds");
     }
     // Now create late_appear.hex in d003 -> must be discovered & protected, and invalidate static cache!
     writeText(pEdge / "pkg/d003/late_appear.hex", "55\n66\n");
     {
         const int rcBlk = runCliInCwd(pEdge, {"--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                                              "--cache-dir", cdir.string(), "pkg", "-o", "pkg/d003/late_appear.hex"});
+                                              "--cache-dir", fpga::core::pathToUtf8(cdir), "pkg", "-o", "pkg/d003/late_appear.hex"});
         check(rcBlk == 2 && readText(pEdge / "pkg/d003/late_appear.hex") == "55\n66\n",
               "Missing-then-appears ROM in secondary dir is immediately protected");
     }
@@ -154,7 +155,7 @@ void test100DirsDuplicateAndUnique() {
         const int rcUtf = runCliInCwd(pEdge, {"--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
                                               "pkg", "-o", "pkg/d000/中文_rom.hex"});
         check(rcSub == 2 && readText(pEdge / "pkg/d000/sub/nested.hex") == "AA\nBB\n", "Subdir ROM protected");
-        check(rcUtf == 2 && readText(pEdge / "pkg/d000/中文_rom.hex") == "CC\nDD\n", "Non-ASCII ROM protected");
+        check(rcUtf == 2 && readText(pEdge / fpga::core::pathFromUtf8("pkg/d000/中文_rom.hex")) == "CC\nDD\n", "Non-ASCII ROM protected");
     }
     // Directory symlink alias to d002
     const fs::path aliasDir = pEdge / "alias_d002";
@@ -168,13 +169,13 @@ void test100DirsDuplicateAndUnique() {
     writeText(pEdge / "init.hex", "DE\nAD\n");
     {
         const int rcCwd = runCliInCwd(pEdge, {"--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                                              "--cache-dir", cdir.string(), "pkg", "-o", "init.hex"});
+                                              "--cache-dir", fpga::core::pathToUtf8(cdir), "pkg", "-o", "init.hex"});
         check(rcCwd == 2 && readText(pEdge / "init.hex") == "DE\nAD\n", "Same-name different-content cwd ROM protected");
         const int rc2 = runCliInCwd(pEdge, {"--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                                            "--cache-dir", cdir.string(), "pkg", "-o", "r2.json"});
+                                            "--cache-dir", fpga::core::pathToUtf8(cdir), "pkg", "-o", "r2.json"});
         writeText(pEdge / "pkg/d000/init.hex", "99\n88\n");
         const int rc3 = runCliInCwd(pEdge, {"--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none",
-                                            "--cache-dir", cdir.string(), "pkg", "-o", "r3.json"});
+                                            "--cache-dir", fpga::core::pathToUtf8(cdir), "pkg", "-o", "r3.json"});
         check(rc2 == 0 && rc3 == 0 && readText(pEdge / "r2.json") != readText(pEdge / "r3.json"),
               "Editing secondary-dir ROM invalidates static cache cleanly");
     }

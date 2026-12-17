@@ -95,6 +95,9 @@ try {
         $tclSub = Get-ChildItem -Path $yLib -Directory -Filter "tcl*" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($tclSub) {
             Copy-Item -Recurse -Force $tclSub.FullName (Join-Path $toolsDir $tclSub.Name)
+            $libDst = Join-Path $releaseDir "lib"
+            New-Item -ItemType Directory -Force -Path $libDst | Out-Null
+            Copy-Item -Recurse -Force $tclSub.FullName (Join-Path $libDst $tclSub.Name)
         }
         if (Test-Path $yShare) {
             $shareDst = Join-Path $releaseDir "share\yosys"

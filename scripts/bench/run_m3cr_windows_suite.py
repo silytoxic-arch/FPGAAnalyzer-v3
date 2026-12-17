@@ -255,7 +255,7 @@ def main() -> int:
         # 6. Reversible Sandbox Inno Setup Install -> Verify -> Upgrade/Reinstall -> Silent Uninstall
         if args.setup_exe and pathlib.Path(args.setup_exe).is_file():
             sandbox_inst = work / "sandbox_install 中文 空格"
-            r_inst1 = run_cmd([args.setup_exe, "/VERYSILENT", "/NORESTART", "/CURRENTUSER", f"/DIR={sandbox_inst}"], timeout=180)
+            r_inst1 = run_cmd([args.setup_exe, "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES", f"/DIR={sandbox_inst}"], timeout=180)
             inst_cli = sandbox_inst / "fpga_analyzer_cli.exe"
             inst_yosys = sandbox_inst / "tools/yosys.exe"
             inst_yosys_present = inst_yosys.is_file()
@@ -268,11 +268,11 @@ def main() -> int:
             }
             r_run_inst = run_cmd([str(inst_cli), "--standard", "GJB10157-2021", "--yosys", "--no-yosys-cache", "--require-complete-analysis", "--format", "json", "--fail-on", "none", "-o", str(o_inst), str(p_cp / "top.v")], cwd=p_cp, env=clean_env) if inst_cli.is_file() else None
             # Reinstall / upgrade in place
-            r_inst2 = run_cmd([args.setup_exe, "/VERYSILENT", "/NORESTART", "/CURRENTUSER", f"/DIR={sandbox_inst}"], timeout=180)
+            r_inst2 = run_cmd([args.setup_exe, "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES", f"/DIR={sandbox_inst}"], timeout=180)
             # Silent uninstall
             unins = sandbox_inst / "unins000.exe"
-            r_unins = run_cmd([str(unins), "/VERYSILENT", "/NORESTART"], timeout=180) if unins.is_file() else None
-            time.sleep(1.5)
+            r_unins = run_cmd([str(unins), "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES"], timeout=180) if unins.is_file() else None
+            time.sleep(2.0)
             cleaned = (not inst_cli.exists()) and (not inst_yosys.exists())
             rec("win_r10_sandbox_install_upgrade_uninstall",
                 r_inst1.returncode == 0 and inst_yosys_present and r_run_inst is not None and r_run_inst.returncode == 0 and r_inst2.returncode == 0 and r_unins is not None and r_unins.returncode == 0 and cleaned,
@@ -280,6 +280,7 @@ def main() -> int:
                     "install_rc": r_inst1.returncode,
                     "inst_yosys_present_before_uninstall": inst_yosys_present,
                     "installed_cli_yosys_rc": r_run_inst.returncode if r_run_inst else -1,
+                    "installed_cli_stderr": (r_run_inst.stderr[:250] if r_run_inst else ""),
                     "upgrade_rc": r_inst2.returncode,
                     "uninstall_rc": r_unins.returncode if r_unins else -1,
                     "cleaned_after_uninstall": cleaned,

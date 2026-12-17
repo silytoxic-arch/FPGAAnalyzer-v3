@@ -1,5 +1,6 @@
 #include "gui/main_window.h"
 #include "analysis/analyzer.h"
+#include "core/platform_path.h"
 
 #include <QAction>
 #include <QApplication>
@@ -86,12 +87,12 @@ int main(int argc, char** argv) {
     const QString platformName = QGuiApplication::platformName();
     std::cout << "[GUI M3-C04 INFO] QGuiApplication::platformName() = " << platformName.toStdString() << "\n";
 
-    const fs::path root = fs::temp_directory_path() / "fpga_m3c04_gui_中文 空格";
+    const fs::path root = fs::temp_directory_path() / fpga::core::pathFromUtf8("fpga_m3c04_gui_中文 空格");
     std::error_code ec;
     fs::remove_all(root, ec);
 
     // Build Project A (medium multi-file Verilog project ~60 modules so preprocess/rules/Yosys take real measurable time)
-    const fs::path projA = root / "工程A_负载";
+    const fs::path projA = root / fpga::core::pathFromUtf8("工程A_负载");
     for (int i = 0; i < 40; ++i) {
         std::ostringstream ss;
         ss << "module m_" << i << "(input wire clk, input wire [7:0] a, input wire en, output reg [7:0] q);\n"
@@ -109,7 +110,7 @@ int main(int argc, char** argv) {
     }
 
     // Build Project B (clean small project with ROM + Chinese path + hardlink + read-only file)
-    const fs::path projB = root / "工程B 中文 空格";
+    const fs::path projB = root / fpga::core::pathFromUtf8("工程B 中文 空格");
     writeFile(projB / "src/init.hex", "AA\nBB\n");
     writeFile(projB / "src/top.v",
               "module top(input wire a, output wire [7:0] q);\n"
@@ -150,7 +151,7 @@ int main(int argc, char** argv) {
 
     for (std::size_t i = 0; i < cancelDelaysMs.size(); ++i) {
         const fs::path& targetProj = (i % 2 == 0) ? projA : projB;
-        win.openProjectPath(QString::fromStdString(targetProj.string()));
+        win.openProjectPath(QString::fromStdString(fpga::core::pathToUtf8(targetProj)));
         // Wait target delay while pumping events so heartbeat stays active
         pumpUntil(cancelDelaysMs[i], [] { return false; });
 
@@ -192,7 +193,7 @@ int main(int argc, char** argv) {
           "Child Yosys reap time <= 5000 ms (actual max=" + std::to_string(maxReapMs) + " ms)");
 
     // 2. Clean recovery run on projB & CLI vs GUI consistency check
-    win.openProjectPath(QString::fromStdString((projB / "src/top.v").string()));
+    win.openProjectPath(QString::fromStdString(fpga::core::pathToUtf8(projB / "src/top.v")));
     pumpUntil(15000, [&] { return !win.isAnalysisRunning() && win.lastAnalysisResult().has_value(); });
     check(!win.isAnalysisRunning() && win.lastAnalysisResult().has_value() &&
           win.lastAnalysisResult()->completeness.status == fpga::analysis::CompletenessStatus::Complete,
@@ -210,23 +211,23 @@ int main(int argc, char** argv) {
 
     // 3. Export protection checks: ROM, hardlink, same-name unrelated dir, repeated safe export, read-only dir
     QString errOut;
-    const bool blkRom = !win.exportReportBytesToPath(QString::fromStdString((projB / "src/init.hex").string()), "BAD", errOut);
+    const bool blkRom = !win.exportReportBytesToPath(QString::fromStdString(fpga::core::pathToUtf8(projB / "src/init.hex")), "BAD", errOut);
     check(blkRom && readFile(projB / "src/init.hex") == "AA\nBB\n",
           "GUI blocks overwriting src/init.hex in Chinese+space project");
 
     if (hardlinkCreated) {
-        const bool blkHl = !win.exportReportBytesToPath(QString::fromStdString((projB / "hard_init.hex").string()), "BAD", errOut);
+        const bool blkHl = !win.exportReportBytesToPath(QString::fromStdString(fpga::core::pathToUtf8(projB / "hard_init.hex")), "BAD", errOut);
         check(blkHl && readFile(projB / "src/init.hex") == "AA\nBB\n",
               "GUI blocks overwriting hardlink alias hard_init.hex");
     }
 
-    const bool allowOther = win.exportReportBytesToPath(QString::fromStdString((projB / "other/init.hex").string()), "OK_OTHER", errOut);
+    const bool allowOther = win.exportReportBytesToPath(QString::fromStdString(fpga::core::pathToUtf8(projB / "other/init.hex")), "OK_OTHER", errOut);
     check(allowOther && readFile(projB / "src/init.hex") == "AA\nBB\n",
           "GUI does not falsely merge same-basename file in unrelated dir");
 
     const fs::path safeRep = projB / "export_rep.json";
-    const bool exp1 = win.exportReportBytesToPath(QString::fromStdString(safeRep.string()), "{\"v\":1}\n", errOut);
-    const bool exp2 = win.exportReportBytesToPath(QString::fromStdString(safeRep.string()), "{\"v\":2}\n", errOut);
+    const bool exp1 = win.exportReportBytesToPath(QString::fromStdString(fpga::core::pathToUtf8(safeRep)), "{\"v\":1}\n", errOut);
+    const bool exp2 = win.exportReportBytesToPath(QString::fromStdString(fpga::core::pathToUtf8(safeRep)), "{\"v\":2}\n", errOut);
     check(exp1 && exp2 && readFile(safeRep) == "{\"v\":2}\n",
           "GUI supports repeated safe export updates");
 
@@ -234,13 +235,13 @@ int main(int argc, char** argv) {
     const fs::path roFile = projB / "readonly_target.json";
     writeFile(roFile, "READONLY_KEEP\n");
     fs::permissions(roFile, fs::perms::owner_read, fs::perm_options::replace, ec);
-    const bool blkRo = !win.exportReportBytesToPath(QString::fromStdString(roFile.string()), "OVERWRITE", errOut);
+    const bool blkRo = !win.exportReportBytesToPath(QString::fromStdString(fpga::core::pathToUtf8(roFile)), "OVERWRITE", errOut);
     fs::permissions(roFile, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, ec);
     check(blkRo && readFile(roFile) == "READONLY_KEEP\n",
           "GUI cleanly refuses overwriting read-only target without corrupting it");
 
     // 4. Window close while analysis running -> zero crash & zero surviving child Yosys
-    win.openProjectPath(QString::fromStdString(projA.string()));
+    win.openProjectPath(QString::fromStdString(fpga::core::pathToUtf8(projA)));
     pumpUntil(40, [] { return false; });
     win.close();
     QApplication::processEvents(QEventLoop::AllEvents, 50);
