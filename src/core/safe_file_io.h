@@ -71,7 +71,8 @@ enum class AtomicWriteFault {
     BackupFailure,
     BackupShortRead,
     RollbackFailure,
-    ConcurrentTargetReplace
+    ConcurrentTargetReplace,
+    CleanupFailure
 };
 
 // Scoped fault-injection guard for unit tests ONLY (implemented exclusively in `fpga_test_hooks_test`).
@@ -127,13 +128,17 @@ private:
     std::size_t prevStep_;
 };
 
-// M3-C-CL01 / C-CL02: Deterministic transaction synchronization points (TEST BUILDS ONLY).
+// M3-C-CL01 / C-CL02 / C-CR01: Deterministic transaction synchronization points (TEST BUILDS ONLY).
 // Production binaries link `fpga_test_hooks_prod` where `notifyTransactionSyncPoint` is a no-op.
 enum class TransactionSyncPoint {
+    BeforeBackup,
+    AfterBackupBeforeVerify,
     AfterBackupBeforeCommit,
     BeforeCommit,
     AfterCommitBeforeNext,
-    BeforeRollbackItem
+    AfterCommitBeforeCleanup,
+    BeforeRollbackItem,
+    AfterRollbackVerifyBeforeDelete
 };
 
 class ScopedTransactionSyncHook {
@@ -197,13 +202,26 @@ struct StagedFileWrite {
 // 4. Phase 3b: Commits all replacements; on mid-batch failure, rolls back in reverse order, verifies every
 //    restored target's identity/type/size/perms/link, NEVER deletes an unverified sole backup, and reports
 //    exact recovery counts plus preserved backup locations on rollback failure.
+// Self-contained FIPS 180-4 SHA-256 hex digest (hardware-accelerated on macOS CommonCrypto / Win32 CNG
+// with scalar fallback; identical output across all platforms and Rust ON/OFF).
+[[nodiscard]] std::string sha256HexBytes(std::string_view data);
+
 struct BatchWriteSummary {
     std::size_t totalTargets{0};
+    // Rollback 5-bucket accounting (reconciles to totalTargets when rollback runs):
     std::size_t verifiedRestored{0};
     std::size_t objectRestoredContentUnverified{0};
     std::size_t conflictDetected{0};
     std::size_t rollbackFailed{0};
     std::size_t untouched{0};
+    // C-CR01: Explicit commit vs post-commit cleanup lifecycle state (never conflated with rollback):
+    bool commitPhaseCompleted{false};
+    std::size_t committedTargetsCount{0};
+    std::vector<std::string> committedTargetPaths;
+    std::size_t cleanupVerifiedRemoved{0};
+    std::size_t cleanupConflictPreserved{0};
+    std::size_t cleanupUnverifiedPreserved{0};
+    std::size_t cleanupFailed{0};
     std::vector<std::string> preservedRecoveryMaterials;
     std::vector<std::string> cleanupWarnings;
 };

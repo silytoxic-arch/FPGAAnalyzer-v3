@@ -53,29 +53,91 @@ def get_short_path_win(p: pathlib.Path) -> str | None:
     return buf.value
 
 
-def query_win_descendants(root_pid: int, force_fail: bool = False) -> dict:
-    """Real Windows descendant process-tree check via PowerShell CIM (checks exit code; NEVER hardcodes 0!)."""
-    if force_fail:
-        r = run_cmd(["cmd", "/c", "exit", "7"])
-        return {"status": "unconfirmed", "query_rc": r.returncode, "descendants": []}
-    ps = (
-        f"$all = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name; "
-        f"$byP = @{{}}; foreach ($p in $all) {{ $pp = [int64]$p.ParentProcessId; if (-not $byP.ContainsKey($pp)) {{ $byP[$pp] = @() }}; $byP[$pp] += $p }}; "
-        f"$stack = New-Object System.Collections.Stack; $stack.Push([int64]{root_pid}); $seen = @{{[int64]{root_pid}=$true; [int64]$PID=$true}}; $out = @(); "
-        f"while ($stack.Count -gt 0) {{ $cur = [int64]$stack.Pop(); if ($byP.ContainsKey($cur)) {{ foreach ($ch in $byP[$cur]) {{ $cp = [int64]$ch.ProcessId; if (-not $seen.ContainsKey($cp)) {{ $seen[$cp]=$true; $out += @{{ProcessId=$cp; ParentProcessId=[int64]$ch.ParentProcessId; Name=$ch.Name}}; $stack.Push($cp) }} }} }} }}; "
-        f"if ($out.Count -eq 0) {{ '[]' }} else {{ ConvertTo-Json -InputObject $out -Compress }}"
-    )
-    r = run_cmd(["pwsh", "-NoProfile", "-Command", ps], timeout=30)
-    if r.returncode != 0:
-        return {"status": "unconfirmed", "query_rc": r.returncode, "stderr": r.stderr[:200], "descendants": []}
-    raw = r.stdout.strip()
-    if not raw or raw == "null" or raw == "[]":
-        return {"status": "confirmed_none", "query_rc": 0, "descendants": []}
-    data = json.loads(raw)
-    if isinstance(data, dict):
-        data = [data]
-    desc = [d for d in data if str(d.get("Name", "")).lower() not in ("pwsh.exe", "powershell.exe", "conhost.exe")]
-    return {"status": "confirmed_none" if not desc else "leaked", "query_rc": 0, "descendants": desc}
+def descendants(rows, root_pid, root_start, query_pid):
+    """A reused parent PID cannot create a child older than itself."""
+    if not root_start:
+        raise ValueError("unknown root generation")
+    pending = [(root_pid, root_start)]
+    seen = {query_pid, root_pid}
+    found = []
+    while pending:
+        pid, start = pending.pop()
+        for row in rows:
+            if row["ParentProcessId"] != pid or row["ProcessId"] in seen:
+                continue
+            born = row["Created"]
+            if not born:
+                raise ValueError("unknown child generation")
+            if born < start:
+                continue
+            found.append(row)
+            seen.add(row["ProcessId"])
+            pending.append((row["ProcessId"], born))
+    return found
+
+
+def query_win_descendants(root_pid: int, force_fail: bool = False, root_start=None) -> dict:
+    unknown = {"status": "unconfirmed", "descendants": []}
+    ps = """
+    $ErrorActionPreference='Stop'
+    $rows = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,@{n='Created';e={if ($_.CreationDate) {$_.CreationDate.ToUniversalTime().Ticks}}})
+    @{query=$PID; rows=$rows} | ConvertTo-Json -Depth 4 -Compress
+    """
+    try:
+        r = run_cmd(["pwsh", "-NoProfile", "-Command", "exit 7" if force_fail else ps], timeout=30)
+        if r.returncode:
+            return dict(unknown, query_rc=r.returncode)
+        data = json.loads(r.stdout)
+        rows = data["rows"]
+        if not rows or not any(x["ProcessId"] == data["query"] for x in rows):
+            return unknown
+        current = next((x["Created"] for x in rows if x["ProcessId"] == root_pid), None)
+        if root_start and current and current != root_start:
+            return unknown
+        start = root_start or current
+        children = descendants(rows, root_pid, start, data["query"])
+        return {"status": "leaked" if children else "confirmed_none", "root": root_pid,
+                "root_start": start, "descendants": children, "query_rc": 0}
+    except (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
+        return unknown
+
+
+def late_write(cli, work):
+    # Open with read/write/delete sharing, so a rename cannot hide the write.
+    import msvcrt
+    from ctypes import wintypes
+    create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    for attempt in range(4):
+        folder = work / f"late_{attempt}"
+        folder.mkdir()
+        target = folder / "base"
+        target.write_bytes(b"OLD")
+        (folder / "top.v").write_text("module top(input a,output y);assign y=a;endmodule")
+        (folder / "xml").write_bytes(b"x"*8388608)
+        (folder / "report").write_bytes(b"x"*8388608)
+        handle = create(str(target), 0xC0000000, 7, None, 3, 128, None)
+        if handle == wintypes.HANDLE(-1).value:
+            return False, {"error": ctypes.get_last_error()}
+        hit = False
+        with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY), "r+b", buffering=0) as f:
+            proc = subprocess.Popen([str(cli), "--format", "json", "--fail-on", "none",
+                "--write-baseline", "base", "--export-hierarchy-xml", "xml", "-o", "report", "top.v"],
+                cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            while proc.poll() is None:
+                if not (folder/"xml").exists() and not target.exists():
+                    f.write(b"NEW")
+                    hit = True
+                    break
+            result = proc.communicate(timeout=60)[1]
+        if hit:
+            values = [x.read_bytes() for x in folder.glob(".base.fpga_*")]
+            ok = proc.returncode == 2 and target.is_file() and b"NEW" in values and b"OLD" in values
+            return ok, {"attempt": attempt + 1, "rc": proc.returncode, "reopened": ok,
+                        "stderr": result.decode("utf-8", "replace")[:800]}
+    return False, {"reason": "timing not reached"}
 
 
 def run_cl01_real_proc_win(cli: pathlib.Path, work: pathlib.Path) -> tuple[bool, dict]:
@@ -222,6 +284,8 @@ def main() -> int:
         # 0.5 CL01 Real independent-process conflict on unmodified production CLI
         cl01_ok, cl01_det = run_cl01_real_proc_win(cli, work)
         rec("win_cl01_real_independent_process_conflict", cl01_ok, cl01_det)
+
+        rec("win_cr01_late_write", *late_write(cli, work))
 
         # 1. CL02 / RF01 Windows P0 Counterpart: NTFS Deny-Read (write-only ACL) base.json + out vs out/file.json
         p_rf01 = work / "rf01_win"
@@ -426,7 +490,7 @@ def main() -> int:
             except Exception:
                 pass
         time.sleep(0.3)
-        q_clean = query_win_descendants(leaker.pid)
+        q_clean = query_win_descendants(leaker.pid, root_start=q_leak.get("root_start"))
         q_fail = query_win_descendants(os.getpid(), force_fail=True)
         rec("win_rf05_proc_tree_neg_controls",
             q_leak["status"] == "leaked" and len(q_leak.get("descendants", [])) >= 1 and q_clean["status"] == "confirmed_none" and q_fail["status"] == "unconfirmed",
@@ -453,7 +517,7 @@ def main() -> int:
             if ri.returncode == 0 and o.is_file() and json.loads(o.read_text(encoding="utf-8")).get("analysisCompleteness", {}).get("status") == "complete":
                 cp_ok += 1
         q_after_cp = query_win_descendants(os.getpid())
-        rec(f"win_rf05_crossproc_20x_{args.rust_mode}", cp_ok == 20 and q_after_cp["status"] == "confirmed_none", {"rounds_passed": cp_ok, "proc": q_after_cp["status"], "descendants": q_after_cp.get("descendants", [])})
+        rec(f"win_rf05_crossproc_20x_{args.rust_mode}", cp_ok == 20 and q_after_cp["status"] == "confirmed_none", {"rounds_passed": cp_ok, "proc": q_after_cp["status"], "evidence": q_after_cp})
 
         if args.rust_mode == "ON":
             o_hit = p_cp / "l2_hit_check.json"

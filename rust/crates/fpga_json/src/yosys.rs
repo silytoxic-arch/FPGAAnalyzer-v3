@@ -448,22 +448,10 @@ fn add_cell_comb_edges(
     }
 }
 
-fn ensure_module_comb_summary(
-    mod_name: &str,
-    modules: &BTreeMap<String, RtlilModule>,
-    summary_cache: &mut HashMap<String, ModuleCombSummary>,
-    in_progress: &mut HashSet<String>,
-) {
-    if summary_cache.contains_key(mod_name) {
-        return;
-    }
-    let Some(module) = modules.get(mod_name) else {
-        return;
-    };
-    if is_module_blackbox(module) || !in_progress.insert(mod_name.to_string()) {
-        return;
-    }
-
+fn build_summary_from_adj(
+    module: &RtlilModule,
+    local_adj: &HashMap<i64, Vec<i64>>,
+) -> ModuleCombSummary {
     let mut summary = ModuleCombSummary::new();
     let mut input_bit_map: HashMap<i64, Vec<(String, usize)>> = HashMap::new();
     let mut output_port_bits: Vec<(String, usize, i64)> = Vec::new();
@@ -481,94 +469,17 @@ fn ensure_module_comb_summary(
             }
         }
     }
-
-    if !input_bit_map.is_empty() && !output_port_bits.is_empty() {
-        let mut local_adj: HashMap<i64, Vec<i64>> = HashMap::with_capacity(module.cells.len());
-        let mut next_virtual: i64 = -1;
-        let mut in_bits = Vec::with_capacity(64);
-        let mut out_bits = Vec::with_capacity(64);
-        for cell in module.cells.values() {
-            add_cell_comb_edges(
-                cell,
-                modules,
-                summary_cache,
-                in_progress,
-                &mut local_adj,
-                &mut next_virtual,
-                &mut in_bits,
-                &mut out_bits,
-            );
-        }
-
-        if local_adj.is_empty() {
-            // Fast path: pure registered/feedthrough submodule (no combinational cells at all)
-            for (out_port, out_idx, out_bit) in output_port_bits {
-                if let Some(in_list) = input_bit_map.get(&out_bit) {
-                    let mut deps: Vec<(String, usize)> = in_list
-                        .iter()
-                        .filter(|(ip, iidx)| ip != &out_port || *iidx != out_idx)
-                        .cloned()
-                        .collect();
-                    if !deps.is_empty() {
-                        deps.sort();
-                        deps.dedup();
-                        summary.push(((out_port, out_idx), deps));
-                    }
-                }
-            }
-        } else {
-            // Direct feedthrough (`assign out = in`) shares the exact same net bit ID,
-            // and cell-driven combinational paths are discovered by iterative BFS per output bit.
-            let mut visited_epoch: HashMap<i64, u32> = HashMap::with_capacity(local_adj.len().max(16));
-            let mut queue: Vec<i64> = Vec::with_capacity(128);
-            let mut epoch: u32 = 0;
-
-            for (out_port, out_idx, out_bit) in output_port_bits {
-                if !local_adj.contains_key(&out_bit) {
-                    if let Some(in_list) = input_bit_map.get(&out_bit) {
-                        let mut deps: Vec<(String, usize)> = in_list
-                            .iter()
-                            .filter(|(ip, iidx)| ip != &out_port || *iidx != out_idx)
-                            .cloned()
-                            .collect();
-                        if !deps.is_empty() {
-                            deps.sort();
-                            deps.dedup();
-                            summary.push(((out_port, out_idx), deps));
-                        }
-                    }
-                    continue;
-                }
-                epoch = epoch.wrapping_add(1);
-                if epoch == 0 {
-                    visited_epoch.clear();
-                    epoch = 1;
-                }
-                queue.clear();
-                visited_epoch.insert(out_bit, epoch);
-                queue.push(out_bit);
-
-                let mut deps: Vec<(String, usize)> = Vec::new();
-                let mut head = 0usize;
-                while head < queue.len() {
-                    let cur = queue[head];
-                    head += 1;
-                    if let Some(in_list) = input_bit_map.get(&cur) {
-                        for (ip, iidx) in in_list {
-                            if ip != &out_port || *iidx != out_idx {
-                                deps.push((ip.clone(), *iidx));
-                            }
-                        }
-                    }
-                    if let Some(nbrs) = local_adj.get(&cur) {
-                        for &nxt in nbrs {
-                            if visited_epoch.get(&nxt).copied().unwrap_or(0) != epoch {
-                                visited_epoch.insert(nxt, epoch);
-                                queue.push(nxt);
-                            }
-                        }
-                    }
-                }
+    if input_bit_map.is_empty() || output_port_bits.is_empty() {
+        return summary;
+    }
+    if local_adj.is_empty() {
+        for (out_port, out_idx, out_bit) in output_port_bits {
+            if let Some(in_list) = input_bit_map.get(&out_bit) {
+                let mut deps: Vec<(String, usize)> = in_list
+                    .iter()
+                    .filter(|(ip, iidx)| ip != &out_port || *iidx != out_idx)
+                    .cloned()
+                    .collect();
                 if !deps.is_empty() {
                     deps.sort();
                     deps.dedup();
@@ -576,10 +487,140 @@ fn ensure_module_comb_summary(
                 }
             }
         }
+        return summary;
     }
+
+    let mut visited_epoch: HashMap<i64, u32> = HashMap::with_capacity(local_adj.len().max(16));
+    let mut queue: Vec<i64> = Vec::with_capacity(128);
+    let mut epoch: u32 = 0;
+
+    for (out_port, out_idx, out_bit) in output_port_bits {
+        if !local_adj.contains_key(&out_bit) {
+            if let Some(in_list) = input_bit_map.get(&out_bit) {
+                let mut deps: Vec<(String, usize)> = in_list
+                    .iter()
+                    .filter(|(ip, iidx)| ip != &out_port || *iidx != out_idx)
+                    .cloned()
+                    .collect();
+                if !deps.is_empty() {
+                    deps.sort();
+                    deps.dedup();
+                    summary.push(((out_port, out_idx), deps));
+                }
+            }
+            continue;
+        }
+        epoch = epoch.wrapping_add(1);
+        if epoch == 0 {
+            visited_epoch.clear();
+            epoch = 1;
+        }
+        queue.clear();
+        visited_epoch.insert(out_bit, epoch);
+        queue.push(out_bit);
+
+        let mut deps: Vec<(String, usize)> = Vec::new();
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            if let Some(in_list) = input_bit_map.get(&cur) {
+                for (ip, iidx) in in_list {
+                    if ip != &out_port || *iidx != out_idx {
+                        deps.push((ip.clone(), *iidx));
+                    }
+                }
+            }
+            if let Some(nbrs) = local_adj.get(&cur) {
+                for &nxt in nbrs {
+                    if visited_epoch.get(&nxt).copied().unwrap_or(0) != epoch {
+                        visited_epoch.insert(nxt, epoch);
+                        queue.push(nxt);
+                    }
+                }
+            }
+        }
+        if !deps.is_empty() {
+            deps.sort();
+            deps.dedup();
+            summary.push(((out_port, out_idx), deps));
+        }
+    }
+    summary
+}
+
+fn ensure_module_comb_summary(
+    mod_name: &str,
+    modules: &BTreeMap<String, RtlilModule>,
+    summary_cache: &mut HashMap<String, ModuleCombSummary>,
+    in_progress: &mut HashSet<String>,
+) {
+    if summary_cache.contains_key(mod_name) {
+        return;
+    }
+    let Some(module) = modules.get(mod_name) else {
+        return;
+    };
+    if is_module_blackbox(module) || !in_progress.insert(mod_name.to_string()) {
+        return;
+    }
+
+    let mut local_adj: HashMap<i64, Vec<i64>> = HashMap::with_capacity(module.cells.len());
+    let mut next_virtual: i64 = -1;
+    let mut in_bits = Vec::with_capacity(64);
+    let mut out_bits = Vec::with_capacity(64);
+    for cell in module.cells.values() {
+        add_cell_comb_edges(
+            cell,
+            modules,
+            summary_cache,
+            in_progress,
+            &mut local_adj,
+            &mut next_virtual,
+            &mut in_bits,
+            &mut out_bits,
+        );
+    }
+    let summary = build_summary_from_adj(module, &local_adj);
 
     in_progress.remove(mod_name);
     summary_cache.insert(mod_name.to_string(), summary);
+}
+
+/// Fast O(V+E) acyclic check: a directed graph has at least one cyclic SCC iff a 3-color DFS
+/// observes at least one back-edge. Avoids allocating CSR/Tarjan tables on acyclic modules (~99.9%).
+fn has_any_combinational_cycle(comb_adj: &HashMap<i64, Vec<i64>>) -> bool {
+    let mut state: HashMap<i64, u8> = HashMap::with_capacity(comb_adj.len());
+    let mut stack: Vec<(i64, usize)> = Vec::with_capacity(64);
+    for (&start, _) in comb_adj.iter() {
+        if state.get(&start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        state.insert(start, 1);
+        stack.push((start, 0));
+        while let Some((cur, idx)) = stack.last_mut() {
+            let cur_node = *cur;
+            let next_opt = comb_adj.get(&cur_node).and_then(|v| v.get(*idx).copied());
+            match next_opt {
+                Some(w) => {
+                    *idx += 1;
+                    let ws = state.get(&w).copied().unwrap_or(0);
+                    if ws == 1 {
+                        return true;
+                    }
+                    if ws == 0 && comb_adj.contains_key(&w) {
+                        state.insert(w, 1);
+                        stack.push((w, 0));
+                    }
+                }
+                None => {
+                    state.insert(cur_node, 2);
+                    stack.pop();
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Iterative Tarjan's SCC over `comb_adj` using dense `u32` arrays (O(V+E) time, minimal RSS),
@@ -587,7 +628,7 @@ fn ensure_module_comb_summary(
 /// Mathematically invariant to edge/key ordering and stack-overflow-proof.
 fn find_combinational_cycle_sccs(comb_adj: &HashMap<i64, Vec<i64>>) -> Vec<Vec<i64>> {
     let n = comb_adj.len();
-    if n == 0 {
+    if n == 0 || !has_any_combinational_cycle(comb_adj) {
         return Vec::new();
     }
 
@@ -1108,6 +1149,12 @@ pub fn analyze_yosys_rtlil_json(json_bytes: &[u8]) -> YosysNetlistAnalysis {
                 module_name: mod_name.clone(),
                 signal_name: sig,
             });
+        }
+
+        // Reuse already-built `comb_adj` to populate `summary_cache` for multi-module designs
+        // so parent modules instantiating this submodule avoid rebuilding `local_adj` a second time.
+        if modules.len() > 1 && !summary_cache.contains_key(mod_name) {
+            summary_cache.insert(mod_name.clone(), build_summary_from_adj(module, &comb_adj));
         }
 
         // 6. Deterministic iterative Tarjan SCC combinational loop detection:

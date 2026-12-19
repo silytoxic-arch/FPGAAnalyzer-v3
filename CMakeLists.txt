@@ -123,6 +123,11 @@ if(FPGA_ENABLE_RUST)
                 --target-dir "${FPGA_RUST_TARGET_DIR}")
 endif()
 
+if(WIN32)
+    # Needed by fpga_core (safe_file_io.cpp CNG SHA-256) under both Rust ON and Rust OFF builds.
+    target_link_libraries(fpga_core PUBLIC bcrypt)
+endif()
+
 add_library(fpga_test_hooks_prod STATIC src/core/test_fault_hooks_prod.cpp)
 target_include_directories(fpga_test_hooks_prod PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(fpga_test_hooks_prod PRIVATE fpga_build_options)

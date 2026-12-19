@@ -527,7 +527,7 @@ std::optional<std::uint64_t> computeProjectDiskFingerprint(
     // M3-C-R-Final static cache entry produced before CL04/CL05 semantic fixes (A-7-1,
     // R-10-2, R-11-3, R-9-2, R-7-2, R-2-10) is strictly isolated read-only without
     // modifying or deleting user cache files.
-    hashBytes(h, "disk-report-v9-closure-semantic-safe");
+    hashBytes(h, "disk-report-v10-blocking-prefix");
     hashBytes(h, kDiskCacheMagic);
     hashBytes(h, info.version);
     hashBytes(h, format);

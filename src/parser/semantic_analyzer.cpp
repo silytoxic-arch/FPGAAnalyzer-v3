@@ -717,6 +717,24 @@ std::size_t verilogStatementEnd(const std::vector<HdlToken>& tokens,
     return position < limit ? position + 1 : position;
 }
 
+// Return the first point at which each whole object has been assigned by
+// a plain blocking statement. Stop at control flow, delays or partial writes.
+// The RHS of the assignment itself must still count as an external read.
+std::map<std::string, std::size_t> blockingPrefix(
+    const std::vector<HdlToken>& tokens, std::size_t start, std::size_t limit) {
+    std::map<std::string, std::size_t> ready;
+    if (start >= limit || !tokenIs(tokens[start], "begin")) return ready;
+    for (++start; start + 2 < limit && identifier(tokens[start]) &&
+         tokens[start + 1].text == "=" && tokens[start + 2].text != "#" &&
+         tokens[start + 2].text != "@";) {
+        const auto after = verilogStatementEnd(tokens, start, limit);
+        if (after <= start || after > limit || tokens[after - 1].text != ";") break;
+        ready.try_emplace(tokens[start].text, after);
+        start = after;
+    }
+    return ready;
+}
+
 std::vector<ProcessRange> verilogProcesses(const std::vector<HdlToken>& tokens,
                                            std::size_t body, std::size_t end) {
     std::vector<ProcessRange> ranges;
@@ -5950,7 +5968,40 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
             }
             if (!combinational) continue;
             const auto flow = parseVerilogFlow(tokens, process.begin, process.end, knownSignals);
+            // A parameter selects a branch at elaboration, never on a clock or
+            // input change. Only exempt internal temporaries confined to that
+            // branch, definitely initialized before every read. Do not assume
+            // the parameter default is the value used by every instance.
+            std::set<std::string> localTemps;
+            auto cond = process.begin;
+            if (cond < process.end && tokenIs(tokens[cond], "begin")) ++cond;
+            if (cond + 4 < process.end && tokenIs(tokens[cond], "if") &&
+                tokens[cond+1].text == "(" && parameterDefaults.contains(tokens[cond+2].text) &&
+                tokens[cond+3].text == ")" && !signals.contains(tokens[cond+2].text)) {
+                const auto branch = cond + 4;
+                const auto stop = verilogStatementEnd(tokens, branch, process.end);
+                const auto ready = blockingPrefix(tokens, branch, stop);
+                for (const auto& [name, after] : ready) {
+                    const auto sig = signals.find(name);
+                    if (sig == signals.end() || sig->second.direction != Direction::Internal ||
+                        sig->second.memory || !flow.maybe.contains(name) ||
+                        flow.definite.contains(name)) continue;
+                    bool usedOutside = false;
+                    for (auto k = body; k < end; ++k) {
+                        if (tokens[k].text != name) continue;
+                        const auto& decl = sig->second.declaration;
+                        if (tokens[k].line == decl.line && tokens[k].column == decl.column) continue;
+                        if (k >= after && k < stop) continue;
+                        if (k >= branch && k + 1 < after && tokens[k+1].text == "=" &&
+                            (tokenIs(tokens[k-1], "begin") || tokens[k-1].text == ";")) continue;
+                        usedOutside = true;
+                        break;
+                    }
+                    if (!usedOutside) localTemps.insert(name);
+                }
+            }
             for (const auto& name : flow.maybe) {
+                if (localTemps.contains(name)) continue;
                 const auto signal = signals.find(name);
                 if (flow.definite.contains(name) || signal == signals.end() || signal->second.memory ||
                     signal->second.direction == Direction::Input ||
@@ -6027,6 +6078,7 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
             }
             if (automaticOrClocked) continue;
 
+            const auto initialized = blockingPrefix(tokens, process.begin, process.end);
             std::map<std::string, std::size_t> reads;
             for (std::size_t i = process.begin; i < process.end && i < end; ++i) {
                 if (!identifier(tokens[i]) || (i > process.begin && tokens[i - 1].text == ".") ||
@@ -6039,6 +6091,8 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
             }
             for (const auto& [name, token] : reads) {
                 if (listed.contains(name)) continue;
+                if (const auto it = initialized.find(name);
+                    it != initialized.end() && token >= it->second) continue;
                 issues.push_back({"RTL-INCOMPLETE-SENSITIVITY",
                     "组合always块的敏感列表不完整，缺少信号" + name,
                     "组合 always 块读取了显式敏感列表中缺少的信号。",

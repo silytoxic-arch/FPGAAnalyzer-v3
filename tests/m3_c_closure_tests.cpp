@@ -90,6 +90,57 @@ bool hasAccountingBalance(const fpga::core::BatchWriteSummary& s) {
 // ============================================================================
 // C-CL01: Atomic Exclusive Commit & Concurrent Object Creation Protection
 // ============================================================================
+void testLateBackupMutation() {
+    using namespace fpga::core;
+    {
+        ScopedTempDir tmp("staging_swap");
+        const auto file = tmp.path / "base";
+        writeText(file, "OLD");
+        std::filesystem::path replaced;
+        ScopedTransactionSyncHook hook([&](TransactionSyncPoint point, const auto&) {
+            if (point != TransactionSyncPoint::BeforeCommit) return;
+            for (const auto& entry : std::filesystem::directory_iterator(tmp.path)) {
+                if (!entry.path().filename().string().starts_with(".base.fpga_tmp_")) continue;
+                replaced = entry.path();
+                std::filesystem::rename(replaced, tmp.path / "moved");
+                writeText(replaced, "EXTERNAL");
+                break;
+            }
+        });
+        std::string err;
+        check(!atomicWriteFilesBatch({{"base", file, "REPORT"}}, err) &&
+              readText(file) == "OLD" && !replaced.empty() && readText(replaced) == "EXTERNAL",
+              "do not publish or remove a replacement staging object");
+    }
+    for (const std::string external : {"NEW", "OLD+append"}) {
+        ScopedTempDir tmp("late_change");
+        const auto file = tmp.path / "base";
+        writeText(file, "OLD");
+        bool fired = false;
+        ScopedTransactionSyncHook hook([&](TransactionSyncPoint point, const auto& target) {
+            if (point != TransactionSyncPoint::AfterCommitBeforeCleanup || target != file) return;
+            for (const auto& entry : std::filesystem::directory_iterator(tmp.path)) {
+                if (entry.path().filename().string().starts_with(".base.fpga_bak_")) {
+                    writeText(entry.path(), external);
+                    fired = true;
+                }
+            }
+        });
+        BatchWriteSummary summary;
+        std::string err;
+        const bool ok = atomicWriteFilesBatch({{"base", file, "REPORT"}}, err, &summary);
+        check(fired && !ok && summary.commitPhaseCompleted && summary.cleanupConflictPreserved == 1,
+              "late write must report post-commit conflict");
+        check(readText(file) == "REPORT", "keep committed output");
+        bool oldFound = false, externalFound = false;
+        for (const auto& entry : std::filesystem::directory_iterator(tmp.path)) {
+            oldFound |= readText(entry.path()) == "OLD";
+            externalFound |= readText(entry.path()) == external;
+        }
+        check(oldFound && externalFound, "both versions reachable after handles close");
+    }
+}
+
 void testCl01ConcurrentCreateOnExistingTarget() {
     ScopedTempDir tmp("cl01_existing");
     const auto target = tmp.path / "base.json";
@@ -573,6 +624,25 @@ void testCl05SemanticRules() {
         return n;
     };
 
+    {
+        const std::string head = "module m(input a,b,output reg y); reg t; always @(a or b) begin ";
+        const std::string tail = " end endmodule";
+        check(countRule(analyze(head + "t=a; y=t & b;" + tail), "GJB10157.9.4.9") == 0,
+              "blocking temporary is not an external sensitivity input");
+        for (const auto* code : {"y=t; t=a;", "t<=a; y=t;", "if (a) t=b; y=t;", "t=t|a; y=t;"}) {
+            check(countRule(analyze(head + code + tail), "GJB10157.9.4.9") > 0,
+                  "read before definite assignment still requires sensitivity");
+        }
+        const std::string mod = "module m #(parameter EN=0)(input a,b,output reg y); reg t; always @* begin ";
+        check(countRule(analyze(mod + "if (EN) begin t=a; y=t; end else y=b;" + tail),
+                        "GJB10157.7.2.1") == 0, "parameter-local temporary has no runtime feedback");
+        for (const auto* code : {"if (a) begin t=b; y=t; end else y=b;",
+                                "if (EN) begin t=a; y=t; end else y=t;"}) {
+            check(countRule(analyze(mod + code + tail), "GJB10157.7.2.1") > 0,
+                  "runtime enable or escaping value remains visible");
+        }
+    }
+
     // 1. R-10-2 (GJB10157.9.1.2): Unpacked 2D arrays vs packed bit-select vs multi-dim slice
     {
         const auto cleanUnpacked = analyze(
@@ -788,6 +858,7 @@ void testCl05SemanticRules() {
 } // namespace
 
 int main() {
+    testLateBackupMutation();
     testCl01ConcurrentCreateOnExistingTarget();
     testCl01ConcurrentCreateOnNonexistentTarget();
     testCl01MultiTargetFirstMidLastConflicts();
