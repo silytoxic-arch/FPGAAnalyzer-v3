@@ -1,7 +1,7 @@
 #include "core/application_info.h"
 
 #ifndef FPGA_ANALYZER_VERSION
-#define FPGA_ANALYZER_VERSION "3.3.0-rc.1"
+#define FPGA_ANALYZER_VERSION "3.3.0"
 #endif
 
 namespace fpga {

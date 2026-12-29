@@ -507,7 +507,7 @@ jobs:
           all_ok = (
               cli_info["pe_valid_x64"] and not cli_info["forbidden_test_hook_symbols_found"]
               and gui_info["pe_valid_x64"] and not gui_info["forbidden_test_hook_symbols_found"]
-              and ver_r.returncode == 0 and ("3.3.0-rc.1" in ver_r.stdout) and help_r.returncode == 0
+              and ver_r.returncode == 0 and (ver_r.stdout.strip().split()[-1:] == ["3.3.0"]) and help_r.returncode == 0
               and r_static.returncode == 0 and static_json_ok
               and r_yosys.returncode == 0 and yosys_json_ok and yosys_spawned is True
               and gui_smoke["alive_after_2s"] and not gui_smoke["crash_log_created"]
@@ -544,7 +544,7 @@ jobs:
             gui_is_prerelease = [bool]$GuiVi.IsPreRelease
           }
           $PeMeta | ConvertTo-Json -Depth 3 | Set-Content -Encoding UTF8 (Join-Path $EvDir "pe_version_info_$Mode.json")
-          if ($CliVi.ProductVersion -ne "3.3.0-rc.1" -or $GuiVi.ProductVersion -ne "3.3.0-rc.1" -or (-not $CliVi.IsPreRelease) -or (-not $GuiVi.IsPreRelease)) {
+          if ($CliVi.ProductVersion -ne "3.3.0" -or $GuiVi.ProductVersion -ne "3.3.0" -or $CliVi.IsPreRelease -or $GuiVi.IsPreRelease) {
             throw ("PE VersionInfo mismatch: " + ($PeMeta | ConvertTo-Json -Compress))
           }
 
@@ -887,7 +887,7 @@ jobs:
           python -c "import base64, gzip, hashlib, pathlib, sys; raw = gzip.decompress(base64.b64decode(pathlib.Path(sys.argv[1]).read_text('ascii'))); pathlib.Path(sys.argv[2]).write_bytes(raw); sha = hashlib.sha256(raw).hexdigest(); print('test_process_attribution.py bytes=', len(raw), 'sha256=', sha); assert sha == '1121f4ade9acec610a044c6ddfc063b3727574db438199f5b0dd42c10e153876', f'SHA mismatch: {sha}'" $B64File $OutPy
           if ($LASTEXITCODE -ne 0) { throw "Sealed M3C-P1-03 test_process_attribution.py SHA-256 verification failed" }
 
-      - name: Assemble Disposable Windows Portable ZIP & Inno Setup Installer (3.3.0-rc.1, Rust ON & OFF, Never Uploaded)
+      - name: Assemble Disposable Windows Portable ZIP & Inno Setup Installer (3.3.0, Rust ON & OFF, Never Uploaded)
         id: pkg-all
         if: always() && steps.build.outcome == 'success'
         continue-on-error: true
@@ -910,7 +910,7 @@ jobs:
 
           $CliInst = Join-Path $InstPrefix "bin\fpga_analyzer_cli.exe"
           $Ver = ((& $CliInst --version).Trim() -split "\s+")[-1]
-          if ($Ver -ne "3.3.0-rc.1") { throw "Unexpected installed CLI version: '$Ver'" }
+          if ($Ver -ne "3.3.0") { throw "Unexpected installed CLI version: '$Ver'" }
 
           $RelName = "FPGA-HDL-Static-Analyzer-$Ver-Windows-x64"
           $RelDir = Join-Path $RelRoot $RelName
@@ -1071,7 +1071,7 @@ jobs:
             "--rust-mode", $Mode,
             "--yosys", $env:FPGA_TEST_YOSYS_PATH,
             "--p103-dir", $P103Dir,
-            "--expected-version", "3.3.0-rc.1",
+            "--expected-version", "3.3.0",
             "--out-json", (Join-Path $EvDir "cr06_windows_suite_$Mode.json")
           )
           if ($env:FPGA_M4_PORTABLE_ZIP) { $SuiteArgs += @("--portable-zip", $env:FPGA_M4_PORTABLE_ZIP) }
@@ -1143,7 +1143,7 @@ jobs:
           if ($env:OUT_SOAK -ne "success") { $Failures += "run_soak($($env:OUT_SOAK))" }
           @{
             environment_class = "github_hosted_windows_2022_interactive_desktop_not_physical_monitor"
-            candidate_version = "3.3.0-rc.1"
+            candidate_version = "3.3.0"
             rust_mode = $Mode
             git_sha = $env:GITHUB_SHA
             run_id = $env:GITHUB_RUN_ID

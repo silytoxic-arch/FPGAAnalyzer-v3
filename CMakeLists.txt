@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(FPGAAnalyzer VERSION 3.3.0 LANGUAGES CXX)
-set(FPGA_ANALYZER_PRERELEASE_SUFFIX "-rc.1")
+set(FPGA_ANALYZER_PRERELEASE_SUFFIX "")
 set(FPGA_ANALYZER_DISPLAY_VERSION "${PROJECT_VERSION}${FPGA_ANALYZER_PRERELEASE_SUFFIX}")
 
 set(CMAKE_CXX_STANDARD 20)
@@ -167,7 +167,7 @@ if(FPGA_ANALYZER_BUILD_GUI)
     set_target_properties(fpga_analyzer PROPERTIES
         MACOSX_BUNDLE_BUNDLE_NAME "FPGA HDL Static Analyzer"
         MACOSX_BUNDLE_GUI_IDENTIFIER "org.fpgaanalyzer.desktop"
-        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}.1"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}.2"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${FPGA_ANALYZER_DISPLAY_VERSION}"
         BUILD_WITH_INSTALL_RPATH TRUE
         INSTALL_RPATH "")
@@ -182,7 +182,7 @@ if(FPGA_ANALYZER_BUILD_GUI)
         find_program(QMAKE_EXECUTABLE qmake
             HINTS "${Qt6_DIR}/../../../bin"
             REQUIRED)
-        find_program(INSTALL_NAME_TOOL_EXECUTABLE install_name_tool REQUIRED)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
         find_program(CODESIGN_EXECUTABLE codesign REQUIRED)
         execute_process(
             COMMAND "${QMAKE_EXECUTABLE}" -query QT_INSTALL_PLUGINS
@@ -195,6 +195,7 @@ if(FPGA_ANALYZER_BUILD_GUI)
             OUTPUT_STRIP_TRAILING_WHITESPACE
             COMMAND_ERROR_IS_FATAL ANY)
         set_property(TARGET fpga_analyzer APPEND PROPERTY LINK_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/macos/fix_deploy.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/gui/qt.conf")
         add_custom_command(TARGET fpga_analyzer POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E remove_directory
@@ -205,7 +206,6 @@ if(FPGA_ANALYZER_BUILD_GUI)
                     "$<TARGET_BUNDLE_DIR:fpga_analyzer>"
                     -always-overwrite
                     -no-plugins
-                    -no-codesign
             COMMAND "${CMAKE_COMMAND}" -E make_directory
                     "$<TARGET_BUNDLE_DIR:fpga_analyzer>/Contents/PlugIns/platforms"
                     "$<TARGET_BUNDLE_DIR:fpga_analyzer>/Contents/PlugIns/styles"
@@ -215,18 +215,8 @@ if(FPGA_ANALYZER_BUILD_GUI)
             COMMAND "${CMAKE_COMMAND}" -E copy
                     "${QT_INSTALL_PLUGINS}/styles/libqmacstyle.dylib"
                     "$<TARGET_BUNDLE_DIR:fpga_analyzer>/Contents/PlugIns/styles/libqmacstyle.dylib"
-            COMMAND "${INSTALL_NAME_TOOL_EXECUTABLE}" -delete_rpath
-                    "@loader_path/../../../../lib"
-                    "$<TARGET_BUNDLE_DIR:fpga_analyzer>/Contents/PlugIns/platforms/libqcocoa.dylib"
-            COMMAND "${INSTALL_NAME_TOOL_EXECUTABLE}" -add_rpath
-                    "@loader_path/../../Frameworks"
-                    "$<TARGET_BUNDLE_DIR:fpga_analyzer>/Contents/PlugIns/platforms/libqcocoa.dylib"
-            COMMAND "${INSTALL_NAME_TOOL_EXECUTABLE}" -delete_rpath
-                    "@loader_path/../../../../lib"
-                    "$<TARGET_BUNDLE_DIR:fpga_analyzer>/Contents/PlugIns/styles/libqmacstyle.dylib"
-            COMMAND "${INSTALL_NAME_TOOL_EXECUTABLE}" -add_rpath
-                    "@loader_path/../../Frameworks"
-                    "$<TARGET_BUNDLE_DIR:fpga_analyzer>/Contents/PlugIns/styles/libqmacstyle.dylib"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/macos/fix_deploy.py"
+                    "$<TARGET_BUNDLE_DIR:fpga_analyzer>" "${CMAKE_SYSTEM_PROCESSOR}"
             COMMAND "${CMAKE_COMMAND}" -E copy
                     "${CMAKE_CURRENT_SOURCE_DIR}/src/gui/qt.conf"
                     "$<TARGET_BUNDLE_DIR:fpga_analyzer>/Contents/Resources/qt.conf"

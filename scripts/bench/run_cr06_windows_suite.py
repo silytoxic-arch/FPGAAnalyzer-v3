@@ -946,7 +946,7 @@ def main() -> int:
     ap.add_argument("--old-v310-setup-exe", default="")
     ap.add_argument("--old-v320-setup-exe", default="")
     ap.add_argument("--p103-dir", default="", help="Directory containing SHA-256 verified sealed M3C-P1-03 process_attribution.py")
-    ap.add_argument("--expected-version", default="3.3.0-rc.1")
+    ap.add_argument("--expected-version", default="3.3.0")
     args = ap.parse_args()
 
     if args.self_test_cr01:
@@ -1390,7 +1390,7 @@ def main() -> int:
                 causal_bundled_ok,
                 {"bun_version": bun_ver, "bun_rc": r_bun.returncode, "rem_rc": r_rem.returncode, "res_rc": r_res.returncode, "bundled_yosys": str(bundled_yosys)})
 
-        # 6. CL08 REAL Cross-Version Sandbox Upgrade (official verified v3.1.0 + real v3.2.0 old cache/config compat -> 3.3.0-rc.1) + Rollback/Reinstall/Restart/Uninstall
+        # 6. CL08 REAL Cross-Version Sandbox Upgrade (official verified v3.1.0 + real v3.2.0 old cache/config compat -> 3.3.0) + Rollback/Reinstall/Restart/Uninstall
         if args.setup_exe and pathlib.Path(args.setup_exe).is_file():
             sandbox_inst = work / "sandbox_upgrade 中文 空格"
             user_data = work / "sandbox_user_data"
