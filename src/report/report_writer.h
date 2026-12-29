@@ -9,6 +9,7 @@ namespace fpga::report {
 
 void writeText(const analysis::AnalysisResult& result, std::ostream& output);
 void writeJson(const analysis::AnalysisResult& result, std::ostream& output);
+[[nodiscard]] std::string renderJson(const analysis::AnalysisResult& result);
 void writeSarif(const analysis::AnalysisResult& result, std::ostream& output);
 void writeHtml(const analysis::AnalysisResult& result, std::ostream& output);
 void writeLineStatisticsCsv(const analysis::AnalysisResult& result, std::ostream& output);

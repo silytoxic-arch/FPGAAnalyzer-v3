@@ -1,4 +1,7 @@
 #include "gui/main_window.h"
+#include "core/platform_path.h"
+#include "core/safe_file_io.h"
+#include "core/source.h"
 #include <QApplication>
 #include <QAction>
 #include <QPushButton>
@@ -146,6 +149,106 @@ int main(int argc,char** argv) {
                     QFile::setPermissions(roDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
                 }
 #endif
+                // C-CR01: Verify GUI export propagates post-commit cleanup conflict with recovery paths AND succeeds on retry
+                {
+                    const QString conflictDir = folder.filePath("gui_conflict_dir");
+                    QDir().mkpath(conflictDir);
+                    const QString conflictTarget = QDir(conflictDir).filePath("conflict-export.docx");
+                    {
+                        QFile initF(conflictTarget);
+                        check(initF.open(QIODevice::WriteOnly), "init conflict target");
+                        initF.write("OLD");
+                        initF.close();
+                    }
+                    bool hookFired = false;
+                    {
+                        const auto targetPath = fpga::core::pathFromUtf8(conflictTarget.toUtf8().toStdString());
+                        fpga::core::ScopedTransactionSyncHook hook(
+                            [&](fpga::core::TransactionSyncPoint pt, const std::filesystem::path& t) {
+                                if (pt != fpga::core::TransactionSyncPoint::AfterCommitBeforeCleanup || t != targetPath) return;
+                                std::error_code ec;
+                                for (const auto& entry : std::filesystem::directory_iterator(targetPath.parent_path(), ec)) {
+                                    if (entry.path().filename().string().starts_with(".conflict-export.docx.fpga_bak_")) {
+                                        QFile bak(QString::fromStdString(fpga::core::pathToUtf8(entry.path())));
+                                        if (bak.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                                            bak.write("NEW");
+                                            bak.close();
+                                            hookFired = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                            });
+                        output->click(); app.processEvents();
+                        if (auto* conflictDialog = window.findChild<QFileDialog*>("reportExportDialog")) {
+                            conflictDialog->setOption(QFileDialog::DontConfirmOverwrite, true);
+                            conflictDialog->setDirectory(conflictDir);
+                            if (auto* edit = conflictDialog->findChild<QLineEdit*>("fileNameEdit"))
+                                edit->setText("conflict-export.docx");
+                            QMetaObject::invokeMethod(conflictDialog, "accept", Qt::DirectConnection);
+                            app.processEvents();
+                            auto* conflictResultDlg = window.findChild<QDialog*>("exportResultDialog");
+                            check(hookFired && conflictResultDlg && conflictResultDlg->isVisible(),
+                                  "GUI post-commit conflict dialog shown");
+                            if (conflictResultDlg) {
+                                auto* fLbl = conflictResultDlg->findChild<QLabel*>("exportResultTitle");
+                                check(fLbl && fLbl->text().contains(QStringLiteral("导出失败")),
+                                      "GUI post-commit conflict surfaces failure title");
+                                bool sawRecoveryMsg = false;
+                                for (auto* lbl : conflictResultDlg->findChildren<QLabel*>()) {
+                                    if (lbl->text().contains(QStringLiteral("已正式提交")) &&
+                                        lbl->text().contains(QStringLiteral("保留恢复材料路径"))) {
+                                        sawRecoveryMsg = true;
+                                    }
+                                }
+                                check(sawRecoveryMsg, "GUI post-commit conflict surfaces commit-done and recovery paths");
+                                conflictResultDlg->accept();
+                                QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+                                app.processEvents();
+                            }
+                        }
+                    }
+                    // Verify BOTH OLD and NEW preserved on disk, AND committed docx is valid PK
+                    QFile committedDocx(conflictTarget);
+                    check(committedDocx.open(QIODevice::ReadOnly) && committedDocx.readAll().startsWith("PK"),
+                          "GUI post-commit conflict keeps committed docx intact");
+                    bool guiFoundOld = false, guiFoundNew = false;
+                    const QFileInfoList entries = QDir(conflictDir).entryInfoList(QDir::Files | QDir::Hidden);
+                    for (const auto& fi : entries) {
+                        if (fi.fileName() == "conflict-export.docx") continue;
+                        QFile f(fi.absoluteFilePath());
+                        if (f.open(QIODevice::ReadOnly)) {
+                            const QByteArray data = f.readAll();
+                            if (data == "OLD") guiFoundOld = true;
+                            if (data == "NEW") guiFoundNew = true;
+                        }
+                    }
+                    check(guiFoundOld && guiFoundNew, "GUI post-commit conflict preserves BOTH OLD and NEW on disk");
+
+                    // Now retry export cleanly without conflict -> must succeed with 0 new leftovers!
+                    const QString retryTarget = QDir(conflictDir).filePath("retry-clean.docx");
+                    output->click(); app.processEvents();
+                    if (auto* retryDialog = window.findChild<QFileDialog*>("reportExportDialog")) {
+                        retryDialog->setDirectory(conflictDir);
+                        if (auto* edit = retryDialog->findChild<QLineEdit*>("fileNameEdit"))
+                            edit->setText("retry-clean.docx");
+                        QMetaObject::invokeMethod(retryDialog, "accept", Qt::DirectConnection);
+                        app.processEvents();
+                        auto* retryResultDlg = window.findChild<QDialog*>("exportResultDialog");
+                        check(retryResultDlg && retryResultDlg->isVisible(), "GUI retry export dialog shown");
+                        if (retryResultDlg) {
+                            auto* sLbl = retryResultDlg->findChild<QLabel*>("exportResultTitle");
+                            check(sLbl && sLbl->text().contains(QStringLiteral("导出成功")),
+                                  "GUI retry export succeeds cleanly after conflict");
+                            retryResultDlg->accept();
+                            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+                            app.processEvents();
+                        }
+                    }
+                    QFile retryFile(retryTarget);
+                    check(retryFile.open(QIODevice::ReadOnly) && retryFile.readAll().startsWith("PK"),
+                          "GUI retry export wrote valid docx");
+                }
                 if(!artifact.isEmpty()){QDir().mkpath(artifact);window.grab().save(QDir(artifact).filePath("问题勾选界面.png"));}
             }
         }

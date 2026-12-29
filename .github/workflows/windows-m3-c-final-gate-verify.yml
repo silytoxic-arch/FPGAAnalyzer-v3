@@ -1,0 +1,1200 @@
+name: M3-C Final-Gate Windows Verification (Non-Release)
+
+on:
+  push:
+    branches:
+      - ci/m3-c-final-gate-win-verify
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["ON", "OFF"]
+
+    env:
+      RUST_MODE: ${{ matrix.rust }}
+
+    steps:
+      - name: Checkout isolated verification branch (no credential persistence)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Record runner, compiler, and toolchain baseline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          New-Item -ItemType Directory -Force -Path $EvDir | Out-Null
+          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $VsVer = if (Test-Path $VsWhere) { (& $VsWhere -latest -property catalog_productDisplayVersion) -join " " } else { "unknown" }
+          $VsInstall = if (Test-Path $VsWhere) { (& $VsWhere -latest -property installationPath) -join " " } else { "" }
+          @{
+            environment_class = "github_hosted_runner_not_physical_desktop"
+            runner_os = $env:RUNNER_OS
+            runner_arch = $env:RUNNER_ARCH
+            image_os = $env:ImageOS
+            image_version = $env:ImageVersion
+            vs_version = $VsVer
+            vs_install_present = [bool]($VsInstall -and (Test-Path $VsInstall))
+            cmake_version = ((cmake --version) | Select-Object -First 1)
+            python_version = ((python --version) -join " ")
+            git_sha = $env:GITHUB_SHA
+            git_ref = $env:GITHUB_REF
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            rust_mode = $Mode
+            utc_timestamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $EvDir "windows_env_versions_$Mode.json")
+
+      - name: Pin and verify Rust toolchain (1.88.0)
+        if: matrix.rust == 'ON'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup toolchain install 1.88.0 --profile minimal --no-self-update --component rustc,cargo
+          rustup default 1.88.0
+          $RustcVer = (rustc --version) -join " "
+          $CargoVer = (cargo --version) -join " "
+          Write-Host "Pinned Rust: $RustcVer | $CargoVer"
+          if ($RustcVer -notmatch "^rustc 1\.88\.0") {
+            throw "Unexpected rustc version: $RustcVer"
+          }
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          @{
+            rustc_version = $RustcVer
+            cargo_version = $CargoVer
+          } | ConvertTo-Json -Depth 3 | Set-Content -Encoding UTF8 (Join-Path $EvDir "windows_rust_version_ON.json")
+
+      - name: Install Qt 6.8.3 (MSVC 2022 x64, no cache upload)
+        id: install-qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          cache: false
+
+      - name: Download and SHA-256 verify pinned Windows Yosys (OSS CAD Suite 2026-12-14)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $Tag = "2026-12-14"
+          $Archive = "oss-cad-suite-windows-x64-20261214.tgz"
+          $ExpectedSha = "e74a05aefd41193e52de77e0ffa2c5ddb99a3460b6f92727e6a836943a0b3dfb"
+          $Url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/$Tag/$Archive"
+          $YosysRoot = Join-Path $env:RUNNER_TEMP "m3c_final_gate_yosys_20261214"
+          New-Item -ItemType Directory -Force -Path $YosysRoot | Out-Null
+          $TgzPath = Join-Path $YosysRoot $Archive
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $TgzPath $Url
+          $ActualSha = (Get-FileHash -Path $TgzPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($ActualSha -ne $ExpectedSha) {
+            throw "Pinned Windows Yosys SHA-256 mismatch: expected=$ExpectedSha actual=$ActualSha"
+          }
+          tar.exe -xzf $TgzPath -C $YosysRoot
+          $SuiteDir = Join-Path $YosysRoot "oss-cad-suite"
+          $YosysBinDir = Join-Path $SuiteDir "bin"
+          $YosysLibDir = Join-Path $SuiteDir "lib"
+          $YosysExe = Join-Path $YosysLibDir "yosys.exe"
+          if (-not (Test-Path $YosysExe)) { $YosysExe = Join-Path $YosysBinDir "yosys.exe" }
+          if (-not (Test-Path $YosysExe)) { throw "Extracted yosys.exe not found under $SuiteDir" }
+
+          $ExtraPathDirs = @($YosysBinDir, $YosysLibDir) | Where-Object { Test-Path $_ }
+          $env:PATH = (($ExtraPathDirs -join ";") + ";" + $env:PATH)
+          $TclLib = Get-ChildItem -Path $YosysLibDir -Directory -Filter "tcl*" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($TclLib) {
+            $env:TCL_LIBRARY = $TclLib.FullName
+            "TCL_LIBRARY=$($TclLib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          $VerOut = (& $YosysExe -V 2>&1) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "yosys.exe -V failed (rc=$LASTEXITCODE)" }
+          Write-Host "Verified Yosys: $VerOut"
+
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          @{
+            release_tag = $Tag
+            archive_name = $Archive
+            archive_sha256_expected = $ExpectedSha
+            archive_sha256_actual = $ActualSha
+            archive_sha256_matched = ($ActualSha -eq $ExpectedSha)
+            yosys_exe_sha256 = (Get-FileHash -Path $YosysExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            yosys_version = $VerOut
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $EvDir "windows_yosys_info_$Mode.json")
+
+          foreach ($d in $ExtraPathDirs) { "$d" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+          "FPGA_TEST_YOSYS_PATH=$YosysExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FPGA_BUNDLE_YOSYS_SUITE_DIR=$SuiteDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "QT_QPA_PLATFORM=offscreen" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PYTHONUTF8=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Configure and Enforce Post-Configure Rust Mode Gate (MSVC 2022 x64 Release)
+        id: configure
+        env:
+          QT_ACTION_PATH: ${{ steps.install-qt.outputs.qtPath }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          if ($Mode -ne "ON" -and $Mode -ne "OFF") {
+            throw "Invalid RUST_MODE (expected ON or OFF): '$Mode'"
+          }
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          $BuildDir = Join-Path $env:GITHUB_WORKSPACE "build/m3c-final-gate-win-rust-$Mode"
+          $QtRoot = if ($env:QT_ROOT_DIR) { $env:QT_ROOT_DIR } elseif ($env:Qt6_DIR) { $env:Qt6_DIR } else { $env:QT_ACTION_PATH }
+          if (-not $QtRoot -or -not (Test-Path $QtRoot)) {
+            throw "QT_ROOT_DIR is missing or invalid: $QtRoot"
+          }
+          $QtBin = Join-Path $QtRoot "bin"
+          $QtPlugins = Join-Path $QtRoot "plugins"
+          "$QtBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "FPGA_QT_ROOT=$QtRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (Test-Path $QtPlugins) {
+            "QT_PLUGIN_PATH=$QtPlugins" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          "FPGA_BUILD_DIR=$BuildDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          # Explicitly quote every -D argument inside an array so PowerShell expands $Mode
+          # and passes "-DFPGA_ENABLE_RUST:BOOL=ON|OFF" as a single exact argv element.
+          $CmakeArgs = @(
+            "-S", ".",
+            "-B", $BuildDir,
+            "-G", "Visual Studio 17 2022",
+            "-A", "x64",
+            "-DCMAKE_PREFIX_PATH=$QtRoot",
+            "-DFPGA_ENABLE_RUST:BOOL=$Mode",
+            "-DFPGA_ANALYZER_BUILD_GUI:BOOL=ON",
+            "-DBUILD_TESTING:BOOL=ON"
+          )
+          Write-Host ("Configuring Rust=$Mode argv: " + ($CmakeArgs -join " | "))
+          & cmake @CmakeArgs 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cmake_configure_$Mode.log")
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed for Rust=$Mode (rc=$LASTEXITCODE)" }
+
+          $DiscoveredPostCfg = Join-Path $EvDir "ctest_discovered_post_configure_$Mode.txt"
+          ctest --test-dir $BuildDir -C Release -N | Out-File -FilePath $DiscoveredPostCfg -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw "CTest post-configure discovery failed for Rust=$Mode (rc=$LASTEXITCODE)" }
+
+          $GateCfgPy = Join-Path $env:RUNNER_TEMP "gate_post_configure_$Mode.py"
+          @'
+          import json, re, sys
+          from pathlib import Path
+
+          mode, build_dir_s, ctest_disc_s, out_json_s = sys.argv[1:5]
+          assert mode in ("ON", "OFF"), f"invalid mode: {mode}"
+          build_dir = Path(build_dir_s)
+          failures = []
+
+          # 1. CMakeCache.txt exact FPGA_ENABLE_RUST:BOOL=<mode> check
+          cache_path = build_dir / "CMakeCache.txt"
+          cache_lines = cache_path.read_text(encoding="utf-8", errors="replace").splitlines() if cache_path.is_file() else []
+          rust_cache_lines = [ln.strip() for ln in cache_lines if ln.startswith("FPGA_ENABLE_RUST:")]
+          expected_cache_line = f"FPGA_ENABLE_RUST:BOOL={mode}"
+          cache_ok = (rust_cache_lines == [expected_cache_line])
+          if not cache_ok:
+              failures.append(f"CMakeCache_mismatch: expected=[{expected_cache_line}] actual={rust_cache_lines}")
+
+          # 2. Generated build files compile-macro (FPGA_HAS_RUST_KERNEL) & Rust lib reference check
+          cfg_files = []
+          for rel in (
+              "fpga_core.vcxproj",
+              "fpga_analyzer_cli.vcxproj",
+              "fpga_analyzer.vcxproj",
+              "CMakeFiles/fpga_core.dir/flags.make",
+              "CMakeFiles/fpga_analyzer_cli.dir/link.txt",
+              "build.ninja",
+          ):
+              p = build_dir / rel
+              if p.is_file():
+                  cfg_files.append(p)
+          if not cfg_files:
+              failures.append("no_generated_build_files_found_for_macro_check")
+
+          macro_hits = []
+          rust_lib_hits = []
+          for p in cfg_files:
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              if re.search(r"(?:-D|;|^|[\s>])FPGA_HAS_RUST_KERNEL(?:=1)?(?=[;\s<]|$)", txt):
+                  macro_hits.append(p.relative_to(build_dir).as_posix())
+              if re.search(r"(fpga_ffi\.lib|libfpga_ffi\.a|fpga_rust_kernel)", txt):
+                  rust_lib_hits.append(p.relative_to(build_dir).as_posix())
+
+          if mode == "ON":
+              if not macro_hits:
+                  failures.append("ON_missing_FPGA_HAS_RUST_KERNEL_compile_definition")
+              if not rust_lib_hits:
+                  failures.append("ON_missing_fpga_ffi_or_fpga_rust_kernel_reference")
+          else:
+              if macro_hits:
+                  failures.append(f"OFF_forbidden_FPGA_HAS_RUST_KERNEL_present_in:{macro_hits}")
+              if rust_lib_hits:
+                  failures.append(f"OFF_forbidden_rust_lib_reference_present_in:{rust_lib_hits}")
+
+          # 3. CTest discovered test list check (rust_workspace_unit presence/absence)
+          disc_txt = Path(ctest_disc_s).read_text(encoding="utf-8-sig", errors="replace")
+          tests = re.findall(r"Test\s+#\d+:\s+(\S+)", disc_txt)
+          has_rust_test = ("rust_workspace_unit" in tests)
+          if not tests:
+              failures.append("ctest_discovered_list_empty")
+          if mode == "ON" and not has_rust_test:
+              failures.append("ON_missing_rust_workspace_unit_in_ctest_list")
+          if mode == "OFF" and has_rust_test:
+              failures.append("OFF_forbidden_rust_workspace_unit_present_in_ctest_list")
+
+          report = {
+              "gate": "post_configure_rust_mode_gate",
+              "rust_mode": mode,
+              "passed": len(failures) == 0,
+              "cmake_cache_lines": rust_cache_lines,
+              "expected_cache_line": expected_cache_line,
+              "inspected_build_files": [p.relative_to(build_dir).as_posix() for p in cfg_files],
+              "macro_FPGA_HAS_RUST_KERNEL_hits": macro_hits,
+              "rust_lib_reference_hits": rust_lib_hits,
+              "ctest_discovered_count": len(tests),
+              "ctest_has_rust_workspace_unit": has_rust_test,
+              "failures": failures,
+          }
+          Path(out_json_s).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+          print(json.dumps(report, indent=2, ensure_ascii=False))
+          sys.exit(0 if not failures else 1)
+          '@ | Set-Content -Encoding UTF8 $GateCfgPy
+
+          python $GateCfgPy $Mode $BuildDir $DiscoveredPostCfg (Join-Path $EvDir "rust_mode_post_configure_gate_$Mode.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "rust_mode_post_configure_gate_$Mode.log")
+          if ($LASTEXITCODE -ne 0) { throw "Post-configure Rust mode gate FAILED for Rust=$Mode (rc=$LASTEXITCODE)" }
+
+      - name: Build Actual Applications (CLI + GUI), Soak Driver, Tests and Enforce Post-Build Rust Linkage Gate
+        id: build
+        if: steps.configure.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          $BuildDir = $env:FPGA_BUILD_DIR
+          $BuildLog = Join-Path $EvDir "cmake_build_$Mode.log"
+
+          Write-Host "Building Release targets (CLI, GUI, Soak Driver, Tests) for Rust=$Mode ..."
+          cmake --build $BuildDir --config Release --parallel 2>&1 | Tee-Object -FilePath $BuildLog
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed for Rust=$Mode (rc=$LASTEXITCODE)" }
+
+          $GateBldPy = Join-Path $env:RUNNER_TEMP "gate_post_build_$Mode.py"
+          @'
+          import json, re, shutil, subprocess, sys
+          from pathlib import Path
+
+          mode, build_dir_s, build_log_s, out_json_s = sys.argv[1:5]
+          assert mode in ("ON", "OFF"), f"invalid mode: {mode}"
+          build_dir = Path(build_dir_s)
+          build_log_txt = Path(build_log_s).read_text(encoding="utf-8-sig", errors="replace")
+          failures = []
+
+          # 1. Build log check for Rust compilation activity
+          rust_build_markers = [
+              "Building Rust static analysis kernel",
+              "Compiling fpga_ffi",
+              "Compiling fpga_cache",
+              "fpga_rust_kernel_build",
+          ]
+          found_log_markers = [m for m in rust_build_markers if m in build_log_txt]
+
+          # 2. Rust static library artifact check
+          rust_target_dir = build_dir / "rust-target"
+          win_lib = rust_target_dir / "release" / "fpga_ffi.lib"
+          posix_lib = rust_target_dir / "release" / "libfpga_ffi.a"
+          import hashlib
+          rust_lib_file = win_lib if (win_lib.is_file() and win_lib.stat().st_size > 0) else (posix_lib if (posix_lib.is_file() and posix_lib.stat().st_size > 0) else None)
+          rust_lib_exists = rust_lib_file is not None
+          rust_lib_meta = {"name": rust_lib_file.name, "size_bytes": rust_lib_file.stat().st_size, "sha256": hashlib.sha256(rust_lib_file.read_bytes()).hexdigest()} if rust_lib_file else None
+          rust_target_exists = rust_target_dir.exists()
+
+          # 3. Binary / library Rust linkage proof (direct symbol/string + link-file check)
+          cli_candidates = [build_dir / "Release" / "fpga_analyzer_cli.exe", build_dir / "fpga_analyzer_cli"]
+          gui_candidates = [build_dir / "Release" / "fpga_analyzer.exe", build_dir / "fpga_analyzer.app/Contents/MacOS/fpga_analyzer", build_dir / "fpga_analyzer"]
+          core_candidates = [build_dir / "Release" / "fpga_core.lib", build_dir / "libfpga_core.a"]
+
+          cli_bin = next((p for p in cli_candidates if p.is_file()), None)
+          gui_bin = next((p for p in gui_candidates if p.is_file()), None)
+          core_lib = next((p for p in core_candidates if p.is_file()), None)
+          if cli_bin is None:
+              failures.append("missing_built_cli_binary")
+
+          # Check Rust linkage in fpga_core archive (object reference to fpga_rust_*) and CLI binary
+          def probe_rust_linkage(p: Path | None):
+              if p is None or not p.is_file():
+                  return {"path": None, "raw_marker_hits": [], "nm_symbol_hits": [], "has_rust_linkage": False}
+              raw = p.read_bytes()
+              markers = [
+                  b"fpga_rust_free_report_result",
+                  b"fpga_rust_cache_inspect_usage",
+                  b"fpga_rust_free_yosys_result",
+                  b"fpga_rust_free_ruleset_result",
+                  b"fpga_rust_cache_lock_release",
+              ]
+              raw_hits = [m.decode("ascii") for m in markers if m in raw]
+              nm_hits = []
+              nm_tool = shutil.which("nm")
+              if nm_tool and p.suffix in (".a", ""):
+                  r = subprocess.run([nm_tool, "-g", str(p)], capture_output=True, text=True, errors="replace", timeout=30)
+                  for sym in ("fpga_rust_free_report_result", "fpga_rust_cache_inspect_usage", "fpga_rust_free_yosys_result"):
+                      if sym in r.stdout:
+                          nm_hits.append(sym)
+              return {"path": p.name, "raw_marker_hits": raw_hits, "nm_symbol_hits": nm_hits, "has_rust_linkage": bool(raw_hits or nm_hits)}
+
+          core_probe = probe_rust_linkage(core_lib)
+          cli_probe = probe_rust_linkage(cli_bin)
+          gui_probe = probe_rust_linkage(gui_bin)
+
+          # Check link configuration files (.vcxproj / link.txt)
+          link_refs = []
+          for rel in ("fpga_analyzer_cli.vcxproj", "fpga_analyzer.vcxproj", "fpga_core.vcxproj", "CMakeFiles/fpga_analyzer_cli.dir/link.txt"):
+              lp = build_dir / rel
+              if lp.is_file():
+                  ltxt = lp.read_text(encoding="utf-8", errors="replace")
+                  if re.search(r"(fpga_ffi\.lib|libfpga_ffi\.a)", ltxt):
+                      link_refs.append(rel)
+
+          if mode == "ON":
+              if not found_log_markers:
+                  failures.append("ON_missing_rust_build_activity_in_cmake_build_log")
+              if not rust_lib_exists:
+                  failures.append("ON_missing_built_fpga_ffi_static_library")
+              if not link_refs:
+                  failures.append("ON_missing_fpga_ffi_linker_input_reference")
+              if not (core_probe["has_rust_linkage"] or cli_probe["has_rust_linkage"]):
+                  failures.append("ON_missing_rust_linkage_evidence_in_built_artifacts")
+          else:
+              if found_log_markers:
+                  failures.append(f"OFF_forbidden_rust_build_activity_in_log:{found_log_markers}")
+              if rust_target_exists or rust_lib_exists:
+                  failures.append("OFF_forbidden_rust_target_or_fpga_ffi_artifact_exists")
+              if link_refs:
+                  failures.append(f"OFF_forbidden_fpga_ffi_linker_input_reference:{link_refs}")
+              if core_probe["has_rust_linkage"] or cli_probe["has_rust_linkage"] or gui_probe["has_rust_linkage"]:
+                  failures.append("OFF_forbidden_rust_linkage_detected_in_built_artifacts")
+
+          report = {
+              "gate": "post_build_rust_linkage_gate",
+              "rust_mode": mode,
+              "passed": len(failures) == 0,
+              "rust_build_log_markers": found_log_markers,
+              "rust_target_dir_exists": rust_target_exists,
+              "rust_static_lib_exists": rust_lib_exists,
+              "rust_static_lib_meta": rust_lib_meta,
+              "linker_input_fpga_ffi_refs": link_refs,
+              "core_probe": core_probe,
+              "cli_probe": cli_probe,
+              "gui_probe": gui_probe,
+              "failures": failures,
+          }
+          Path(out_json_s).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+          print(json.dumps(report, indent=2, ensure_ascii=False))
+          sys.exit(0 if not failures else 1)
+          '@ | Set-Content -Encoding UTF8 $GateBldPy
+
+          python $GateBldPy $Mode $BuildDir $BuildLog (Join-Path $EvDir "rust_mode_post_build_gate_$Mode.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "rust_mode_post_build_gate_$Mode.log")
+          if ($LASTEXITCODE -ne 0) { throw "Post-build Rust linkage gate FAILED for Rust=$Mode (rc=$LASTEXITCODE)" }
+
+      - name: Verify Built Executables (fpga_analyzer_cli.exe & fpga_analyzer.exe)
+        id: verify-exe
+        if: always() && steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          $BuildDir = $env:FPGA_BUILD_DIR
+          $QtBin = Join-Path $env:FPGA_QT_ROOT "bin"
+          $env:PATH = "$QtBin;$env:PATH"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:PYTHONUTF8 = "1"
+
+          $CliExe = Join-Path $BuildDir "Release\fpga_analyzer_cli.exe"
+          $GuiExe = Join-Path $BuildDir "Release\fpga_analyzer.exe"
+          if (-not (Test-Path $CliExe)) { throw "Missing built CLI executable: $CliExe" }
+          if (-not (Test-Path $GuiExe)) { throw "Missing built GUI executable: $GuiExe" }
+
+          $ExeVerifyPy = Join-Path $env:RUNNER_TEMP "verify_exes_$Mode.py"
+          @'
+          import hashlib, json, os, struct, subprocess, sys
+          from pathlib import Path
+
+          mode, cli_path, gui_path, yosys_path, fixture_sv, out_json = sys.argv[1:7]
+
+          def inspect_pe(p: Path):
+              data = p.read_bytes()
+              mz = data[:2] == b"MZ"
+              pe_sig = False
+              machine = None
+              if mz and len(data) >= 0x40:
+                  e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+                  if e_lfanew + 6 <= len(data) and data[e_lfanew:e_lfanew+4] == b"PE\x00\x00":
+                      pe_sig = True
+                      machine = hex(struct.unpack_from("<H", data, e_lfanew + 4)[0])
+              forbidden = [b"ScopedAtomicWriteFault", b"ScopedTransactionSyncHook", b"ScopedRollbackFailureFault", b"ScopedDirEnumFault"]
+              found_forbidden = [tok.decode("ascii") for tok in forbidden if tok in data]
+              return {
+                  "filename": p.name,
+                  "size_bytes": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "pe_valid_x64": bool(mz and pe_sig and machine == "0x8664"),
+                  "pe_machine": machine,
+                  "forbidden_test_hook_symbols_found": found_forbidden,
+              }
+
+          cli_info = inspect_pe(Path(cli_path))
+          gui_info = inspect_pe(Path(gui_path))
+
+          def run_cmd(cmd, timeout=60):
+              r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
+              return r
+
+          ver_r = run_cmd([cli_path, "--version"], timeout=30)
+          help_r = run_cmd([cli_path, "--help"], timeout=30)
+          r_static = run_cmd([cli_path, "--standard", "GJB10157-2021", "--format", "json", "--fail-on", "none", fixture_sv], timeout=60)
+          r_yosys = run_cmd([cli_path, "--standard", "GJB10157-2021", "--yosys", "--yosys-path", yosys_path, "--no-yosys-cache", "--format", "json", "--fail-on", "none", fixture_sv], timeout=90)
+
+          static_json_ok = False
+          static_completeness = None
+          yosys_json_ok = False
+          yosys_completeness = None
+          yosys_spawned = None
+          try:
+              j1 = json.loads(r_static.stdout)
+              static_json_ok = ("summary" in j1 and "violations" in j1)
+              static_completeness = j1.get("analysisCompleteness")
+          except Exception:
+              pass
+          try:
+              j2 = json.loads(r_yosys.stdout)
+              yosys_json_ok = ("summary" in j2 and "violations" in j2)
+              yosys_completeness = j2.get("analysisCompleteness")
+              yosys_spawned = j2.get("yosysBackend", {}).get("processSpawned")
+          except Exception:
+              pass
+
+          crash_log = Path(os.environ.get("LOCALAPPDATA", ".")) / "FPGAAnalyzer" / "crash.log"
+          if crash_log.exists():
+              try:
+                  crash_log.unlink()
+              except Exception:
+                  pass
+          gui_smoke = {"started": False, "alive_after_2s": False, "crash_log_created": False, "premature_rc": None}
+          p_gui = subprocess.Popen([gui_path, "-platform", "offscreen"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          gui_smoke["started"] = True
+          try:
+              rc_early = p_gui.wait(timeout=2.0)
+              gui_smoke["alive_after_2s"] = False
+              gui_smoke["premature_rc"] = rc_early
+          except subprocess.TimeoutExpired:
+              gui_smoke["alive_after_2s"] = True
+              p_gui.terminate()
+              try:
+                  p_gui.wait(timeout=5.0)
+              except subprocess.TimeoutExpired:
+                  p_gui.kill()
+                  p_gui.wait(timeout=5.0)
+          gui_smoke["crash_log_created"] = crash_log.exists()
+
+          all_ok = (
+              cli_info["pe_valid_x64"] and not cli_info["forbidden_test_hook_symbols_found"]
+              and gui_info["pe_valid_x64"] and not gui_info["forbidden_test_hook_symbols_found"]
+              and ver_r.returncode == 0 and ("3.3.0-rc.1" in ver_r.stdout) and help_r.returncode == 0
+              and r_static.returncode == 0 and static_json_ok
+              and r_yosys.returncode == 0 and yosys_json_ok and yosys_spawned is True
+              and gui_smoke["alive_after_2s"] and not gui_smoke["crash_log_created"]
+          )
+
+          report = {
+              "rust_mode": mode,
+              "all_passed": all_ok,
+              "cli_exe": cli_info,
+              "gui_exe": gui_info,
+              "cli_version": {"rc": ver_r.returncode, "stdout": ver_r.stdout.strip()},
+              "cli_help_rc": help_r.returncode,
+              "cli_static_smoke": {"rc": r_static.returncode, "json_valid": static_json_ok, "completeness": static_completeness},
+              "cli_yosys_smoke": {"rc": r_yosys.returncode, "json_valid": yosys_json_ok, "process_spawned": yosys_spawned, "completeness": yosys_completeness, "stderr_head": r_yosys.stderr[:300]},
+              "gui_offscreen_smoke": gui_smoke,
+          }
+          Path(out_json).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+          print(json.dumps(report, indent=2, ensure_ascii=False))
+          sys.exit(0 if all_ok else 1)
+          '@ | Set-Content -Encoding UTF8 $ExeVerifyPy
+
+          python $ExeVerifyPy $Mode $CliExe $GuiExe $env:FPGA_TEST_YOSYS_PATH "tests\fixtures\risky.sv" (Join-Path $EvDir "exe_verification_$Mode.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "exe_verification_$Mode.log")
+          if ($LASTEXITCODE -ne 0) { throw "exe_verification_$Mode failed (rc=$LASTEXITCODE)" }
+
+          $CliVi = (Get-Item $CliExe).VersionInfo
+          $GuiVi = (Get-Item $GuiExe).VersionInfo
+          $PeMeta = @{
+            rust_mode = $Mode
+            cli_product_version = $CliVi.ProductVersion
+            cli_file_version = $CliVi.FileVersion
+            cli_is_prerelease = [bool]$CliVi.IsPreRelease
+            gui_product_version = $GuiVi.ProductVersion
+            gui_file_version = $GuiVi.FileVersion
+            gui_is_prerelease = [bool]$GuiVi.IsPreRelease
+          }
+          $PeMeta | ConvertTo-Json -Depth 3 | Set-Content -Encoding UTF8 (Join-Path $EvDir "pe_version_info_$Mode.json")
+          if ($CliVi.ProductVersion -ne "3.3.0-rc.1" -or $GuiVi.ProductVersion -ne "3.3.0-rc.1" -or (-not $CliVi.IsPreRelease) -or (-not $GuiVi.IsPreRelease)) {
+            throw ("PE VersionInfo mismatch: " + ($PeMeta | ConvertTo-Json -Compress))
+          }
+
+      - name: Run Full Original CTest Suite and Rust Workspace Tests
+        id: run-ctest
+        if: always() && steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          $BuildDir = $env:FPGA_BUILD_DIR
+          $QtBin = Join-Path $env:FPGA_QT_ROOT "bin"
+          $env:PATH = "$QtBin;$env:PATH"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:PYTHONUTF8 = "1"
+          $SubFailures = @()
+
+          ctest --test-dir $BuildDir -C Release -N | Out-File -FilePath (Join-Path $EvDir "ctest_discovered_$Mode.txt") -Encoding utf8
+          ctest --test-dir $BuildDir -C Release --parallel 4 --output-on-failure --timeout 240 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "ctest_run_$Mode.log")
+          $CtestRc = $LASTEXITCODE
+          if ($CtestRc -ne 0) { $SubFailures += "ctest_$Mode(rc=$CtestRc)" }
+
+          $CtestLogText = Get-Content -Raw (Join-Path $EvDir "ctest_run_$Mode.log")
+          $DiscoveredText = Get-Content -Raw (Join-Path $EvDir "ctest_discovered_$Mode.txt")
+          $TotalDiscovered = if ($DiscoveredText -match "Total Tests:\s*(\d+)") { [int]$Matches[1] } else { -1 }
+          $SummaryLine = ($CtestLogText -split "`r?`n" | Where-Object { $_ -match "tests passed," } | Select-Object -Last 1)
+          @{
+            rust_mode = $Mode
+            ctest_rc = $CtestRc
+            total_discovered = $TotalDiscovered
+            summary_line = if ($SummaryLine) { $SummaryLine.Trim() } else { "" }
+          } | ConvertTo-Json -Depth 3 | Set-Content -Encoding UTF8 (Join-Path $EvDir "ctest_summary_$Mode.json")
+
+          $HasRustUnitDisc = [bool]($DiscoveredText -match "\brust_workspace_unit\b")
+          $HasRustUnitRun = [bool]($CtestLogText -match "\brust_workspace_unit\b")
+          if ($Mode -eq "ON" -and (-not $HasRustUnitDisc -or -not $HasRustUnitRun)) {
+            $SubFailures += "ctest_ON_missing_rust_workspace_unit(disc=$HasRustUnitDisc,run=$HasRustUnitRun)"
+          }
+          if ($Mode -eq "OFF" -and ($HasRustUnitDisc -or $HasRustUnitRun)) {
+            $SubFailures += "ctest_OFF_forbidden_rust_workspace_unit(disc=$HasRustUnitDisc,run=$HasRustUnitRun)"
+          }
+          if ($Mode -eq "ON") {
+            cargo test --workspace --locked --manifest-path rust/Cargo.toml --target-dir "$BuildDir/rust-target" -- --nocapture 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cargo_test_ON.log")
+            if ($LASTEXITCODE -ne 0) { $SubFailures += "cargo_test_ON(rc=$LASTEXITCODE)" }
+          }
+          if ($SubFailures.Count -gt 0) { throw ($SubFailures -join ", ") }
+
+      - name: Unpack and SHA-256 Verify Sealed M3C-P1-03 Original process_attribution.py
+        id: unpack-p103
+        if: always() && steps.build.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $P103Dir = Join-Path $env:RUNNER_TEMP "m3c_p1_03_verified"
+          New-Item -ItemType Directory -Force -Path $P103Dir | Out-Null
+          $B64File = Join-Path $P103Dir "process_attribution.py.gz.b64"
+          @'
+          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
+          '@ | Set-Content -Encoding ASCII $B64File
+          $OutPy = Join-Path $P103Dir "process_attribution.py"
+          python -c "import base64, gzip, hashlib, pathlib, sys; raw = gzip.decompress(base64.b64decode(pathlib.Path(sys.argv[1]).read_text('ascii'))); pathlib.Path(sys.argv[2]).write_bytes(raw); sha = hashlib.sha256(raw).hexdigest(); print('process_attribution.py bytes=', len(raw), 'sha256=', sha); assert sha == '047a70804b02275f1377155d5843cc545d9b9875f91bd66374af7e04bffadccb', f'SHA mismatch: {sha}'" $B64File $OutPy
+          if ($LASTEXITCODE -ne 0) { throw "Sealed M3C-P1-03 process_attribution.py SHA-256 verification failed" }
+          "FPGA_P103_DIR=$P103Dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Unpack and SHA-256 Verify Sealed M3C-P1-03 Original test_process_attribution.py
+        id: unpack-p103-test
+        if: always() && steps.build.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $P103Dir = $env:FPGA_P103_DIR
+          $B64File = Join-Path $P103Dir "test_process_attribution.py.gz.b64"
+          @'
+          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
+          '@ | Set-Content -Encoding ASCII $B64File
+          $OutPy = Join-Path $P103Dir "test_process_attribution.py"
+          python -c "import base64, gzip, hashlib, pathlib, sys; raw = gzip.decompress(base64.b64decode(pathlib.Path(sys.argv[1]).read_text('ascii'))); pathlib.Path(sys.argv[2]).write_bytes(raw); sha = hashlib.sha256(raw).hexdigest(); print('test_process_attribution.py bytes=', len(raw), 'sha256=', sha); assert sha == '1121f4ade9acec610a044c6ddfc063b3727574db438199f5b0dd42c10e153876', f'SHA mismatch: {sha}'" $B64File $OutPy
+          if ($LASTEXITCODE -ne 0) { throw "Sealed M3C-P1-03 test_process_attribution.py SHA-256 verification failed" }
+
+      - name: Assemble Disposable Windows Portable ZIP & Inno Setup Installer (3.3.0-rc.1, Rust ON & OFF, Never Uploaded)
+        id: pkg-all
+        if: always() && steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          $BuildDir = $env:FPGA_BUILD_DIR
+          $QtBin = Join-Path $env:FPGA_QT_ROOT "bin"
+          $env:PATH = "$QtBin;$env:PATH"
+          $PkgTmp = Join-Path $env:RUNNER_TEMP "m5_prep_disposable_pkg_$Mode"
+          if (Test-Path $PkgTmp) { Remove-Item -Recurse -Force $PkgTmp }
+          $InstPrefix = Join-Path $PkgTmp "install"
+          $RelRoot = Join-Path $PkgTmp "releases"
+          New-Item -ItemType Directory -Force -Path $RelRoot | Out-Null
+
+          cmake --install $BuildDir --config Release --prefix $InstPrefix 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cmake_install_$Mode.log")
+          if ($LASTEXITCODE -ne 0) { throw "cmake --install failed for Rust=$Mode (rc=$LASTEXITCODE)" }
+
+          $CliInst = Join-Path $InstPrefix "bin\fpga_analyzer_cli.exe"
+          $Ver = ((& $CliInst --version).Trim() -split "\s+")[-1]
+          if ($Ver -ne "3.3.0-rc.1") { throw "Unexpected installed CLI version: '$Ver'" }
+
+          $RelName = "FPGA-HDL-Static-Analyzer-$Ver-Windows-x64"
+          $RelDir = Join-Path $RelRoot $RelName
+          New-Item -ItemType Directory -Force -Path $RelDir | Out-Null
+          Copy-Item -Recurse -Force (Join-Path $InstPrefix "bin\*") $RelDir
+          Copy-Item -Force "THIRD_PARTY_NOTICES.md" (Join-Path $RelDir "THIRD_PARTY_NOTICES.md")
+          Copy-Item -Force "docs\release_policy.md" (Join-Path $RelDir "发布说明.md")
+
+          $SuiteDir = $env:FPGA_BUNDLE_YOSYS_SUITE_DIR
+          $ToolsDir = Join-Path $RelDir "tools"
+          New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
+          $YLib = Join-Path $SuiteDir "lib"
+          $YBin = Join-Path $SuiteDir "bin"
+          $YShare = Join-Path $SuiteDir "share\yosys"
+          $YExeSrc = if (Test-Path (Join-Path $YLib "yosys.exe")) { Join-Path $YLib "yosys.exe" } else { Join-Path $YBin "yosys.exe" }
+          Copy-Item -Force $YExeSrc (Join-Path $ToolsDir "yosys.exe")
+          foreach ($d in @($YLib, $YBin)) {
+            if (Test-Path $d) { Get-ChildItem -Path $d -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $ToolsDir $_.Name) } }
+          }
+          $TclSub = Get-ChildItem -Path $YLib -Directory -Filter "tcl*" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($TclSub) {
+            Copy-Item -Recurse -Force $TclSub.FullName (Join-Path $ToolsDir $TclSub.Name)
+            New-Item -ItemType Directory -Force -Path (Join-Path $RelDir "lib") | Out-Null
+            Copy-Item -Recurse -Force $TclSub.FullName (Join-Path $RelDir ("lib\" + $TclSub.Name))
+          }
+          if (Test-Path $YShare) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $RelDir "share") | Out-Null
+            Copy-Item -Recurse -Force $YShare (Join-Path $RelDir "share\yosys")
+          }
+
+          $BunInfo = python scripts/verify_windows_bundle.py $RelDir --architecture x64
+          if ($LASTEXITCODE -ne 0) { throw "verify_windows_bundle.py failed for Rust=$Mode (rc=$LASTEXITCODE)" }
+          $BunInfo | Set-Content -Encoding UTF8 (Join-Path $EvDir "windows_bundle_verify_$Mode.json")
+
+          $ZipPath = Join-Path $RelRoot "$RelName.zip"
+          Compress-Archive -Path $RelDir -DestinationPath $ZipPath -CompressionLevel Optimal
+          $ZipSha = (Get-FileHash -Algorithm SHA256 $ZipPath).Hash.ToLowerInvariant()
+
+          $Iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $Iscc -and (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            $Iscc = Get-Item "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $Iscc) { throw "Inno Setup 6 ISCC.exe not found on windows-2022 runner" }
+          $IsccPath = if ($Iscc -is [System.Management.Automation.CommandInfo]) { $Iscc.Source } else { $Iscc.FullName }
+          & $IsccPath "/DAppVersion=$Ver" "/DSourceDir=$RelDir" "/DOutputDir=$RelRoot" "installer\fpga_analyzer.iss" 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "inno_setup_$Mode.log")
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed for Rust=$Mode (rc=$LASTEXITCODE)" }
+          $SetupExe = Join-Path $RelRoot "FPGA-HDL-Static-Analyzer-$Ver-Windows-x64-Setup.exe"
+          if (-not (Test-Path $SetupExe)) { throw "Missing generated Setup.exe: $SetupExe" }
+          $SetupSha = (Get-FileHash -Algorithm SHA256 $SetupExe).Hash.ToLowerInvariant()
+
+          $Old310Url = "https://github.com/silytoxic-arch/FPGAAnalyzer-v3/releases/download/v3.1.0/FPGA-HDL-Static-Analyzer-3.1.0-Windows-x64-Setup.exe"
+          $Old310ExpSha = "b5f308f43225e4dd798b5f01f32384eb4d948525395808449d1896a40aaef191"
+          $Old310Setup = Join-Path $PkgTmp "FPGA-HDL-Static-Analyzer-3.1.0-Windows-x64-Setup.exe"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $Old310Setup $Old310Url
+          $Old310ActSha = (Get-FileHash -Algorithm SHA256 $Old310Setup).Hash.ToLowerInvariant()
+          if ($Old310ActSha -ne $Old310ExpSha) { throw "v3.1.0 Setup.exe SHA-256 mismatch: $Old310ActSha" }
+
+          $Old320Url = "https://github.com/silytoxic-arch/FPGAAnalyzer-v3/releases/download/v3.2.0/FPGA-HDL-Static-Analyzer-3.2.0-Windows-x64-Setup.exe"
+          $Old320ExpSha = "9d8ba2eb0f938742c0ae2e516e5a00a6fb29412a4c628b9a1c39c523a4539289"
+          $Old320Setup = Join-Path $PkgTmp "FPGA-HDL-Static-Analyzer-3.2.0-Windows-x64-Setup.exe"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $Old320Setup $Old320Url
+          $Old320ActSha = (Get-FileHash -Algorithm SHA256 $Old320Setup).Hash.ToLowerInvariant()
+          if ($Old320ActSha -ne $Old320ExpSha) { throw "v3.2.0 Setup.exe SHA-256 mismatch: $Old320ActSha" }
+
+          @{
+            version = $Ver
+            rust_mode = $Mode
+            portable_zip_name = (Split-Path -Leaf $ZipPath)
+            portable_zip_bytes = (Get-Item $ZipPath).Length
+            portable_zip_sha256 = $ZipSha
+            setup_exe_name = (Split-Path -Leaf $SetupExe)
+            setup_exe_bytes = (Get-Item $SetupExe).Length
+            setup_exe_sha256 = $SetupSha
+            old_v310_setup_sha256_verified = ($Old310ActSha -eq $Old310ExpSha)
+            old_v320_setup_sha256_verified = ($Old320ActSha -eq $Old320ExpSha)
+            note = "Built strictly in disposable RUNNER_TEMP for isolated M5-PREP verification; ZERO binaries/ZIPs/installers uploaded."
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $EvDir "windows_package_fingerprints_$Mode.json")
+
+          "FPGA_M4_PORTABLE_ZIP=$ZipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FPGA_M4_SETUP_EXE=$SetupExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FPGA_M4_OLD_V310_SETUP=$Old310Setup" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FPGA_M5_OLD_V320_SETUP=$Old320Setup" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run M5-PREP Native Window, Desktop Session/Input & DPI Verification (ON & OFF)
+        id: m5-native-gui
+        if: always() && steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          $BuildDir = $env:FPGA_BUILD_DIR
+          $QtBin = Join-Path $env:FPGA_QT_ROOT "bin"
+          $env:PATH = "$QtBin;$env:PATH"
+          $env:PYTHONUTF8 = "1"
+          $DriverExe = Join-Path $BuildDir "tests\Release\fpga_gui_m5_native_verify.exe"
+          $CandGuiExe = Join-Path $BuildDir "Release\fpga_analyzer.exe"
+          if (-not (Test-Path $DriverExe)) { throw "Missing built M5 native GUI driver: $DriverExe" }
+          if (-not (Test-Path $CandGuiExe)) { throw "Missing built candidate GUI exe: $CandGuiExe" }
+          python scripts/bench/run_m5_native_gui_verify.py --driver $DriverExe --candidate-gui $CandGuiExe --rust-mode $Mode --out-json (Join-Path $EvDir "m5_native_gui_verify_$Mode.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m5_native_gui_verify_$Mode.log")
+          if ($LASTEXITCODE -ne 0) { throw "m5_native_gui_verify_$Mode failed (rc=$LASTEXITCODE)" }
+
+      - name: Run Real Candidate fpga_analyzer.exe External Win32 SendInput/UIA E2E (ON & OFF)
+        id: m5-real-cand-e2e
+        if: always() && steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          $BuildDir = $env:FPGA_BUILD_DIR
+          $QtBin = Join-Path $env:FPGA_QT_ROOT "bin"
+          $env:PATH = "$QtBin;$env:PATH"
+          $CandGuiExe = Join-Path $BuildDir "Release\fpga_analyzer.exe"
+          if (-not (Test-Path $CandGuiExe)) { throw "Missing built real candidate fpga_analyzer.exe: $CandGuiExe" }
+          $OutJson = Join-Path $EvDir "m5_real_candidate_gui_e2e_$Mode.json"
+          $OutLog = Join-Path $EvDir "m5_real_candidate_gui_e2e_$Mode.log"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\bench\run_m5_win_real_candidate_gui_e2e.ps1" -CandidateExe $CandGuiExe -RustMode $Mode -OutJson $OutJson 2>&1 | Tee-Object -FilePath $OutLog
+          if ($LASTEXITCODE -ne 0) { throw "m5_real_candidate_gui_e2e_$Mode failed (rc=$LASTEXITCODE)" }
+
+      - name: Run 35-Pair Rules, 8 Negative Controls, 3 Near-Variants and 15 CL05 Fixtures
+        id: run-35pairs
+        if: always() && steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          $CliExe = Join-Path $env:FPGA_BUILD_DIR "Release\fpga_analyzer_cli.exe"
+          $env:PYTHONUTF8 = "1"
+          python scripts/bench/run_cl05_cl08_35pairs.py --cli $CliExe --yosys $env:FPGA_TEST_YOSYS_PATH --rust-mode $Mode --out-json (Join-Path $EvDir "cl05_35pairs_$Mode.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cl05_35pairs_$Mode.log")
+          if ($LASTEXITCODE -ne 0) { throw "cl05_35pairs_$Mode failed (rc=$LASTEXITCODE)" }
+
+      - name: Run Windows Specialized Suite (ON 27 / OFF 23) with Sealed M3C-P1-03 & 20x Cross-Process
+        id: verify-cf05
+        if: always() && steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          $CliExe = Join-Path $env:FPGA_BUILD_DIR "Release\fpga_analyzer_cli.exe"
+          $P103Dir = $env:FPGA_P103_DIR
+          $env:PYTHONUTF8 = "1"
+
+          # Run original M3C-P1-03 Section B (W01-W17 simulated/static) separately and label clearly
+          $SimJson = Join-Path $EvDir "p103_sim_w01_w17_$Mode.json"
+          python -c "import json, pathlib, sys; sys.path.insert(0, sys.argv[1]); import test_process_attribution as tpa; r=tpa.run_section_b_simulated_windows(); pathlib.Path(sys.argv[2]).write_text(json.dumps(r,indent=2),encoding='utf-8'); print('P103_SIM_W01_W17:', r['passed_count'], '/', r['total_count']); sys.exit(0 if r['all_passed'] else 1)" $P103Dir $SimJson 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "p103_sim_w01_w17_$Mode.log")
+          if ($LASTEXITCODE -ne 0) { throw "p103_sim_w01_w17_$Mode failed (rc=$LASTEXITCODE)" }
+
+          $SuiteArgs = @(
+            "scripts/bench/run_cr06_windows_suite.py",
+            "--cli", $CliExe,
+            "--rust-mode", $Mode,
+            "--yosys", $env:FPGA_TEST_YOSYS_PATH,
+            "--p103-dir", $P103Dir,
+            "--expected-version", "3.3.0-rc.1",
+            "--out-json", (Join-Path $EvDir "cr06_windows_suite_$Mode.json")
+          )
+          if ($env:FPGA_M4_PORTABLE_ZIP) { $SuiteArgs += @("--portable-zip", $env:FPGA_M4_PORTABLE_ZIP) }
+          if ($env:FPGA_M4_SETUP_EXE) { $SuiteArgs += @("--setup-exe", $env:FPGA_M4_SETUP_EXE) }
+          if ($env:FPGA_M4_OLD_V310_SETUP) { $SuiteArgs += @("--old-v310-setup-exe", $env:FPGA_M4_OLD_V310_SETUP) }
+          if ($env:FPGA_M5_OLD_V320_SETUP) { $SuiteArgs += @("--old-v320-setup-exe", $env:FPGA_M5_OLD_V320_SETUP) }
+
+          python @SuiteArgs 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cr06_windows_suite_$Mode.log")
+          if ($LASTEXITCODE -ne 0) { throw "cr06_windows_suite_$Mode failed (rc=$LASTEXITCODE)" }
+
+      - name: Run Original Dual-Mode 20-Round In-Process Soak (fpga_m3_c_soak_driver.exe)
+        id: run-soak
+        if: always() && steps.build.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          $BuildDir = $env:FPGA_BUILD_DIR
+          $SoakExe = Join-Path $BuildDir "tests\Release\fpga_m3_c_soak_driver.exe"
+          if (-not (Test-Path $SoakExe)) { throw "Missing built soak driver: $SoakExe" }
+
+          $SoakWork = Join-Path $env:RUNNER_TEMP "m3c_final_gate_soak_$Mode"
+          New-Item -ItemType Directory -Force -Path $SoakWork | Out-Null
+          $MiniRef = Join-Path $SoakWork "mini_ref"
+          $Mini10k = Join-Path $SoakWork "mini_10k"
+          python scripts/bench/gen_hdl_workload.py --out-dir $MiniRef --lines 1000 --lang verilog --seed 20261211 --same-dir-headers
+          if ($LASTEXITCODE -ne 0) { throw "gen_hdl_workload mini_ref failed" }
+          python scripts/bench/gen_hdl_workload.py --out-dir $Mini10k --lines 6000 --lang verilog --seed 20261212
+          if ($LASTEXITCODE -ne 0) { throw "gen_hdl_workload mini_10k failed" }
+
+          $SoakJsonl = Join-Path $EvDir "soak_20r_$Mode.jsonl"
+          & $SoakExe --ref23 (Join-Path $MiniRef "src") --10k-src (Join-Path $Mini10k "src") --10k-inc (Join-Path $Mini10k "include") --work-dir (Join-Path $SoakWork "run") --out-jsonl $SoakJsonl --yosys $env:FPGA_TEST_YOSYS_PATH --min-seconds 1 --min-rounds 20 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "soak_20r_$Mode.log")
+          if ($LASTEXITCODE -ne 0) { throw "soak_20r_$Mode failed (rc=$LASTEXITCODE)" }
+          $SummaryJson = Join-Path $EvDir "soak_20r_summary_$Mode.json"
+          python -c "import json, pathlib, sys; rows=[json.loads(l) for l in pathlib.Path(sys.argv[1]).read_text('utf-8-sig').splitlines() if l.strip()]; ok_cnt=sum(1 for r in rows if r.get('ok') is True); leaked=sum(int(r.get('child_yosys',0)) for r in rows); bad_tree=[r.get('round') for r in rows if r.get('proc_tree_status')!='confirmed_none']; rss=[float(r.get('rss_mb',0.0)) for r in rows]; thr=[int(r.get('threads',0)) for r in rows]; fds=[int(r.get('open_fds',0)) for r in rows]; rms=[float(r.get('round_ms',0.0)) for r in rows]; s={'rust_mode':sys.argv[2],'total_rounds':len(rows),'ok_rounds':ok_cnt,'total_child_yosys_leaked':leaked,'non_confirmed_tree_rounds':bad_tree,'rss_mb':{'first':rss[0] if rss else None,'last':rss[-1] if rss else None,'min':min(rss) if rss else None,'max':max(rss) if rss else None},'threads':{'min':min(thr) if thr else None,'max':max(thr) if thr else None},'open_fds':{'min':min(fds) if fds else None,'max':max(fds) if fds else None},'round_ms':{'min':min(rms) if rms else None,'max':max(rms) if rms else None},'all_passed':(len(rows)>=20 and ok_cnt==len(rows) and leaked==0 and len(bad_tree)==0)}; pathlib.Path(sys.argv[3]).write_text(json.dumps(s,indent=2),encoding='utf-8'); print(json.dumps(s,indent=2)); sys.exit(0 if s['all_passed'] else 1)" $SoakJsonl $Mode $SummaryJson
+          if ($LASTEXITCODE -ne 0) { throw "soak_20r_$Mode summary gate failed (rc=$LASTEXITCODE)" }
+
+      - name: Summarize Verification Outcomes and Enforce Job Gate
+        id: gate
+        if: always() && steps.build.outcome == 'success'
+        env:
+          OUT_CFG: ${{ steps.configure.outcome }}
+          OUT_BUILD: ${{ steps.build.outcome }}
+          OUT_EXE: ${{ steps.verify-exe.outcome }}
+          OUT_CTEST: ${{ steps.run-ctest.outcome }}
+          OUT_PKG: ${{ steps.pkg-all.outcome }}
+          OUT_M5_GUI: ${{ steps.m5-native-gui.outcome }}
+          OUT_M5_REAL_CAND: ${{ steps.m5-real-cand-e2e.outcome }}
+          OUT_35P: ${{ steps.run-35pairs.outcome }}
+          OUT_CF05: ${{ steps.verify-cf05.outcome }}
+          OUT_SOAK: ${{ steps.run-soak.outcome }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          $Failures = @()
+          if ($env:OUT_CFG -ne "success") { $Failures += "configure_and_rust_gate($($env:OUT_CFG))" }
+          if ($env:OUT_BUILD -ne "success") { $Failures += "build_and_rust_linkage_gate($($env:OUT_BUILD))" }
+          if ($env:OUT_EXE -ne "success") { $Failures += "verify_exe($($env:OUT_EXE))" }
+          if ($env:OUT_CTEST -ne "success") { $Failures += "run_ctest($($env:OUT_CTEST))" }
+          if ($env:OUT_PKG -ne "success") { $Failures += "pkg_all($($env:OUT_PKG))" }
+          if ($env:OUT_M5_GUI -ne "success") { $Failures += "m5_native_gui($($env:OUT_M5_GUI))" }
+          if ($env:OUT_M5_REAL_CAND -ne "success") { $Failures += "m5_real_cand_e2e($($env:OUT_M5_REAL_CAND))" }
+          if ($env:OUT_35P -ne "success") { $Failures += "run_35pairs($($env:OUT_35P))" }
+          if ($env:OUT_CF05 -ne "success") { $Failures += "verify_cf05_cr06($($env:OUT_CF05))" }
+          if ($env:OUT_SOAK -ne "success") { $Failures += "run_soak($($env:OUT_SOAK))" }
+          @{
+            environment_class = "github_hosted_windows_2022_interactive_desktop_not_physical_monitor"
+            candidate_version = "3.3.0-rc.1"
+            rust_mode = $Mode
+            git_sha = $env:GITHUB_SHA
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            outcomes = @{
+              configure_and_rust_gate = $env:OUT_CFG
+              build_and_rust_linkage_gate = $env:OUT_BUILD
+              verify_exe = $env:OUT_EXE
+              run_ctest = $env:OUT_CTEST
+              pkg_all = $env:OUT_PKG
+              m5_native_gui = $env:OUT_M5_GUI
+              m5_real_cand_e2e = $env:OUT_M5_REAL_CAND
+              run_35pairs = $env:OUT_35P
+              verify_cf05_cr06 = $env:OUT_CF05
+              run_soak = $env:OUT_SOAK
+            }
+            failures = $Failures
+            all_passed = ($Failures.Count -eq 0)
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $EvDir "job_summary_$Mode.json")
+          if ($Failures.Count -gt 0) {
+            throw ("Rust $Mode verification failures: " + ($Failures -join ", "))
+          }
+
+      - name: Enforce Desensitized Text-Only Evidence Hygiene Before Upload
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mode = $env:RUST_MODE
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3c_final_gate_win_evidence"
+          if (-not (Test-Path $EvDir)) {
+            New-Item -ItemType Directory -Force -Path $EvDir | Out-Null
+            "no_evidence_generated" | Set-Content -Encoding UTF8 (Join-Path $EvDir "empty_marker_$Mode.txt")
+          }
+          $AllowedExt = @(".json", ".jsonl", ".log", ".txt")
+          $Files = Get-ChildItem -Path $EvDir -Recurse -File
+          foreach ($f in $Files) {
+            if ($AllowedExt -notcontains $f.Extension.ToLowerInvariant()) {
+              throw "Forbidden non-text artifact detected in evidence dir: $($f.Name)"
+            }
+            if ($f.Length -gt 20MB) {
+              throw "Oversized log artifact (>20MB) detected: $($f.Name)"
+            }
+          }
+          Write-Host "Evidence hygiene verified: $($Files.Count) desensitized text/json/jsonl/log files ready for upload."
+
+      - name: Upload Desensitized Logs and Evidence Only (Zero Binaries/Installers/Cache)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m3c-final-gate-win-evidence-rust-${{ matrix.rust }}
+          path: m3c_final_gate_win_evidence/
+          retention-days: 14
+          if-no-files-found: error

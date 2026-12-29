@@ -34,6 +34,10 @@ void applyRulesetToOptions(const RulesetProfile& profile, AnalysisOptions& optio
 [[nodiscard]] std::optional<RulesetProfile>
 loadRulesetFile(const std::filesystem::path& path, std::string* errorOut = nullptr);
 
+// Serialize a ruleset to TOML (.toml), JSON (.json), or generic XML ruleset (.xml / .lprp).
+[[nodiscard]] std::string
+serializeRulesetFile(const std::filesystem::path& path, const RulesetProfile& profile);
+
 // Save a ruleset to TOML (.toml), JSON (.json), or generic XML ruleset (.xml / .lprp).
 [[nodiscard]] bool
 saveRulesetFile(const std::filesystem::path& path, const RulesetProfile& profile,

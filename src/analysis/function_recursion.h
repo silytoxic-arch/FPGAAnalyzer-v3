@@ -31,7 +31,58 @@ struct FunctionRecursionResult {
     std::vector<ScopedFunction> functions;
     std::vector<FunctionRecursionCycle> cycles;
     bool incomplete{false};
+    bool nodeLimitExceeded{false};
+    bool unresolvedCallee{false};
+    bool unsupportedConstruct{false};
+    bool syntaxTruncated{false};
+    bool ffiFailed{false};
+    std::string ffiErrorDetail;
+    std::size_t nodeCount{0};
+    std::size_t nodeLimit{4096};
 };
+
+#if defined(FPGA_HAS_RUST_KERNEL)
+// M3-B02: Strict validation & conversion of FFI graph cycles result (null / panic / structural mismatch -> ffiFailed).
+inline bool consumeRustGraphCyclesResult(const FpgaGraphCyclesResultC* rawCycles,
+                                         const std::vector<std::size_t>& nodeToFuncIdx,
+                                         FunctionRecursionResult& result) {
+    if (!rawCycles) {
+        result.incomplete = true;
+        result.ffiFailed = true;
+        result.ffiErrorDetail = "Rust 图环路分析 FFI 返回空指针（可能发生已捕获 panic 或输入非法）";
+        return false;
+    }
+    if (rawCycles->cycles_len > 0 && !rawCycles->cycles) {
+        result.incomplete = true;
+        result.ffiFailed = true;
+        result.ffiErrorDetail = "Rust 图环路分析 FFI 返回结构不一致（cycles_len > 0 但 cycles 指针为空）";
+        return false;
+    }
+    for (std::size_t ci = 0; ci < rawCycles->cycles_len; ++ci) {
+        const auto& rc = rawCycles->cycles[ci];
+        if (rc.nodes_len == 0 || !rc.nodes) {
+            result.incomplete = true;
+            result.ffiFailed = true;
+            result.ffiErrorDetail = "Rust 图环路分析 FFI 返回空环路或空节点指针";
+            return false;
+        }
+        FunctionRecursionCycle cycle;
+        cycle.functions.reserve(rc.nodes_len);
+        for (std::size_t ni = 0; ni < rc.nodes_len; ++ni) {
+            const auto nodeIdx = static_cast<std::size_t>(rc.nodes[ni]);
+            if (nodeIdx >= nodeToFuncIdx.size()) {
+                result.incomplete = true;
+                result.ffiFailed = true;
+                result.ffiErrorDetail = "Rust 图环路分析 FFI 返回越界节点索引";
+                return false;
+            }
+            cycle.functions.push_back(nodeToFuncIdx[nodeIdx]);
+        }
+        result.cycles.push_back(std::move(cycle));
+    }
+    return true;
+}
+#endif
 
 [[nodiscard]] inline FunctionRecursionResult functionRecursion(
     const core::SourceFile& source,
@@ -51,7 +102,7 @@ struct FunctionRecursionResult {
     for (std::size_t module = 0; module < tokens.size(); ++module) {
         if (tokens[module].text != "module" || !keyword(module)) continue;
         const auto moduleEnd = seek(module + 1, tokens.size(), "endmodule");
-        if (moduleEnd == tokens.size()) { result.incomplete = true; break; }
+        if (moduleEnd == tokens.size()) { result.incomplete = true; result.syntaxTruncated = true; break; }
         std::string moduleName;
         for (auto j = module + 1; j < moduleEnd; ++j) {
             if (identifier(j)) { moduleName = tokens[j].text; break; }
@@ -63,6 +114,7 @@ struct FunctionRecursionResult {
             if (tokens[i].text == "class" && keyword(i)) {
                 const auto endClass = seek(i + 1, moduleEnd, "endclass");
                 result.incomplete = true;
+                result.unsupportedConstruct = true;
                 i = endClass;
                 continue;
             }
@@ -70,11 +122,12 @@ struct FunctionRecursionResult {
             if (i > 0 && (tokens[i - 1].text == "extern" ||
                 (tokens[i - 1].text == "virtual" && i > 1 && tokens[i - 2].text == "pure"))) {
                 result.incomplete = true;
+                result.unsupportedConstruct = true;
                 i = seek(i + 1, moduleEnd, ";");
                 continue;
             }
             const auto endFunction = seek(i + 1, moduleEnd, "endfunction");
-            if (endFunction == moduleEnd) { result.incomplete = true; break; }
+            if (endFunction == moduleEnd) { result.incomplete = true; result.syntaxTruncated = true; break; }
             auto headerEnd = i + 1;
             int parens = 0;
             for (; headerEnd < endFunction; ++headerEnd) {
@@ -84,6 +137,7 @@ struct FunctionRecursionResult {
             }
             if (headerEnd == endFunction || parens != 0) {
                 result.incomplete = true;
+                result.syntaxTruncated = true;
                 i = endFunction;
                 continue;
             }
@@ -98,6 +152,7 @@ struct FunctionRecursionResult {
             if (nameToken == headerEnd || tokens[nameToken].text == "void" ||
                 tokens[nameToken].text == "automatic" || tokens[nameToken].text == "static") {
                 result.incomplete = true;
+                result.syntaxTruncated = true;
                 i = endFunction;
                 continue;
             }
@@ -132,10 +187,11 @@ struct FunctionRecursionResult {
                 const auto& name = tokens[j].text;
                 if (name == "if" || name == "case" || name == "casex" || name == "casez" ||
                     name == "for" || name == "while" || name == "repeat" || name == "return") continue;
-                if (localNames.contains(name)) { result.incomplete = true; continue; }
+                if (localNames.contains(name)) { result.incomplete = true; result.unresolvedCallee = true; continue; }
                 if (j > 0 && (tokens[j - 1].text == "`" || tokens[j - 1].text == "." || tokens[j - 1].text == "::" ||
                     (j > 1 && tokens[j - 1].text == ":" && tokens[j - 2].text == ":"))) {
                     result.incomplete = true;
+                    result.unresolvedCallee = true;
                     continue;
                 }
                 function.calls.push_back({name, j});
@@ -165,14 +221,21 @@ struct FunctionRecursionResult {
                 // admitted FUNCTION map. Keep unsupported source resolution
                 // review-required rather than claiming whole-rule compliance.
                 if (!call.callee.starts_with("$") &&
-                    !declaredNames.contains(call.callee))
+                    !declaredNames.contains(call.callee)) {
                     result.incomplete = true;
+                    result.unresolvedCallee = true;
+                }
                 continue;
             }
             adjacency[function.name].push_back(call.callee);
         }
     }
-    if (adjacency.size() > 4096) { result.incomplete = true; return result; }
+    result.nodeCount = adjacency.size();
+    if (adjacency.size() > result.nodeLimit) {
+        result.incomplete = true;
+        result.nodeLimitExceeded = true;
+        return result;
+    }
 
 #if defined(FPGA_HAS_RUST_KERNEL)
     // Build compact integer graph [0..N) in sorted key order and delegate cycle
@@ -203,53 +266,135 @@ struct FunctionRecursionResult {
         edgeFrom.empty() ? nullptr : edgeFrom.data(),
         edgeTo.empty() ? nullptr : edgeTo.data(),
         edgeFrom.size()));
-    if (rawCycles && rawCycles->cycles && rawCycles->cycles_len > 0) {
-        for (std::size_t ci = 0; ci < rawCycles->cycles_len; ++ci) {
-            const auto& rc = rawCycles->cycles[ci];
-            FunctionRecursionCycle cycle;
-            cycle.functions.reserve(rc.nodes_len);
-            for (std::size_t ni = 0; ni < rc.nodes_len; ++ni) {
-                const auto nodeIdx = static_cast<std::size_t>(rc.nodes[ni]);
-                if (nodeIdx < nodeToFuncIdx.size()) {
-                    cycle.functions.push_back(nodeToFuncIdx[nodeIdx]);
-                }
-            }
-            if (!cycle.functions.empty()) result.cycles.push_back(std::move(cycle));
-        }
-    }
+    (void)consumeRustGraphCyclesResult(rawCycles.get(), nodeToFuncIdx, result);
     return result;
 #else
-    std::set<std::set<std::string>> reported;
+    // Iterative O(V + E) Tarjan SCC + canonical elementary cycle extraction
+    // (mirrors rust/crates/fpga_engine/src/graph.rs; avoids recursion stack overflow
+    // and O(V^2 log V) blowup on 4096-node chains in Rust-OFF / Windows builds).
+    std::vector<std::size_t> nodeToFuncIdx;
+    std::map<std::string, std::size_t> nameToNode;
+    nodeToFuncIdx.reserve(adjacency.size());
+    for (const auto& [name, _] : adjacency) {
+        const auto found = candidates.find(name);
+        if (found == candidates.end()) continue;
+        nameToNode[name] = nodeToFuncIdx.size();
+        nodeToFuncIdx.push_back(found->second);
+    }
+    const std::size_t n = nodeToFuncIdx.size();
+    std::vector<std::vector<std::size_t>> adj(n);
     for (const auto& [caller, callees] : adjacency) {
+        const auto uIt = nameToNode.find(caller);
+        if (uIt == nameToNode.end()) continue;
         for (const auto& callee : callees) {
-            std::vector<std::string> path{caller};
-            std::set<std::string> active{caller};
-            const auto visit = [&](const auto& self, const std::string& current) -> void {
-                if (active.contains(current)) {
-                    if (current == path.front()) {
-                        if (reported.insert(active).second) {
-                            FunctionRecursionCycle cycle;
-                            for (const auto& name : path) {
-                                const auto found = candidates.find(name);
-                                if (found != candidates.end()) cycle.functions.push_back(found->second);
-                            }
-                            if (!cycle.functions.empty()) result.cycles.push_back(std::move(cycle));
-                        }
+            const auto vIt = nameToNode.find(callee);
+            if (vIt == nameToNode.end()) continue;
+            adj[uIt->second].push_back(vIt->second);
+        }
+    }
+
+    constexpr std::uint32_t kUnvisited = ~std::uint32_t{0};
+    std::uint32_t indexCounter = 0;
+    std::vector<std::uint32_t> indices(n, kUnvisited);
+    std::vector<std::uint32_t> lowlink(n, 0);
+    std::vector<std::uint8_t> onStack(n, 0);
+    std::vector<std::size_t> tarjanStack;
+    std::vector<std::vector<std::size_t>> sccs;
+    std::vector<std::pair<std::size_t, std::size_t>> callStack;
+
+    for (std::size_t start = 0; start < n; ++start) {
+        if (indices[start] != kUnvisited) continue;
+        indices[start] = lowlink[start] = indexCounter++;
+        tarjanStack.push_back(start);
+        onStack[start] = 1;
+        callStack.emplace_back(start, 0);
+        while (!callStack.empty()) {
+            const std::size_t v = callStack.back().first;
+            std::size_t& eIdx = callStack.back().second;
+            if (eIdx < adj[v].size()) {
+                const std::size_t w = adj[v][eIdx++];
+                if (indices[w] == kUnvisited) {
+                    indices[w] = lowlink[w] = indexCounter++;
+                    tarjanStack.push_back(w);
+                    onStack[w] = 1;
+                    callStack.emplace_back(w, 0);
+                } else if (onStack[w] && indices[w] < lowlink[v]) {
+                    lowlink[v] = indices[w];
+                }
+            } else {
+                callStack.pop_back();
+                if (!callStack.empty()) {
+                    const std::size_t parent = callStack.back().first;
+                    if (lowlink[v] < lowlink[parent]) lowlink[parent] = lowlink[v];
+                }
+                if (lowlink[v] == indices[v]) {
+                    std::vector<std::size_t> comp;
+                    while (!tarjanStack.empty()) {
+                        const std::size_t w = tarjanStack.back();
+                        tarjanStack.pop_back();
+                        onStack[w] = 0;
+                        comp.push_back(w);
+                        if (w == v) break;
                     }
-                    return;
+                    sccs.push_back(std::move(comp));
                 }
-                if (std::ranges::find(path, current) != path.end() ||
-                    path.size() > adjacency.size()) return;
-                active.insert(current);
-                path.push_back(current);
-                const auto edges = adjacency.find(current);
-                if (edges != adjacency.end()) {
-                    for (const auto& next : edges->second) self(self, next);
+            }
+        }
+    }
+
+    constexpr std::size_t kNoScc = ~std::size_t{0};
+    std::vector<std::size_t> nodeScc(n, kNoScc);
+    std::vector<std::uint8_t> cyclicScc(sccs.size(), 0);
+    for (std::size_t sId = 0; sId < sccs.size(); ++sId) {
+        for (const std::size_t u : sccs[sId]) nodeScc[u] = sId;
+        if (sccs[sId].size() > 1) {
+            cyclicScc[sId] = 1;
+        } else if (sccs[sId].size() == 1) {
+            const std::size_t u = sccs[sId][0];
+            if (std::ranges::find(adj[u], u) != adj[u].end()) cyclicScc[sId] = 1;
+        }
+    }
+
+    std::set<std::vector<std::size_t>> reported;
+    std::vector<std::uint8_t> inPath(n, 0);
+    std::vector<std::size_t> path;
+    std::vector<std::pair<std::size_t, std::size_t>> dfsStack;
+    for (std::size_t start = 0; start < n; ++start) {
+        const std::size_t sId = nodeScc[start];
+        if (sId == kNoScc || !cyclicScc[sId]) continue;
+        const std::size_t sccSize = sccs[sId].size();
+        path.clear();
+        dfsStack.clear();
+        inPath[start] = 1;
+        path.push_back(start);
+        dfsStack.emplace_back(start, 0);
+        while (!dfsStack.empty()) {
+            const std::size_t cur = dfsStack.back().first;
+            std::size_t& eIdx = dfsStack.back().second;
+            if (eIdx < adj[cur].size()) {
+                const std::size_t nxt = adj[cur][eIdx++];
+                if (nodeScc[nxt] != sId) continue;
+                if (nxt == start) {
+                    std::vector<std::size_t> key = path;
+                    std::sort(key.begin(), key.end());
+                    if (reported.insert(std::move(key)).second) {
+                        FunctionRecursionCycle cycle;
+                        cycle.functions.reserve(path.size());
+                        for (const std::size_t u : path) cycle.functions.push_back(nodeToFuncIdx[u]);
+                        if (!cycle.functions.empty()) result.cycles.push_back(std::move(cycle));
+                    }
+                } else if (nxt > start && !inPath[nxt] && path.size() < sccSize) {
+                    inPath[nxt] = 1;
+                    path.push_back(nxt);
+                    dfsStack.emplace_back(nxt, 0);
                 }
-                path.pop_back();
-                active.erase(current);
-            };
-            visit(visit, callee);
+            } else {
+                dfsStack.pop_back();
+                if (!path.empty()) {
+                    inPath[path.back()] = 0;
+                    path.pop_back();
+                }
+            }
         }
     }
     return result;

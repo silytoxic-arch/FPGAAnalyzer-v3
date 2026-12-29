@@ -1,0 +1,432 @@
+name: M3-B-PATCH-02 Windows Verification (Non-Release)
+
+on:
+  push:
+    branches:
+      - ci/m3-b-close-verify
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["ON", "OFF"]
+
+    steps:
+      - name: Checkout verification branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pin and verify Rust toolchain (1.88.0)
+        if: matrix.rust == 'ON'
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal --component rustc,cargo
+          rustup default 1.88.0
+          rustc --version
+          cargo --version
+
+      - name: Install Qt 6.8.3 (MSVC 2022 x64)
+        if: matrix.rust == 'ON'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          cache: true
+
+      - name: Download and verify pinned Windows Yosys (OSS CAD Suite 2026-12-14)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "2026-12-14"
+          $Archive = "oss-cad-suite-windows-x64-20261214.tgz"
+          $ExpectedSha = "e74a05aefd41193e52de77e0ffa2c5ddb99a3460b6f92727e6a836943a0b3dfb"
+          $Url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/$Tag/$Archive"
+          $YosysRoot = Join-Path $env:RUNNER_TEMP "m3a_yosys_20261214"
+          New-Item -ItemType Directory -Force -Path $YosysRoot | Out-Null
+          $TgzPath = Join-Path $YosysRoot $Archive
+
+          Write-Host "Downloading $Url ..."
+          curl.exe -fsSL -o $TgzPath $Url
+          $ActualSha = (Get-FileHash -Path $TgzPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Archive SHA-256: $ActualSha"
+          if ($ActualSha -ne $ExpectedSha) {
+            throw "SHA-256 mismatch for $Archive! Expected=$ExpectedSha Actual=$ActualSha"
+          }
+
+          Write-Host "Extracting pinned Yosys archive..."
+          tar.exe -xzf $TgzPath -C $YosysRoot
+          $SuiteDir = Join-Path $YosysRoot "oss-cad-suite"
+          $YosysBinDir = Join-Path $SuiteDir "bin"
+          $YosysLibDir = Join-Path $SuiteDir "lib"
+          $YosysShareDir = Join-Path $SuiteDir "share"
+          if (Test-Path (Join-Path $SuiteDir "environment.bat")) {
+            Write-Host "--- environment.bat ---"
+            Get-Content (Join-Path $SuiteDir "environment.bat")
+          }
+          $YosysExe = Join-Path $YosysLibDir "yosys.exe"
+          if (-not (Test-Path $YosysExe)) {
+            $YosysExe = Join-Path $YosysBinDir "yosys.exe"
+          }
+          if (-not (Test-Path $YosysExe)) {
+            throw "yosys.exe not found under $SuiteDir"
+          }
+          $ExeSha = (Get-FileHash -Path $YosysExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $ExtraPathDirs = @($YosysBinDir, $YosysLibDir) | Where-Object { Test-Path $_ }
+          $env:PATH = (($ExtraPathDirs -join ";") + ";" + $env:PATH)
+          $TclLib = Get-ChildItem -Path $YosysLibDir -Directory -Filter "tcl8*" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($TclLib) {
+            $env:TCL_LIBRARY = $TclLib.FullName
+            "TCL_LIBRARY=$($TclLib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          $VerOut = (& $YosysExe -V 2>&1) -join "`n"
+          $VerRc = $LASTEXITCODE
+          Write-Host "Yosys Exe: $YosysExe"
+          Write-Host "Yosys SHA-256: $ExeSha"
+          Write-Host "Yosys -V ExitCode: $VerRc"
+          Write-Host "Yosys Version: $VerOut"
+          if ($VerRc -ne 0 -or [string]::IsNullOrWhiteSpace($VerOut)) {
+            Get-ChildItem $YosysLibDir | Select-Object -First 30
+            throw "yosys.exe -V failed (rc=$VerRc)"
+          }
+
+          # Minimal synthesis + Tcl (-c) smoke verification
+          $SmokeDir = Join-Path $env:RUNNER_TEMP "yosys_smoke"
+          New-Item -ItemType Directory -Force -Path $SmokeDir | Out-Null
+          Set-Content -Encoding UTF8 (Join-Path $SmokeDir "smoke.v") "module smoke(input wire a, output wire y); assign y = a; endmodule"
+          $SmokeJson = (Join-Path $SmokeDir "smoke.json").Replace('\', '/')
+          $SmokeV = (Join-Path $SmokeDir "smoke.v").Replace('\', '/')
+          $SmokeOut = (& $YosysExe -q -p "read_verilog $SmokeV; hierarchy -auto-top; proc; opt_clean; write_json $SmokeJson" 2>&1) -join "`n"
+          $SmokeRc = $LASTEXITCODE
+          Write-Host "Yosys smoke rc=$SmokeRc out=$SmokeOut"
+          if ($SmokeRc -ne 0 -or -not (Test-Path (Join-Path $SmokeDir "smoke.json"))) {
+            throw "Windows Yosys smoke synthesis failed (rc=$SmokeRc): $SmokeOut"
+          }
+
+          $MetaDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
+          New-Item -ItemType Directory -Force -Path $MetaDir | Out-Null
+          @{
+            release_tag = $Tag
+            archive_name = $Archive
+            download_url = $Url
+            archive_sha256 = $ActualSha
+            yosys_exe_path = $YosysExe
+            yosys_exe_sha256 = $ExeSha
+            yosys_version = $VerOut
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $MetaDir "windows_yosys_info.json")
+
+          "FPGA_TEST_YOSYS_PATH=$YosysExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          foreach ($d in $ExtraPathDirs) {
+            "$d" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Configure and Build Windows x64 MSVC 2022 (Release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
+          New-Item -ItemType Directory -Force -Path $EvDir | Out-Null
+
+          $BuildGui = if ("${{ matrix.rust }}" -eq "ON") { "ON" } else { "OFF" }
+          $BuildDir = "build/m3a-win-rust-${{ matrix.rust }}"
+          $CmakeArgs = @(
+            "-S", ".",
+            "-B", $BuildDir,
+            "-G", "Visual Studio 17 2022",
+            "-A", "x64",
+            "-DFPGA_ENABLE_RUST=${{ matrix.rust }}",
+            "-DFPGA_ANALYZER_BUILD_GUI=$BuildGui",
+            "-DFPGA_BUILD_BENCHMARKS=ON",
+            "-DBUILD_TESTING=ON"
+          )
+          if ($BuildGui -eq "ON" -and $env:QT_ROOT_DIR) {
+            $CmakeArgs += "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+            $QtBin = Join-Path $env:QT_ROOT_DIR "bin"
+            "$QtBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$QtBin;$env:PATH"
+          }
+
+          cmake @CmakeArgs 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cmake_configure.log")
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+
+          cmake --build $BuildDir --config Release --parallel 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cmake_build.log")
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+
+      - name: Run Rust Workspace Unit Tests (Windows x64)
+        if: matrix.rust == 'ON'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
+          $BuildDir = "build/m3a-win-rust-ON"
+          $R03Dir = Join-Path $EvDir "rust_r03_evidence"
+          New-Item -ItemType Directory -Force -Path $R03Dir | Out-Null
+          $env:FPGA_M3AR03_EVIDENCE_DIR = $R03Dir
+
+          # Read-only host identity & TEMP ACL snapshot (never modifies any user directory)
+          @(
+            "=== whoami /user ==="
+            (whoami /user 2>&1)
+            "=== icacls TEMP ($env:TEMP) ==="
+            (icacls $env:TEMP 2>&1)
+          ) | Out-File -FilePath (Join-Path $EvDir "windows_identity_and_temp_acl.txt") -Encoding utf8
+
+          cargo test --locked --manifest-path rust/Cargo.toml --target-dir "$BuildDir/rust-target" -- --nocapture 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "cargo_test.log")
+          if ($LASTEXITCODE -ne 0) { throw "Cargo test failed" }
+
+      - name: Run Full CTest Suite, M3-A Cross-Platform Matrix & Strict Gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
+          $BuildDir = "build/m3a-win-rust-${{ matrix.rust }}"
+          if ($env:QT_ROOT_DIR) {
+            $env:PATH = "$(Join-Path $env:QT_ROOT_DIR 'bin');$env:PATH"
+          }
+
+          # Run M3-A cross-platform unit test verbosely & emit machine-readable JSON (M3-A-R05)
+          $M3aExe = Join-Path $BuildDir "tests\Release\fpga_m3_a_cross_platform_tests.exe"
+          $M3aJson = Join-Path $EvDir "m3_a_matrix_results.json"
+          & $M3aExe --json-out $M3aJson 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_a_cross_platform_unit.log")
+          $M3aRc = $LASTEXITCODE
+
+          # Enforce strict M3-A-R05 required-matrix gate
+          python scripts/bench/check_m3a_matrix_gate.py `
+            --json-in $M3aJson `
+            --platform windows `
+            --rust-mode "${{ matrix.rust }}" `
+            --child-exit-code $M3aRc `
+            --report-out (Join-Path $EvDir "m3_a_matrix_gate_report.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_a_matrix_gate.log")
+          $GateRc = $LASTEXITCODE
+
+          # Verify all negative controls for Spy (R04), Matrix Gate (R05), and Full-JSON Diff (R06)
+          python scripts/bench/test_m3ar_gates_and_diff.py `
+            --out (Join-Path $EvDir "m3ar_negative_controls_windows.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3ar_negative_controls.log")
+          $NegRc = $LASTEXITCODE
+
+          # Run v3_rust_kernel_tests verbosely to confirm ISSUE-012 fixed in Rust OFF too
+          $KernelExe = Join-Path $BuildDir "tests\Release\fpga_v3_rust_kernel_tests.exe"
+          & $KernelExe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "v3_rust_kernel_unit.log")
+          $KernelRc = $LASTEXITCODE
+
+          # Run M3-B completeness, quality gate, Job Object timeout/cancel & safe-write unit tests verbosely
+          $M3bExe = Join-Path $BuildDir "tests\Release\fpga_m3_b_completeness_and_gate_tests.exe"
+          & $M3bExe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_b_completeness_and_gate_unit.log")
+          $M3bRc = $LASTEXITCODE
+
+          $M3bGuiRc = 0
+          if ("${{ matrix.rust }}" -eq "ON") {
+            $M3bGuiExe = Join-Path $BuildDir "tests\Release\fpga_gui_m3_b_cancel_state_tests.exe"
+            & $M3bGuiExe -platform offscreen 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "gui_m3_b_cancel_state_unit.log")
+            $M3bGuiRc = $LASTEXITCODE
+          }
+
+          # Run M3-B-R targeted remediation unit tests verbosely
+          $M3brExe = Join-Path $BuildDir "tests\Release\fpga_m3_b_r_targeted_tests.exe"
+          & $M3brExe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_b_r_targeted_unit.log")
+          $M3brRc = $LASTEXITCODE
+
+          # Run M3-B-R-Final closing unit tests verbosely
+          $M3brFinalExe = Join-Path $BuildDir "tests\Release\fpga_m3_b_r_final_tests.exe"
+          & $M3brFinalExe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_b_r_final_unit.log")
+          $M3brFinalRc = $LASTEXITCODE
+
+          # Run M3-B-CLOSE unit & integration tests verbosely
+          $M3bCloseExe = Join-Path $BuildDir "tests\Release\fpga_m3_b_close_tests.exe"
+          & $M3bCloseExe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_b_close_unit.log")
+          $M3bCloseRc = $LASTEXITCODE
+
+          # Run M3-B-PATCH-01 & PATCH-02 unit & integration tests verbosely
+          $M3bP01Exe = Join-Path $BuildDir "tests\Release\fpga_m3_b_patch_01_tests.exe"
+          & $M3bP01Exe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_b_patch_01_unit.log")
+          $M3bP01Rc = $LASTEXITCODE
+
+          $M3bP02Exe = Join-Path $BuildDir "tests\Release\fpga_m3_b_patch_02_tests.exe"
+          & $M3bP02Exe 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "m3_b_patch_02_unit.log")
+          $M3bP02Rc = $LASTEXITCODE
+
+          # Run full CTest (173 tests on Rust ON, 167 tests on Rust OFF) and save test list
+          ctest --test-dir $BuildDir -C Release -N > (Join-Path $EvDir "ctest_names.txt")
+          ctest --test-dir $BuildDir -C Release --output-on-failure --parallel 4 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "ctest_full.log")
+          $CtestRc = $LASTEXITCODE
+
+          if ($M3aRc -ne 0 -or $GateRc -ne 0 -or $NegRc -ne 0 -or $KernelRc -ne 0 -or $M3bRc -ne 0 -or $M3bGuiRc -ne 0 -or $M3brRc -ne 0 -or $M3brFinalRc -ne 0 -or $M3bCloseRc -ne 0 -or $M3bP01Rc -ne 0 -or $M3bP02Rc -ne 0 -or $CtestRc -ne 0) {
+            throw "Tests failed: M3A=$M3aRc Gate=$GateRc NegCtrl=$NegRc Kernel=$KernelRc M3B=$M3bRc M3BGui=$M3bGuiRc M3BR=$M3brRc M3BRFinal=$M3brFinalRc M3BClose=$M3bCloseRc P01=$M3bP01Rc P02=$M3bP02Rc CTest=$CtestRc"
+          }
+
+      - name: Run Windows Synthetic Benchmarks, Strict Spy Verification & Chinese Path Probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
+          $BenchEvDir = Join-Path $EvDir "bench"
+          $WorkDir = Join-Path $env:RUNNER_TEMP "m3a_bench_work_${{ matrix.rust }}"
+          $BuildDir = "build/m3a-win-rust-${{ matrix.rust }}"
+          $CliExe = Join-Path $BuildDir "Release\fpga_analyzer_cli.exe"
+          $SpyExe = Join-Path $BuildDir "tests\Release\fpga_yosys_spy.exe"
+          python scripts/bench/run_m3a_platform_verify.py `
+            --cli $CliExe `
+            --yosys $env:FPGA_TEST_YOSYS_PATH `
+            --spy $SpyExe `
+            --out-dir $BenchEvDir `
+            --work-dir $WorkDir `
+            --platform-label "windows-x64-msvc2022" `
+            --rust-mode "${{ matrix.rust }}"
+          if ($LASTEXITCODE -ne 0) { throw "Synthetic verification failed" }
+
+          if ("${{ matrix.rust }}" -eq "ON") {
+            python scripts/bench/run_m3ar_chinese_path_probe.py `
+              --cli $CliExe `
+              --yosys $env:FPGA_TEST_YOSYS_PATH `
+              --out (Join-Path $EvDir "chinese_path_probe_windows.json") 2>&1 | Tee-Object -FilePath (Join-Path $EvDir "chinese_path_probe.log")
+            if ($LASTEXITCODE -ne 0) { throw "Chinese path probe failed" }
+          }
+
+      - name: Build Frozen Baselines + Isolated Test-Hook CLI, Run CLOSE + PATCH-01 + PATCH-02 Verification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $EvDir = Join-Path $env:GITHUB_WORKSPACE "m3a_ci_evidence"
+          $M3bEvDir = Join-Path $EvDir "m3b_verify"
+          $CloseEvDir = Join-Path $EvDir "close_verify"
+          $P01EvDir = Join-Path $EvDir "patch01_verify"
+          $P02EvDir = Join-Path $EvDir "patch02_verify"
+          New-Item -ItemType Directory -Force -Path $M3bEvDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $CloseEvDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $P01EvDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $P02EvDir | Out-Null
+
+          # 1a. Frozen M3-B-R-Final baseline CLI (a186f4f) for CLOSE regression verification
+          $FrozenCommit = "a186f4f829d888dcce07e21eec2fab8b26dded79"
+          $FrozenSrc = Join-Path $env:RUNNER_TEMP "frozen_a186f4f_src_${{ matrix.rust }}"
+          $FrozenBuild = Join-Path $env:RUNNER_TEMP "frozen_a186f4f_build_${{ matrix.rust }}"
+          if (Test-Path $FrozenSrc) { Remove-Item -Recurse -Force $FrozenSrc }
+          New-Item -ItemType Directory -Force -Path $FrozenSrc | Out-Null
+          $FrozenTar = Join-Path $env:RUNNER_TEMP "frozen_a186f4f_${{ matrix.rust }}.tar"
+          git archive --format=tar -o $FrozenTar $FrozenCommit
+          if ($LASTEXITCODE -ne 0) { throw "git archive failed for frozen M3-B-R-Final commit $FrozenCommit" }
+          tar.exe -xf $FrozenTar -C $FrozenSrc
+          if ($LASTEXITCODE -ne 0) { throw "tar extract failed for frozen M3-B-R-Final commit" }
+          cmake -S $FrozenSrc -B $FrozenBuild -G "Visual Studio 17 2022" -A x64 `
+            "-DFPGA_ENABLE_RUST=${{ matrix.rust }}" `
+            -DFPGA_ANALYZER_BUILD_GUI=OFF `
+            -DFPGA_BUILD_BENCHMARKS=OFF `
+            -DBUILD_TESTING=OFF 2>&1 | Tee-Object -FilePath (Join-Path $CloseEvDir "frozen_a186f4f_configure.log")
+          if ($LASTEXITCODE -ne 0) { throw "Frozen M3-B-R-Final configure failed" }
+          cmake --build $FrozenBuild --config Release --target fpga_analyzer_cli --parallel 2>&1 | Tee-Object -FilePath (Join-Path $CloseEvDir "frozen_a186f4f_build.log")
+          if ($LASTEXITCODE -ne 0) { throw "Frozen M3-B-R-Final build failed" }
+
+          # 1b. Frozen M3-B-CLOSE baseline CLI (300fe95) for PATCH-01 & PATCH-02 pre-fix repro & paired checks
+          $CloseCommit = "300fe95ac4c19867253e3568458c7c5a9601ea85"
+          $CloseSrc = Join-Path $env:RUNNER_TEMP "frozen_300fe95_src_${{ matrix.rust }}"
+          $CloseBuild = Join-Path $env:RUNNER_TEMP "frozen_300fe95_build_${{ matrix.rust }}"
+          if (Test-Path $CloseSrc) { Remove-Item -Recurse -Force $CloseSrc }
+          New-Item -ItemType Directory -Force -Path $CloseSrc | Out-Null
+          $CloseTar = Join-Path $env:RUNNER_TEMP "frozen_300fe95_${{ matrix.rust }}.tar"
+          git archive --format=tar -o $CloseTar $CloseCommit
+          if ($LASTEXITCODE -ne 0) { throw "git archive failed for frozen M3-B-CLOSE commit $CloseCommit" }
+          tar.exe -xf $CloseTar -C $CloseSrc
+          if ($LASTEXITCODE -ne 0) { throw "tar extract failed for frozen M3-B-CLOSE commit" }
+          cmake -S $CloseSrc -B $CloseBuild -G "Visual Studio 17 2022" -A x64 `
+            "-DFPGA_ENABLE_RUST=${{ matrix.rust }}" `
+            -DFPGA_ANALYZER_BUILD_GUI=OFF `
+            -DFPGA_BUILD_BENCHMARKS=OFF `
+            -DBUILD_TESTING=OFF 2>&1 | Tee-Object -FilePath (Join-Path $P02EvDir "frozen_300fe95_configure.log")
+          if ($LASTEXITCODE -ne 0) { throw "Frozen M3-B-CLOSE configure failed" }
+          cmake --build $CloseBuild --config Release --target fpga_analyzer_cli --parallel 2>&1 | Tee-Object -FilePath (Join-Path $P02EvDir "frozen_300fe95_build.log")
+          if ($LASTEXITCODE -ne 0) { throw "Frozen M3-B-CLOSE build failed" }
+
+          # 2. Isolated test-hook CLI (cache secondary-check hook on ON & OFF; plus FFI panic injection on ON; NEVER compiled into formal Release)
+          $BuildDir = "build/m3a-win-rust-${{ matrix.rust }}"
+          $FfiLib = ""
+          $PanicFlag = "OFF"
+          if ("${{ matrix.rust }}" -eq "ON") {
+            $FfiLib = Join-Path $BuildDir "rust-target\release\fpga_ffi.lib"
+            $PanicFlag = "ON"
+          }
+          $HooksBuild = Join-Path $env:RUNNER_TEMP "m3b_close_win_hooks_${{ matrix.rust }}"
+          cmake -S . -B $HooksBuild -G "Visual Studio 17 2022" -A x64 `
+            "-DFPGA_ENABLE_RUST=${{ matrix.rust }}" `
+            "-DFPGA_ENABLE_TEST_FFI_PANIC_INJECTION=$PanicFlag" `
+            -DFPGA_ENABLE_TEST_CACHE_SECONDARY_CHECK_HOOK=ON `
+            -DFPGA_ANALYZER_BUILD_GUI=OFF `
+            -DFPGA_BUILD_BENCHMARKS=OFF `
+            -DBUILD_TESTING=OFF 2>&1 | Tee-Object -FilePath (Join-Path $CloseEvDir "test_hooks_configure.log")
+          if ($LASTEXITCODE -ne 0) { throw "Isolated test-hook CLI configure failed" }
+          cmake --build $HooksBuild --config Release --target fpga_analyzer_cli --parallel 2>&1 | Tee-Object -FilePath (Join-Path $CloseEvDir "test_hooks_build.log")
+          if ($LASTEXITCODE -ne 0) { throw "Isolated test-hook CLI build failed" }
+          $HooksCli = Join-Path $HooksBuild "Release\fpga_analyzer_cli.exe"
+
+          $NewCli = Join-Path $BuildDir "Release\fpga_analyzer_cli.exe"
+          $OldCli = Join-Path $FrozenBuild "Release\fpga_analyzer_cli.exe"
+          $Close300Cli = Join-Path $CloseBuild "Release\fpga_analyzer_cli.exe"
+          $SpyExe = Join-Path $BuildDir "tests\Release\fpga_yosys_spy.exe"
+          $M3bWork = Join-Path $env:RUNNER_TEMP "m3b_win_verify_work_${{ matrix.rust }}"
+          $CloseWork = Join-Path $env:RUNNER_TEMP "m3b_close_win_verify_work_${{ matrix.rust }}"
+
+          # M3-B regressions (B00 Chinese path, B09 same-basename swap & move, --diff-base)
+          python scripts/bench/run_m3b_windows_verify.py `
+            --new-cli $NewCli `
+            --yosys $env:FPGA_TEST_YOSYS_PATH `
+            --spy $SpyExe `
+            --rust-mode "${{ matrix.rust }}" `
+            --rounds 3 `
+            --out-dir $M3bEvDir `
+            --work-dir $M3bWork 2>&1 | Tee-Object -FilePath (Join-Path $M3bEvDir "m3b_windows_verify.log")
+          if ($LASTEXITCODE -ne 0) { throw "M3-B Windows regression failed" }
+
+          # M3-B-CLOSE verification (hygiene, FFI panic, CLOSE-01/02/03 real CLI cache chain + mutant, Spy 3/3)
+          $CloseArgs = @(
+            "scripts/bench/run_m3b_close_windows_verify.py",
+            "--new-cli", $NewCli,
+            "--old-cli", $OldCli,
+            "--hooks-cli", $HooksCli,
+            "--yosys", $env:FPGA_TEST_YOSYS_PATH,
+            "--spy", $SpyExe,
+            "--rust-mode", "${{ matrix.rust }}",
+            "--rounds", "3",
+            "--out-dir", $CloseEvDir,
+            "--work-dir", $CloseWork
+          )
+          if ($FfiLib -ne "") { $CloseArgs += @("--ffi-lib", $FfiLib) }
+          python @CloseArgs 2>&1 | Tee-Object -FilePath (Join-Path $CloseEvDir "m3b_close_windows_verify.log")
+          if ($LASTEXITCODE -ne 0) { throw "M3-B-CLOSE Windows verification failed" }
+
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHONIOENCODING = "utf-8"
+          # M3-B-PATCH-01 verification on Windows (T06: first-ever Windows ON/OFF PATCH-01 T01..T07 + paired bench vs 300fe95)
+          python scripts/bench/run_m3b_patch01_verify.py `
+            --new-cli $NewCli `
+            --old-cli $Close300Cli `
+            --yosys $env:FPGA_TEST_YOSYS_PATH `
+            --rust-mode "${{ matrix.rust }}" `
+            --rounds 5 `
+            --out-dir $P01EvDir 2>&1 | Tee-Object -FilePath (Join-Path $P01EvDir "m3b_patch01_windows_verify.log")
+          if ($LASTEXITCODE -ne 0) { throw "M3-B-PATCH-01 Windows verification failed" }
+
+          # M3-B-PATCH-02 verification on Windows (T01..T05 + T08 + P0 pre-fix repro on 300fe95 + Junction + L2)
+          python scripts/bench/run_m3b_patch02_windows_verify.py `
+            --new-cli $NewCli `
+            --old-300fe95-cli $Close300Cli `
+            --yosys $env:FPGA_TEST_YOSYS_PATH `
+            --rust-mode "${{ matrix.rust }}" `
+            --rounds 5 `
+            --out-dir $P02EvDir 2>&1 | Tee-Object -FilePath (Join-Path $P02EvDir "m3b_patch02_windows_verify.log")
+          if ($LASTEXITCODE -ne 0) { throw "M3-B-PATCH-02 Windows verification failed" }
+
+      - name: Upload M3-B-PATCH-02 Non-Release Verification Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m3b-patch02-windows-x64-rust-${{ matrix.rust }}
+          path: m3a_ci_evidence/
+          retention-days: 14

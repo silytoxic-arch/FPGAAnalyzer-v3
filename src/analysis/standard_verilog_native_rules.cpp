@@ -271,10 +271,17 @@ std::optional<FixedVerilogModuleWidthModel> fixedVerilogModuleWidthModel(
         i = finish;
     }
     const auto declaredWidth = [&](std::size_t at) -> std::optional<std::size_t> {
+        int parenDepth = 0;
         for (auto cursor = at; cursor > begin + 1;) {
             --cursor;
-            if (tokens[cursor].text == ";") break;
             const auto& word = tokens[cursor].text;
+            if (word == ")") { ++parenDepth; continue; }
+            if (word == "(") {
+                if (parenDepth > 0) { --parenDepth; continue; }
+                break; // Do not cross the module port-list '(' into #(parameter ...)
+            }
+            if (parenDepth > 0) continue;
+            if (word == ";") break;
             if (word != "input" && word != "output" && word != "inout" &&
                 word != "wire" && word != "reg" && word != "logic" && word != "tri") continue;
             // A name in an initializer is not a declaration name.
@@ -352,7 +359,20 @@ std::optional<FixedVerilogModuleWidthModel> fixedVerilogModuleWidthModel(
                 model.signalWidths[name] = std::nullopt;
             }
             if (next < finish && tokens[next].text == "=") {
-                while (nameAt < finish && tokens[nameAt].text != ",") ++nameAt;
+                // C-CL05: Track balanced (), [], {} when skipping a net/reg initializer so
+                // commas inside concatenations like `{1'b0, exception_i[3:0]}` are never
+                // mistaken for a new variable declaration in the same statement.
+                int initParens = 0, initBrackets = 0, initBraces = 0;
+                for (nameAt = next + 1; nameAt < finish; ++nameAt) {
+                    const auto& tok = tokens[nameAt].text;
+                    if (tok == "(") ++initParens;
+                    else if (tok == ")" && initParens > 0) --initParens;
+                    else if (tok == "[") ++initBrackets;
+                    else if (tok == "]" && initBrackets > 0) --initBrackets;
+                    else if (tok == "{") ++initBraces;
+                    else if (tok == "}" && initBraces > 0) --initBraces;
+                    else if (tok == "," && initParens == 0 && initBrackets == 0 && initBraces == 0) break;
+                }
             }
         }
         i = finish;
@@ -798,15 +818,60 @@ void checkNativeVerilogVectorLogical(AnalysisResult& result,
                 else if (tokens[body].text == ";" && parentheses == 0) { ++body; break; }
             }
             if (body >= model->end) continue;
+            // C-CR05: Distinguish procedural nonblocking assignment `<=` from relational `<=`
+            // so `logicalIsland` includes full relational/equality subexpressions (e.g. `a || b != 4'b0`)
+            // without crossing procedural assignment boundaries (e.g. `OUT1 <= IN1 && IN2`).
+            std::set<std::size_t> nonblockingAssignments;
+            {
+                std::vector<std::size_t> processes;
+                for (auto at = model->begin; at < model->end; ++at) {
+                    const auto& word = tokens[at].text;
+                    if (word == "always" || word == "always_ff" || word == "always_comb" ||
+                        word == "always_latch" || word == "initial") {
+                        processes.push_back(at);
+                    }
+                }
+                for (std::size_t p = 0; p < processes.size(); ++p) {
+                    auto pBegin = processes[p] + 1;
+                    const auto pEnd = p + 1 < processes.size() ? processes[p + 1] : model->end;
+                    if (pBegin < pEnd && tokens[pBegin].text == "@") {
+                        ++pBegin;
+                        if (pBegin < pEnd && tokens[pBegin].text == "(") {
+                            const auto close = closeParen(tokens, pBegin);
+                            if (close >= pEnd) continue;
+                            pBegin = close + 1;
+                        } else if (pBegin < pEnd) {
+                            ++pBegin;
+                        }
+                    }
+                    const auto assignments = detail::DefaultAssignmentScanner(
+                        tokens, pBegin, pEnd, [](const auto&) { return false; }).scan();
+                    for (const auto& assignment : assignments.assignments) {
+                        if (tokens[assignment.assignmentOperator].text == "<=") {
+                            nonblockingAssignments.insert(assignment.assignmentOperator);
+                        }
+                    }
+                }
+            }
+            const auto isComparisonOperator = [&](std::size_t at) {
+                const auto& text = tokens[at].text;
+                if (text == "<=") return !nonblockingAssignments.contains(at);
+                return text == "==" || text == "!=" || text == "===" || text == "!==" ||
+                    text == "==?" || text == "!=?" ||
+                    text == "<" || text == ">" || text == ">=";
+            };
             const auto allowedExpressionToken = [&](std::size_t at) {
                 const auto& text = tokens[at].text;
                 return tokens[at].kind == parser::HdlTokenKind::Identifier ||
                     tokens[at].kind == parser::HdlTokenKind::Number ||
                     text == "+" || text == "-" || text == "*" || text == "**" || text == "/" ||
                     text == "%" || text == "~" || text == "&" || text == "|" ||
-                    text == "^" || text == "^~" || text == "~^" || text == "!" ||
+                    text == "^" || text == "^~" || text == "~^" ||
+                    text == "~&" || text == "~|" || text == "!" ||
                     text == "&&" || text == "||" || text == "(" || text == ")" ||
-                    text == "[" || text == "]" || text == "{" || text == "}";
+                    text == "[" || text == "]" || text == "{" || text == "}" ||
+                    text == "<<" || text == ">>" || text == "<<<" || text == ">>>" ||
+                    isComparisonOperator(at);
             };
             const auto logicalIsland = [&](std::size_t op) {
                 std::size_t first = op;
@@ -840,77 +905,238 @@ void checkNativeVerilogVectorLogical(AnalysisResult& result,
                 }
                 return std::pair{first, last};
             };
-            const auto stripLogicalParentheses = [&](std::size_t& first,
-                                                      std::size_t& last) {
-                while (first < last && tokens[first].text == "(") {
-                    int depth = 0;
-                    std::size_t after = first;
-                    for (; after < last; ++after) {
-                        if (tokens[after].text == "(") ++depth;
-                        else if (tokens[after].text == ")" && --depth == 0) {
-                            ++after;
+            std::set<std::size_t> emittedLogical;
+            // IEEE 1800 / Verilog-2005 precedence-climbing expression parser and
+            // self-determined bit-width evaluator for GJB10157 A-9-1 (GJB10157.8.8).
+            // Precedence (lowest to highest):
+            //   1: ?: (right-associative)
+            //   2: || (left-associative, 1-bit logical)
+            //   3: && (left-associative, 1-bit logical)
+            //   4: |  (left-associative, max width)
+            //   5: ^ ^~ ~^ (left-associative, max width)
+            //   6: &  (left-associative, max width)
+            //   7: == != === !== ==? !=? (left-associative, 1-bit)
+            //   8: < <= > >= (left-associative, 1-bit; excluding procedural NBA <=)
+            //   9: << >> <<< >>> (left-associative, LHS width)
+            //  10: + - (left-associative, max width)
+            //  11: * / % (left-associative, max width)
+            //  12: ** (left-associative, LHS width)
+            //  13: prefix unary ! (1-bit logical), & ~& | ~| ^ ~^ ^~ (1-bit reduction),
+            //      ~ + - (preserves operand width)
+            const auto combineMaxWidth = [](std::optional<std::size_t> a,
+                                            std::optional<std::size_t> b)
+                    -> std::optional<std::size_t> {
+                if (a && b) return std::max(*a, *b);
+                if (a && *a > 1) return a;
+                if (b && *b > 1) return b;
+                return std::nullopt;
+            };
+            const auto emitVectorLogical = [&](std::size_t opToken) {
+                if (emittedLogical.insert(opToken).second) {
+                    emit(result, "GJB10157.8.8", source,
+                         tokens[opToken].line, tokens[opToken].column,
+                         "逻辑运算符 " + tokens[opToken].text +
+                             " 的已解析操作数是多位向量");
+                }
+            };
+            const auto analyzeLogicalIsland = [&](std::size_t first, std::size_t last) {
+                struct ParsedExpr {
+                    bool valid{false};
+                    std::optional<std::size_t> width;
+                };
+                std::size_t pos = first;
+                const auto isTok = [&](std::string_view s) {
+                    return pos < last && tokens[pos].text == s;
+                };
+                const auto takeTok = [&](std::string_view s) {
+                    if (!isTok(s)) return false;
+                    ++pos;
+                    return true;
+                };
+                const auto binaryPrecedence = [&](std::size_t at) -> std::pair<int, std::size_t> {
+                    if (at >= last) return {-1, 0};
+                    const auto& op = tokens[at].text;
+                    if (op == "?") return {1, 1};
+                    if (op == "||") return {2, 1};
+                    if (op == "&&") return {3, 1};
+                    if (op == "|") return {4, 1};
+                    if (op == "^" || op == "^~" || op == "~^") return {5, 1};
+                    if (op == "&") return {6, 1};
+                    if (op == "==" || op == "!=" || op == "===" || op == "!==" ||
+                        op == "==?" || op == "!=?") return {7, 1};
+                    if (op == "<" || op == ">" || op == ">=" ||
+                        (op == "<=" && !nonblockingAssignments.contains(at))) return {8, 1};
+                    if (op == "<<" || op == ">>" || op == "<<<" || op == ">>>") return {9, 1};
+                    if (op == "+" || op == "-") return {10, 1};
+                    if (op == "**") return {12, 1};
+                    if (op == "*") {
+                        if (at + 1 < last && tokens[at + 1].text == "*") return {12, 2};
+                        return {11, 1};
+                    }
+                    if (op == "/" || op == "%") return {11, 1};
+                    return {-1, 0};
+                };
+
+                std::function<ParsedExpr(int, unsigned)> parseExpr;
+                std::function<ParsedExpr(unsigned)> parsePrimary;
+
+                parsePrimary = [&](unsigned depth) -> ParsedExpr {
+                    if (pos >= last || depth > 128) return {};
+                    const auto start = pos;
+                    const auto& op = tokens[pos].text;
+                    if (op == "!" || op == "~" || op == "+" || op == "-" ||
+                        op == "&" || op == "~&" || op == "|" || op == "~|" ||
+                        op == "^" || op == "~^" || op == "^~") {
+                        const auto opTok = pos++;
+                        auto child = parseExpr(13, depth + 1);
+                        if (!child.valid) return {};
+                        if (op == "!") {
+                            if (child.width && *child.width > 1) emitVectorLogical(opTok);
+                            return {true, std::optional<std::size_t>{1}};
+                        }
+                        if (op == "~" || op == "+" || op == "-") {
+                            return {true, child.width};
+                        }
+                        // Unary reduction operators (&, ~&, |, ~|, ^, ~^, ^~) produce 1-bit results.
+                        return {true, std::optional<std::size_t>{1}};
+                    }
+                    if (takeTok("(")) {
+                        auto inner = parseExpr(0, depth + 1);
+                        if (!inner.valid || !takeTok(")")) return {};
+                        return inner;
+                    }
+                    if (takeTok("{")) {
+                        const auto countBegin = pos;
+                        auto firstItem = parseExpr(0, depth + 1);
+                        if (!firstItem.valid) return {};
+                        if (isTok("{")) {
+                            const auto repCount = (pos == countBegin + 1)
+                                ? fixedDecimalToken(tokens[countBegin])
+                                : std::nullopt;
+                            auto repeated = parsePrimary(depth + 1);
+                            if (!repeated.valid || !takeTok("}")) return {};
+                            std::optional<std::size_t> width;
+                            if (repCount && *repCount > 0 && repeated.width && *repeated.width > 0 &&
+                                *repCount <= 65536 / *repeated.width) {
+                                width = *repCount * *repeated.width;
+                            }
+                            return {true, width};
+                        }
+                        std::optional<std::size_t> total = firstItem.width;
+                        bool anyVector = firstItem.width && *firstItem.width > 1;
+                        std::size_t maxKnown = firstItem.width.value_or(0);
+                        while (takeTok(",")) {
+                            auto item = parseExpr(0, depth + 1);
+                            if (!item.valid) return {};
+                            if (item.width && *item.width > 1) {
+                                anyVector = true;
+                                maxKnown = std::max(maxKnown, *item.width);
+                            }
+                            if (total && item.width && *item.width <= 65536 &&
+                                *total <= 65536 - *item.width) {
+                                *total += *item.width;
+                            } else {
+                                total.reset();
+                            }
+                        }
+                        if (!takeTok("}")) return {};
+                        if (total) return {true, total};
+                        if (anyVector) return {true, std::optional<std::size_t>{maxKnown}};
+                        return {true, std::nullopt};
+                    }
+                    const bool isIdent = tokens[pos].kind == parser::HdlTokenKind::Identifier;
+                    const bool isNum = tokens[pos].kind == parser::HdlTokenKind::Number;
+                    if (!isIdent && !isNum) return {};
+                    ++pos;
+                    bool unsupportedPostfix = false;
+                    std::size_t bracketCount = 0;
+                    std::optional<std::size_t> indexedPartWidth;
+                    while (isIdent && pos < last) {
+                        if (takeTok("(")) {
+                            unsupportedPostfix = true;
+                            if (!takeTok(")")) {
+                                do {
+                                    if (!parseExpr(0, depth + 1).valid) return {};
+                                } while (takeTok(","));
+                                if (!takeTok(")")) return {};
+                            }
+                        } else if (takeTok("[")) {
+                            ++bracketCount;
+                            if (!parseExpr(0, depth + 1).valid) return {};
+                            if (takeTok(":") || takeTok("+:") || takeTok("-:")) {
+                                const auto sep = tokens[pos - 1].text;
+                                const auto rhsStart = pos;
+                                if (!parseExpr(0, depth + 1).valid) return {};
+                                if ((sep == "+:" || sep == "-:") && pos == rhsStart + 1) {
+                                    indexedPartWidth = fixedDecimalToken(tokens[rhsStart]);
+                                }
+                            }
+                            if (!takeTok("]")) return {};
+                        } else if (takeTok(".") || takeTok("::")) {
+                            unsupportedPostfix = true;
+                            if (pos >= last ||
+                                tokens[pos].kind != parser::HdlTokenKind::Identifier) return {};
+                            ++pos;
+                        } else {
                             break;
                         }
                     }
-                    if (after != last) break;
-                    ++first;
-                    --last;
-                }
-            };
-            struct LogicalRoot { std::size_t token; bool unary; };
-            const auto splitLogical = [&](std::size_t first, std::size_t last)
-                    -> std::optional<LogicalRoot> {
-                stripLogicalParentheses(first, last);
-                std::optional<LogicalRoot> logicalOr;
-                std::optional<LogicalRoot> logicalAnd;
-                int parens = 0, brackets = 0, braces = 0;
-                for (auto at = first; at < last; ++at) {
-                    const auto& text = tokens[at].text;
-                    if (text == "(") ++parens;
-                    else if (text == ")") --parens;
-                    else if (text == "[") ++brackets;
-                    else if (text == "]") --brackets;
-                    else if (text == "{") ++braces;
-                    else if (text == "}") --braces;
-                    else if (parens == 0 && brackets == 0 && braces == 0) {
-                        if (text == "||") logicalOr = LogicalRoot{at, false};
-                        else if (text == "&&") logicalAnd = LogicalRoot{at, false};
+                    if (unsupportedPostfix) return {true, std::nullopt};
+                    if (auto w = fixedSimpleConditionWidth(*model, start, pos)) {
+                        return {true, w};
                     }
-                }
-                if (logicalOr) return logicalOr;
-                if (logicalAnd) return logicalAnd;
-                if (first < last && tokens[first].text == "!")
-                    return LogicalRoot{first, true};
-                return std::nullopt;
-            };
-            std::set<std::size_t> emittedLogical;
-            const auto analyzeLogical = [&](auto&& self, std::size_t first,
-                                            std::size_t last) -> void {
-                stripLogicalParentheses(first, last);
-                const auto root = splitLogical(first, last);
-                if (!root) return;
-                const auto childWidth = [&](std::size_t childBegin,
-                                            std::size_t childEnd) {
-                    std::size_t strippedBegin = childBegin;
-                    std::size_t strippedEnd = childEnd;
-                    stripLogicalParentheses(strippedBegin, strippedEnd);
-                    if (splitLogical(strippedBegin, strippedEnd))
-                        return std::optional<std::size_t>{1};
-                    return fixedBoundedLogicalOperandWidth(
-                        *model, strippedBegin, strippedEnd);
+                    if (bracketCount == 1 && indexedPartWidth && *indexedPartWidth > 0 &&
+                        *indexedPartWidth <= 65536) {
+                        const auto found = model->signalWidths.find(tokens[start].text);
+                        if (found != model->signalWidths.end() && found->second) {
+                            return {true, indexedPartWidth};
+                        }
+                    }
+                    return {true, std::nullopt};
                 };
-                const auto right = childWidth(root->token + 1, last);
-                const auto left = root->unary ? std::optional<std::size_t>{}
-                                              : childWidth(first, root->token);
-                if (((right && *right > 1) || (left && *left > 1)) &&
-                    emittedLogical.insert(root->token).second) {
-                    emit(result, "GJB10157.8.8", source,
-                         tokens[root->token].line, tokens[root->token].column,
-                         "逻辑运算符 " + tokens[root->token].text +
-                             " 的已解析操作数是多位向量");
-                }
-                if (!root->unary) self(self, first, root->token);
-                self(self, root->token + 1, last);
+
+                parseExpr = [&](int minRank, unsigned depth) -> ParsedExpr {
+                    if (depth > 128) return {};
+                    auto left = parsePrimary(depth + 1);
+                    if (!left.valid) return {};
+                    while (pos < last) {
+                        const auto [rank, tokCount] = binaryPrecedence(pos);
+                        if (rank < minRank) break;
+                        const auto opTok = pos;
+                        pos += tokCount;
+                        if (rank == 1) {
+                            // Ternary conditional `cond ? yes : no` (right-associative).
+                            auto yes = parseExpr(0, depth + 1);
+                            if (!yes.valid || !takeTok(":")) return {};
+                            auto no = parseExpr(rank, depth + 1);
+                            if (!no.valid) return {};
+                            left.width = combineMaxWidth(yes.width, no.width);
+                            continue;
+                        }
+                        auto right = parseExpr(rank + 1, depth + 1);
+                        if (!right.valid) return {};
+                        if (rank == 2 || rank == 3) {
+                            // Logical OR (||) / Logical AND (&&): operand width check + 1-bit result.
+                            if ((left.width && *left.width > 1) ||
+                                (right.width && *right.width > 1)) {
+                                emitVectorLogical(opTok);
+                            }
+                            left.width = 1;
+                        } else if (rank == 7 || rank == 8) {
+                            // Equality and relational comparisons always yield a 1-bit result.
+                            left.width = 1;
+                        } else if (rank == 9 || rank == 12) {
+                            // Shift (<<, >>, <<<, >>>) and power (**) inherit LHS self-determined width.
+                            // left.width unchanged.
+                        } else {
+                            // Bitwise (|, ^, ^~, ~^, &) and arithmetic (+, -, *, /, %) yield max width.
+                            left.width = combineMaxWidth(left.width, right.width);
+                        }
+                    }
+                    return left;
+                };
+
+                (void)parseExpr(0, 0);
             };
             std::set<std::pair<std::size_t, std::size_t>> analyzedLogicalIslands;
             for (auto i = body; i < model->end; ++i) {
@@ -918,7 +1144,7 @@ void checkNativeVerilogVectorLogical(AnalysisResult& result,
                     tokens[i].text != "!") continue;
                 const auto island = logicalIsland(i);
                 if (analyzedLogicalIslands.insert(island).second)
-                    analyzeLogical(analyzeLogical, island.first, island.second);
+                    analyzeLogicalIsland(island.first, island.second);
             }
         }
     });
@@ -2004,15 +2230,15 @@ void checkNativeVerilogCaseItemWidths(AnalysisResult& result,
                             if (label < at) {
                                 const auto itemWidth = fixedBoundedExpressionWidth(
                                     *model, label, at, false);
-                                if (itemWidth && (!selectorWidth ||
-                                    *itemWidth != *selectorWidth)) {
-                                    const auto selectorText = selectorWidth
-                                        ? std::to_string(*selectorWidth) + " 位"
-                                        : std::string("未知宽度（原生值 -1）");
+                                // C-CL05: Never treat an unknown selector width (!selectorWidth)
+                                // as a proven width-mismatch error; report only when both selector
+                                // and item widths are statically known and provably unequal.
+                                if (itemWidth && selectorWidth &&
+                                    *itemWidth != *selectorWidth) {
                                     emit(result, "GJB10157.9.2.3", source,
                                          tokens[label].line, tokens[label].column,
                                          "case 选择项为 " + std::to_string(*itemWidth) +
-                                             " 位，选择器为" + selectorText);
+                                             " 位，选择器为 " + std::to_string(*selectorWidth) + " 位");
                                 }
                             }
                             label = at + 1;
@@ -2033,11 +2259,13 @@ void checkNativeVerilogCaseItemWidths(AnalysisResult& result,
 struct ExpandedProjectInputs {
     struct Root {
         parser::FrontendSourceView view;
-        std::vector<parser::HdlToken> tokens;
-        std::vector<parser::DesignUnitInfo> units;
+        std::shared_ptr<const std::vector<parser::HdlToken>> tokensPtr;
+        std::shared_ptr<const std::vector<parser::DesignUnitInfo>> unitsPtr;
         Root(const core::SourceFile& source,const parser::FrontendPreprocessorResult& frame)
-            :view(source,frame),tokens(standardTokens(view.input())),
-             units(parser::parseDesignUnits(view.input())) {}
+            :view(source,frame),tokensPtr(standardTokensView(view.input())),
+             unitsPtr(parser::parseDesignUnitsView(view.input())) {}
+        const std::vector<parser::HdlToken>& tokens() const { return *tokensPtr; }
+        const std::vector<parser::DesignUnitInfo>& units() const { return *unitsPtr; }
     };
     struct Binding { const Root* root;const parser::DesignUnitInfo* unit; };
     std::vector<Root> roots;
@@ -2056,7 +2284,7 @@ struct ExpandedProjectInputs {
             }
             roots.emplace_back(source,*found->second);
         }
-        for(const auto& root:roots)for(const auto& unit:root.units)
+        for(const auto& root:roots)for(const auto& unit:root.units())
             if(unit.kind==parser::DesignUnitKind::VerilogModule)
                 owners[unit.name].push_back({&root,&unit});
     }
@@ -2078,7 +2306,7 @@ void checkNativeVerilogPortConnectionWidths(AnalysisResult& result,
         const auto binding=project.unique(name);
         if(!binding)continue;
         const auto model=fixedVerilogModuleWidthModel(*binding->unit,
-            binding->root->view.input(),binding->root->tokens);
+            binding->root->view.input(),binding->root->tokens());
         if(model)models.emplace(name,*model);
     }
     for(const auto& [name,owners]:project.owners) {
@@ -2143,7 +2371,7 @@ void checkNativeVerilogInoutToUnidirectionalPorts(
         const auto binding=project.unique(name);
         if(!binding)continue;
         const auto& parent=*binding->unit;
-        const auto& tokens=binding->root->tokens;
+        const auto& tokens=binding->root->tokens();
         const auto actualNameAt = [&](const core::SourceLocation& location)
             -> std::optional<std::string> {
             if (location.file.empty()) return std::nullopt;
@@ -2222,22 +2450,24 @@ void checkNativeVerilogParameterReuse(AnalysisResult& result,
     };
     std::map<std::string,std::size_t> ownerCounts;
     for(const auto& root:project.roots) {
-        for(std::size_t at=0;at+1<root.tokens.size();++at) {
-            if(root.tokens[at].text!="module")continue;
+        const auto& toks = root.tokens();
+        for(std::size_t at=0;at+1<toks.size();++at) {
+            if(toks[at].text!="module")continue;
             auto name=at+1;
-            if(root.tokens[name].text=="automatic"||root.tokens[name].text=="static")++name;
-            if(name<root.tokens.size()&&root.tokens[name].kind==parser::HdlTokenKind::Identifier)
-                ++ownerCounts[bareModule(root.tokens[name].text)];
+            if(toks[name].text=="automatic"||toks[name].text=="static")++name;
+            if(name<toks.size()&&toks[name].kind==parser::HdlTokenKind::Identifier)
+                ++ownerCounts[bareModule(toks[name].text)];
         }
     }
     std::vector<Candidate> candidates;
     std::set<std::string> unresolvedNames;
     for(const auto& root:project.roots) {
+        const auto& toks = root.tokens();
         for(const auto& declaration:
-            VerilogNamingDeclarations(root.view.input(),root.tokens,true).collect()) {
+            VerilogNamingDeclarations(root.view.input(),toks,true).collect()) {
             if(declaration.subject!=VerilogNamingSubject::Parameter||
                declaration.normalizedName.empty()||declaration.moduleName.empty())continue;
-            const auto& token=root.tokens[declaration.tokenIndex];
+            const auto& token=toks[declaration.tokenIndex];
             candidates.push_back({&root,token.line,declaration.normalizedName,declaration.moduleName});
             // Unresolved ownership taints this name, without suppressing
             // independent parameter names in unambiguous modules.

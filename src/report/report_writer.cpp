@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <iomanip>
 #include <map>
@@ -35,12 +36,127 @@ std::string reportedRuleId(std::string_view ruleId) {
 std::string statisticsPath(const std::filesystem::path& path) {
     return core::pathToGenericUtf8(path);
 }
+void appendJsonString(std::string& out, std::string_view text) {
+    out.push_back('"');
+    std::size_t spanStart = 0;
+    const std::size_t n = text.size();
+    auto validUtf8Len = [&](std::size_t pos) noexcept -> std::size_t {
+        const unsigned char b0 = static_cast<unsigned char>(text[pos]);
+        if (b0 < 0x80) return 1;
+        if (b0 >= 0xC2 && b0 <= 0xDF && pos + 1 < n) {
+            if ((static_cast<unsigned char>(text[pos + 1]) & 0xC0) == 0x80) return 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF && pos + 2 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 &&
+                !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0)) return 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4 && pos + 3 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(text[pos + 3]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 &&
+                !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 > 0x8F)) return 4;
+        }
+        return 0;
+    };
+    for (std::size_t i = 0; i < n;) {
+        const unsigned char character = static_cast<unsigned char>(text[i]);
+        if (character >= 0x80) {
+            const std::size_t seqLen = validUtf8Len(i);
+            if (seqLen > 0) {
+                i += seqLen;
+                continue;
+            }
+            if (i > spanStart) {
+                out.append(text.data() + spanStart, i - spanStart);
+            }
+            out.append("\xEF\xBF\xBD", 3);
+            ++i;
+            spanStart = i;
+            continue;
+        }
+        const char* escaped = nullptr;
+        switch (character) {
+        case '"': escaped = "\\\""; break;
+        case '\\': escaped = "\\\\"; break;
+        case '\b': escaped = "\\b"; break;
+        case '\f': escaped = "\\f"; break;
+        case '\n': escaped = "\\n"; break;
+        case '\r': escaped = "\\r"; break;
+        case '\t': escaped = "\\t"; break;
+        default: break;
+        }
+        if (escaped || character < 0x20) {
+            if (i > spanStart) {
+                out.append(text.data() + spanStart, i - spanStart);
+            }
+            if (escaped) {
+                out.append(escaped, 2);
+            } else {
+                constexpr char digits[] = "0123456789abcdef";
+                char ubuf[6]{'\\', 'u', '0', '0', digits[character >> 4], digits[character & 0x0f]};
+                out.append(ubuf, 6);
+            }
+            spanStart = i + 1;
+        }
+        ++i;
+    }
+    if (n > spanStart) {
+        out.append(text.data() + spanStart, n - spanStart);
+    }
+    out.push_back('"');
+}
+
+template <typename IntT>
+void appendInt(std::string& out, IntT value) {
+    char buf[32];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), value);
+    if (res.ec == std::errc{}) {
+        out.append(buf, static_cast<std::size_t>(res.ptr - buf));
+    } else {
+        out.append(std::to_string(value));
+    }
+}
+
 void jsonString(std::ostream& output, std::string_view text) {
     output.put('"');
     std::size_t spanStart = 0;
     const std::size_t n = text.size();
-    for (std::size_t i = 0; i < n; ++i) {
+    auto validUtf8Len = [&](std::size_t pos) noexcept -> std::size_t {
+        const unsigned char b0 = static_cast<unsigned char>(text[pos]);
+        if (b0 < 0x80) return 1;
+        if (b0 >= 0xC2 && b0 <= 0xDF && pos + 1 < n) {
+            if ((static_cast<unsigned char>(text[pos + 1]) & 0xC0) == 0x80) return 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF && pos + 2 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 &&
+                !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0)) return 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4 && pos + 3 < n) {
+            const unsigned char b1 = static_cast<unsigned char>(text[pos + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(text[pos + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(text[pos + 3]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 &&
+                !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 > 0x8F)) return 4;
+        }
+        return 0;
+    };
+    for (std::size_t i = 0; i < n;) {
         const unsigned char character = static_cast<unsigned char>(text[i]);
+        if (character >= 0x80) {
+            const std::size_t seqLen = validUtf8Len(i);
+            if (seqLen > 0) {
+                i += seqLen;
+                continue;
+            }
+            if (i > spanStart) {
+                output.write(text.data() + spanStart, static_cast<std::streamsize>(i - spanStart));
+            }
+            output.write("\xEF\xBF\xBD", 3);
+            ++i;
+            spanStart = i;
+            continue;
+        }
         const char* escaped = nullptr;
         switch (character) {
         case '"': escaped = "\\\""; break;
@@ -65,6 +181,7 @@ void jsonString(std::ostream& output, std::string_view text) {
             }
             spanStart = i + 1;
         }
+        ++i;
     }
     if (n > spanStart) {
         output.write(text.data() + spanStart, static_cast<std::streamsize>(n - spanStart));
@@ -287,6 +404,30 @@ void writeLineStatisticsCsv(const analysis::AnalysisResult& result, std::ostream
 void writeText(const analysis::AnalysisResult& result, std::ostream& output) {
     const auto violationSummary = summarizeViolations(result);
     const auto& statistics = result.lineStatistics;
+    const auto& ac = result.completeness;
+    const auto qgHeader = analysis::computeQualityGateSummary(result);
+    auto statusZh = [](analysis::CompletenessStatus st) -> std::string_view {
+        switch (st) {
+        case analysis::CompletenessStatus::Complete: return "完整";
+        case analysis::CompletenessStatus::Partial: return "部分完成";
+        case analysis::CompletenessStatus::Failed: return "失败";
+        case analysis::CompletenessStatus::Cancelled: return "已取消";
+        }
+        return "失败";
+    };
+    output << "分析完整性：" << statusZh(ac.status)
+           << "（status=" << analysis::completenessStatusName(ac.status)
+           << "，scope=" << ac.scope
+           << "，complete=" << (ac.complete ? "true" : "false")
+           << "，eligibleForGate=" << (qgHeader.eligibleForGate ? "true" : "false")
+           << "，provisional=" << (qgHeader.provisional ? "true" : "false") << "）\n";
+    if (!ac.reasons.empty()) {
+        output << "完整性降级原因（" << ac.reasons.size() << " 项）：\n";
+        for (const auto& r : ac.reasons) {
+            output << "  - [" << r.stage << "/" << r.code << "] " << r.affectedScope
+                   << "：" << r.detail << '\n';
+        }
+    }
     output << "代码行数统计：总行数 " << statistics.total.total << "，代码行 "
            << statistics.total.code << "，注释行 " << statistics.total.comment
            << "，空白行 " << statistics.total.blank << "。\n";
@@ -345,6 +486,18 @@ void writeText(const analysis::AnalysisResult& result, std::ostream& output) {
         output << "规则集：" << result.standardId << "；自动检查未检出 " << passed
                << "，违反 " << violated << "，需工程上下文 " << project
                << "，需人工复核 " << manual << "（未检出不代表标准合规）。\n";
+        bool printedIncompleteHeader = false;
+        for (const auto& assessment : result.standardAssessments) {
+            if (!assessment.incomplete) continue;
+            if (!printedIncompleteHeader) {
+                output << "检查未完成提示（需人工复核）：\n";
+                printedIncompleteHeader = true;
+            }
+            output << "  - " << reportedRuleId(assessment.clauseId)
+                   << " [" << analysis::standardRuleStateName(assessment.state) << "]"
+                   << " (reason=" << assessment.incompleteReasonCode << ")："
+                   << assessment.incompleteDetail << "\n";
+        }
     }
     if (!violationSummary.rules.empty()) {
         output << "规则统计：";
@@ -405,9 +558,31 @@ void writeText(const analysis::AnalysisResult& result, std::ostream& output) {
            << resetCount << " 个复位域，" << sequentialProcessCount
            << " 个时序过程，" << cdcSynchronizerCount
            << " 个已认证 CDC 同步器。\n";
+    if (result.yosysBackendRequested) {
+        if (result.yosysBackendExecuted) {
+            output << "RTLIL 综合细化校验：" << result.yosysBackendStatus << "。\n";
+        } else if (result.yosysBackendState == "skipped") {
+            output << "RTLIL 综合细化校验（已跳过）：" << result.yosysBackendStatus << "。\n";
+        } else {
+            output << "RTLIL 综合细化校验未完成（已降级，保留内置静态分析结果）："
+                   << (result.yosysBackendStatus.empty() ? std::string("未知后端错误") : result.yosysBackendStatus)
+                   << "。\n";
+        }
+        if (result.yosysCache.enabled) {
+            output << "Yosys L2 网表缓存：来源=" << result.yosysNetlistSource
+                   << "，结果=" << result.yosysCache.outcome
+                   << "，本次启动综合=" << (result.yosysProcessSpawned ? "是" : "否")
+                   << "（综合启动 " << result.yosysCache.synthesisSpawns
+                   << " 次，工具探测 " << result.yosysCache.toolProbeSpawns << " 次）";
+            if (!result.yosysCache.reason.empty()) {
+                output << "，原因=" << result.yosysCache.reason;
+            }
+            output << "。\n";
+        }
+    }
 }
 
-void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
+std::string renderJson(const analysis::AnalysisResult& result) {
     const auto violationSummary = summarizeViolations(result);
     std::size_t instanceCount = 0;
     std::size_t topLevelCount = 0;
@@ -423,68 +598,118 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
         cdcSynchronizerCount += unit.cdcSynchronizers.size();
         if (unit.topLevel) ++topLevelCount;
     }
+
+    std::string out;
+    out.reserve(std::max<std::size_t>(
+        4096, result.violations.size() * 640 + result.structure.size() * 1024 + 16384));
+
     const auto countsJson = [&](const analysis::LineCounts& lines) {
-        output << "{\"total\":" << lines.total << ",\"code\":" << lines.code
-               << ",\"comment\":" << lines.comment << ",\"blank\":" << lines.blank << '}';
+        out.append("{\"total\":");
+        appendInt(out, lines.total);
+        out.append(",\"code\":");
+        appendInt(out, lines.code);
+        out.append(",\"comment\":");
+        appendInt(out, lines.comment);
+        out.append(",\"blank\":");
+        appendInt(out, lines.blank);
+        out.push_back('}');
     };
-    output << "{\"schemaVersion\":5,\"lineStatistics\":{\"total\":";
+
+    out.append("{\"schemaVersion\":5,\"lineStatistics\":{\"total\":");
     countsJson(result.lineStatistics.total);
-    output << ",\"languages\":[";
+    out.append(",\"languages\":[");
     for (std::size_t i = 0; i < result.lineStatistics.languages.size(); ++i) {
-        if (i) output << ',';
+        if (i) out.push_back(',');
         const auto& language = result.lineStatistics.languages[i];
-        output << "{\"language\":"; jsonString(output, lineStatisticsLanguageName(language.language));
-        output << ",\"files\":" << language.files << ",\"lines\":"; countsJson(language.lines);
-        output << '}';
+        out.append("{\"language\":");
+        appendJsonString(out, lineStatisticsLanguageName(language.language));
+        out.append(",\"files\":");
+        appendInt(out, language.files);
+        out.append(",\"lines\":");
+        countsJson(language.lines);
+        out.push_back('}');
     }
-    output << "],\"files\":[";
+    out.append("],\"files\":[");
     for (std::size_t i = 0; i < result.lineStatistics.files.size(); ++i) {
-        if (i) output << ',';
+        if (i) out.push_back(',');
         const auto& file = result.lineStatistics.files[i];
-        output << "{\"file\":"; jsonString(output, statisticsPath(file.file));
-        output << ",\"language\":"; jsonString(output, lineStatisticsLanguageName(file.language));
-        output << ",\"lines\":"; countsJson(file.lines); output << '}';
+        out.append("{\"file\":");
+        appendJsonString(out, statisticsPath(file.file));
+        out.append(",\"language\":");
+        appendJsonString(out, lineStatisticsLanguageName(file.language));
+        out.append(",\"lines\":");
+        countsJson(file.lines);
+        out.push_back('}');
     }
-    output << "]},\"softwareMetrics\":{";
+    out.append("]},\"softwareMetrics\":{");
     {
         const auto sw = analysis::computeSoftwareMetrics(result);
         std::ostringstream rateBuf;
         rateBuf << std::fixed << std::setprecision(2) << sw.commentRate;
-        output << "\"totalLines\":" << sw.totalLines
-               << ",\"effectiveLines\":" << sw.effectiveLines
-               << ",\"commentLines\":" << sw.commentLines
-               << ",\"blankLines\":" << sw.blankLines
-               << ",\"commentRate\":" << rateBuf.str()
-               << ",\"totalModules\":" << sw.totalModules
-               << ",\"modulesOver1000Lines\":" << sw.modulesOver1000Lines
-               << ",\"maxNonTopModuleLines\":" << sw.maxNonTopModuleLines
-               << ",\"maxNonTopModuleName\":"; jsonString(output, sw.maxNonTopModuleName);
-        output << ",\"clockDomains\":[";
+        out.append("\"totalLines\":");
+        appendInt(out, sw.totalLines);
+        out.append(",\"effectiveLines\":");
+        appendInt(out, sw.effectiveLines);
+        out.append(",\"commentLines\":");
+        appendInt(out, sw.commentLines);
+        out.append(",\"blankLines\":");
+        appendInt(out, sw.blankLines);
+        out.append(",\"commentRate\":");
+        out.append(rateBuf.str());
+        out.append(",\"totalModules\":");
+        appendInt(out, sw.totalModules);
+        out.append(",\"modulesOver1000Lines\":");
+        appendInt(out, sw.modulesOver1000Lines);
+        out.append(",\"maxNonTopModuleLines\":");
+        appendInt(out, sw.maxNonTopModuleLines);
+        out.append(",\"maxNonTopModuleName\":");
+        appendJsonString(out, sw.maxNonTopModuleName);
+        out.append(",\"clockDomains\":[");
         for (std::size_t i = 0; i < sw.clockDomains.size(); ++i) {
-            if (i) output << ',';
-            jsonString(output, sw.clockDomains[i]);
+            if (i) out.push_back(',');
+            appendJsonString(out, sw.clockDomains[i]);
         }
-        output << "],\"ipCores\":[";
+        out.append("],\"ipCores\":[");
         for (std::size_t i = 0; i < sw.ipCores.size(); ++i) {
-            if (i) output << ',';
-            output << "{\"name\":"; jsonString(output, sw.ipCores[i].name);
-            output << ",\"type\":"; jsonString(output, sw.ipCores[i].type);
-            output << ",\"version\":"; jsonString(output, sw.ipCores[i].version);
-            output << ",\"source\":"; jsonString(output, sw.ipCores[i].source);
-            output << ",\"instanceCount\":" << sw.ipCores[i].instanceCount << '}';
+            if (i) out.push_back(',');
+            out.append("{\"name\":");
+            appendJsonString(out, sw.ipCores[i].name);
+            out.append(",\"type\":");
+            appendJsonString(out, sw.ipCores[i].type);
+            out.append(",\"version\":");
+            appendJsonString(out, sw.ipCores[i].version);
+            out.append(",\"source\":");
+            appendJsonString(out, sw.ipCores[i].source);
+            out.append(",\"instanceCount\":");
+            appendInt(out, sw.ipCores[i].instanceCount);
+            out.push_back('}');
         }
-        output << "]}";
+        out.append("]}");
     }
-    output << ",\"summary\":{\"filesAnalyzed\":" << result.filesAnalyzed
-           << ",\"designUnits\":" << result.designUnits << ",\"violations\":"
-           << result.violations.size() << ",\"topLevelUnits\":" << topLevelCount
-           << ",\"instances\":" << instanceCount << ",\"clocks\":" << clockCount
-           << ",\"resets\":" << resetCount << ",\"sequentialProcesses\":"
-           << sequentialProcessCount << ",\"cdcSynchronizers\":"
-           << cdcSynchronizerCount << ",\"suppressedViolations\":"
-           << result.suppressedViolations << ",\"waivedViolations\":"
-           << result.waivedViolations.size() << ",\"baselinedViolations\":"
-           << result.baselinedViolations;
+    out.append(",\"summary\":{\"filesAnalyzed\":");
+    appendInt(out, result.filesAnalyzed);
+    out.append(",\"designUnits\":");
+    appendInt(out, result.designUnits);
+    out.append(",\"violations\":");
+    appendInt(out, result.violations.size());
+    out.append(",\"topLevelUnits\":");
+    appendInt(out, topLevelCount);
+    out.append(",\"instances\":");
+    appendInt(out, instanceCount);
+    out.append(",\"clocks\":");
+    appendInt(out, clockCount);
+    out.append(",\"resets\":");
+    appendInt(out, resetCount);
+    out.append(",\"sequentialProcesses\":");
+    appendInt(out, sequentialProcessCount);
+    out.append(",\"cdcSynchronizers\":");
+    appendInt(out, cdcSynchronizerCount);
+    out.append(",\"suppressedViolations\":");
+    appendInt(out, result.suppressedViolations);
+    out.append(",\"waivedViolations\":");
+    appendInt(out, result.waivedViolations.size());
+    out.append(",\"baselinedViolations\":");
+    appendInt(out, result.baselinedViolations);
     {
         std::ostringstream tBuf;
         tBuf << std::fixed << std::setprecision(2)
@@ -500,408 +725,747 @@ void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
              << ",\"yosysParseJson\":" << result.timings.yosysParseJsonMs
              << ",\"yosysNetlist\":" << result.timings.yosysNetlistMs
              << ",\"yosysCleanup\":" << result.timings.yosysCleanupMs
+             << ",\"yosysCacheLookup\":" << result.timings.yosysCacheLookupMs
+             << ",\"yosysCacheDepVerify\":" << result.timings.yosysCacheDepVerifyMs
+             << ",\"yosysCacheHash\":" << result.timings.yosysCacheHashMs
+             << ",\"yosysCacheLockWait\":" << result.timings.yosysCacheLockWaitMs
+             << ",\"yosysCacheRead\":" << result.timings.yosysCacheReadMs
+             << ",\"yosysCacheWrite\":" << result.timings.yosysCacheWriteMs
              << ",\"yosysJsonBytes\":" << result.timings.yosysJsonBytes
              << ",\"yosysCacheHit\":" << (result.timings.yosysCacheHit ? "true" : "false")
              << ",\"total\":" << result.timings.totalMs << '}';
-        output << tBuf.str();
+        out.append(tBuf.str());
     }
-    output << ",\"severityCounts\":{\"critical\":"
-           << violationSummary.critical << ",\"error\":" << violationSummary.error
-           << ",\"warning\":" << violationSummary.warning << ",\"info\":"
-           << violationSummary.info;
-    if(violationSummary.suggestion)output<<",\"suggestion\":"<<violationSummary.suggestion;
-    output << "},\"ruleCounts\":[";
+    out.append(",\"severityCounts\":{\"critical\":");
+    appendInt(out, violationSummary.critical);
+    out.append(",\"error\":");
+    appendInt(out, violationSummary.error);
+    out.append(",\"warning\":");
+    appendInt(out, violationSummary.warning);
+    out.append(",\"info\":");
+    appendInt(out, violationSummary.info);
+    if (violationSummary.suggestion) {
+        out.append(",\"suggestion\":");
+        appendInt(out, violationSummary.suggestion);
+    }
+    out.append("},\"ruleCounts\":[");
     std::size_t summaryRuleIndex = 0;
     for (const auto& [rule, count] : violationSummary.rules) {
-        if (summaryRuleIndex++) output << ',';
-        output << "{\"ruleId\":"; jsonString(output, rule);
-        output << ",\"count\":" << count << '}';
+        if (summaryRuleIndex++) out.push_back(',');
+        out.append("{\"ruleId\":");
+        appendJsonString(out, rule);
+        out.append(",\"count\":");
+        appendInt(out, count);
+        out.push_back('}');
     }
-    output << "]},\"configuration\":{\"powerOnPolicy\":{\"technology\":";
-    jsonString(output, analysis::fpgaTechnologyName(result.powerOnPolicy.technology));
-    output << ",\"acceptInitialBlocks\":" <<
-        (!result.powerOnPolicy.acceptInitialBlocks ? "null" :
-         *result.powerOnPolicy.acceptInitialBlocks ? "true" : "false");
-    output << "},\"severityOverrides\":[";
+    out.append("]},\"yosysBackend\":{\"requested\":");
+    out.append(result.yosysBackendRequested ? "true" : "false");
+    out.append(",\"executed\":");
+    out.append(result.yosysBackendExecuted ? "true" : "false");
+    out.append(",\"state\":");
+    appendJsonString(out, result.yosysBackendState.empty()
+        ? (result.yosysBackendRequested ? (result.yosysBackendExecuted ? "succeeded" : "failed") : "not-requested")
+        : result.yosysBackendState);
+    out.append(",\"status\":");
+    appendJsonString(out, result.yosysBackendStatus);
+    out.append(",\"netlistSource\":");
+    appendJsonString(out, result.yosysNetlistSource);
+    out.append(",\"processSpawned\":");
+    out.append(result.yosysProcessSpawned ? "true" : "false");
+    out.append(",\"parseStatus\":");
+    appendJsonString(out, result.yosysParseStatus);
+    out.append(",\"analysisStatus\":");
+    appendJsonString(out, result.yosysAnalysisStatus);
+    out.append("},\"yosysCache\":{\"enabled\":");
+    out.append(result.yosysCache.enabled ? "true" : "false");
+    out.append(",\"mode\":");
+    appendJsonString(out, result.yosysCache.mode);
+    out.append(",\"outcome\":");
+    appendJsonString(out, result.yosysCache.outcome);
+    out.append(",\"reason\":");
+    appendJsonString(out, result.yosysCache.reason);
+    out.append(",\"synthKeySha256\":");
+    appendJsonString(out, result.yosysCache.synthKeySha256);
+    out.append(",\"toolKeySha256\":");
+    appendJsonString(out, result.yosysCache.toolKeySha256);
+    out.append(",\"payloadSha256\":");
+    appendJsonString(out, result.yosysCache.payloadSha256);
+    out.append(",\"dependencyCount\":");
+    appendInt(out, result.yosysCache.dependencyCount);
+    out.append(",\"negativeProbeCount\":");
+    appendInt(out, result.yosysCache.negativeProbeCount);
+    out.append(",\"toolProbeSpawns\":");
+    appendInt(out, result.yosysCache.toolProbeSpawns);
+    out.append(",\"synthesisSpawns\":");
+    appendInt(out, result.yosysCache.synthesisSpawns);
+    out.append(",\"readBytes\":");
+    appendInt(out, result.yosysCache.readBytes);
+    out.append(",\"writtenBytes\":");
+    appendInt(out, result.yosysCache.writtenBytes);
+    out.append(",\"totalCacheBytes\":");
+    appendInt(out, result.yosysCache.totalCacheBytes);
+    out.append(",\"evictedEntries\":");
+    appendInt(out, result.yosysCache.evictedEntries);
+    {
+        std::ostringstream cBuf;
+        cBuf << std::fixed << std::setprecision(2)
+             << ",\"lookupMs\":" << result.yosysCache.lookupMs
+             << ",\"depVerifyMs\":" << result.yosysCache.depVerifyMs
+             << ",\"hashMs\":" << result.yosysCache.hashMs
+             << ",\"lockWaitMs\":" << result.yosysCache.lockWaitMs
+             << ",\"readMs\":" << result.yosysCache.readMs
+             << ",\"writeMs\":" << result.yosysCache.writeMs;
+        out.append(cBuf.str());
+    }
+    out.append("},\"configuration\":{\"projectRoot\":");
+    appendJsonString(out, core::pathToGenericUtf8(result.projectRoot));
+    out.append(",\"mandatoryOnly\":");
+    out.append(result.mandatoryOnly ? "true" : "false");
+    out.append(",\"disabledRules\":[");
+    {
+        std::vector<std::string> sortedDisabled = result.disabledRules;
+        std::sort(sortedDisabled.begin(), sortedDisabled.end());
+        sortedDisabled.erase(std::unique(sortedDisabled.begin(), sortedDisabled.end()), sortedDisabled.end());
+        for (std::size_t i = 0; i < sortedDisabled.size(); ++i) {
+            if (i) out.push_back(',');
+            appendJsonString(out, sortedDisabled[i]);
+        }
+    }
+    out.append("],\"powerOnPolicy\":{\"technology\":");
+    appendJsonString(out, analysis::fpgaTechnologyName(result.powerOnPolicy.technology));
+    out.append(",\"acceptInitialBlocks\":");
+    out.append(!result.powerOnPolicy.acceptInitialBlocks ? "null" :
+               *result.powerOnPolicy.acceptInitialBlocks ? "true" : "false");
+    out.append("},\"severityOverrides\":[");
     for (std::size_t i = 0; i < result.severityOverrides.size(); ++i) {
-        if (i) output << ',';
-        output << "{\"ruleId\":";
-        jsonString(output, reportedRuleId(result.severityOverrides[i].ruleId));
-        output << ",\"severity\":";
-        jsonString(output, analysis::severityName(result.severityOverrides[i].severity));
-        output << '}';
+        if (i) out.push_back(',');
+        out.append("{\"ruleId\":");
+        appendJsonString(out, reportedRuleId(result.severityOverrides[i].ruleId));
+        out.append(",\"severity\":");
+        appendJsonString(out, analysis::severityName(result.severityOverrides[i].severity));
+        out.push_back('}');
     }
-    output << "],\"verilogHeaderPolicy\":{\"origin\":";
+    out.append("],\"verilogHeaderPolicy\":{\"origin\":");
     const bool documentedVhdlCommentPolicy =
         !result.verilogHeaderPolicy.configurationKnown && result.standardId == "GJB9765-2020";
     const auto& reportedHeaderPolicy = documentedVhdlCommentPolicy
         ? analysis::Gjb9765DocumentedCommentPolicy : result.verilogHeaderPolicy;
-    jsonString(output, documentedVhdlCommentPolicy ? "documented-comment-default" :
+    appendJsonString(out, documentedVhdlCommentPolicy ? "documented-comment-default" :
         !result.verilogHeaderPolicy.configurationKnown ? "product-template" :
         result.verilogHeaderPolicy.requirements.empty() ? "disabled" : "explicit-project");
-    output << ",\"requirements\":[";
+    out.append(",\"requirements\":[");
     for (std::size_t i = 0; i < reportedHeaderPolicy.requirements.size(); ++i) {
-        if (i) output << ',';
+        if (i) out.push_back(',');
         const auto& keyword = reportedHeaderPolicy.requirements[i];
-        output << "{\"keyword\":";
-        jsonString(output, keyword.keyword);
-        output << ",\"caseSensitive\":" << (keyword.caseSensitive ? "true" : "false") << '}';
+        out.append("{\"keyword\":");
+        appendJsonString(out, keyword.keyword);
+        out.append(",\"caseSensitive\":");
+        out.append(keyword.caseSensitive ? "true" : "false");
+        out.push_back('}');
     }
-    output << "]},\"verilogKeywordPolicy\":{\"origin\":";
+    out.append("]},\"verilogKeywordPolicy\":{\"origin\":");
     const auto& reportedKeywordPolicy = result.verilogKeywordPolicy.configurationKnown
         ? result.verilogKeywordPolicy : analysis::Gjb10157DocumentedKeywordPolicy;
-    jsonString(output, result.verilogKeywordPolicy.configurationKnown
+    appendJsonString(out, result.verilogKeywordPolicy.configurationKnown
         ? "explicit-project" : "documented-standard-default");
-    output << ",\"categories\":[";
+    out.append(",\"categories\":[");
     for (std::size_t i = 0; i < reportedKeywordPolicy.enabled.size(); ++i) {
-        if (i) output << ',';
-        output << "{\"category\":";
-        jsonString(output, analysis::VerilogKeywordCategoryNames[i]);
-        output << ",\"enabled\":" << (reportedKeywordPolicy.enabled[i] ? "true" : "false") << '}';
+        if (i) out.push_back(',');
+        out.append("{\"category\":");
+        appendJsonString(out, analysis::VerilogKeywordCategoryNames[i]);
+        out.append(",\"enabled\":");
+        out.append(reportedKeywordPolicy.enabled[i] ? "true" : "false");
+        out.push_back('}');
     }
-    output << "]}},\"standard\":{\"id\":";
-    jsonString(output, result.standardId);
-    output << ",\"assessments\":[";
+    out.append("]}},\"standard\":{\"id\":");
+    appendJsonString(out, result.standardId);
+    out.append(",\"assessments\":[");
     for (std::size_t i = 0; i < result.standardAssessments.size(); ++i) {
-        if (i) output << ',';
-        output << "{\"ruleId\":";
-        jsonString(output, reportedRuleId(result.standardAssessments[i].clauseId));
-        output << ",\"state\":";
-        jsonString(output, analysis::standardRuleStateName(result.standardAssessments[i].state));
-        output << '}';
+        if (i) out.push_back(',');
+        const auto& assessment = result.standardAssessments[i];
+        out.append("{\"ruleId\":");
+        appendJsonString(out, reportedRuleId(assessment.clauseId));
+        out.append(",\"state\":");
+        appendJsonString(out, analysis::standardRuleStateName(assessment.state));
+        if (assessment.incomplete) {
+            out.append(",\"incomplete\":true,\"incompleteReason\":");
+            appendJsonString(out, assessment.incompleteReasonCode);
+            out.append(",\"detail\":");
+            appendJsonString(out, assessment.incompleteDetail);
+        }
+        out.push_back('}');
     }
-    output << "]},\"design\":{\"units\":[";
+
+    std::unordered_map<std::filesystem::path::string_type, std::string> quotedFileCache;
+    quotedFileCache.reserve(result.lineStatistics.files.size() * 2 + 16);
+    const auto appendCachedFile = [&](const std::filesystem::path& path) {
+        const auto& nativeFile = path.native();
+        auto fIt = quotedFileCache.find(nativeFile);
+        if (fIt == quotedFileCache.end()) {
+            std::string encoded;
+            const auto genericUtf8 = core::pathToGenericUtf8(path);
+            encoded.reserve(genericUtf8.size() + 8);
+            appendJsonString(encoded, genericUtf8);
+            fIt = quotedFileCache.emplace(nativeFile, std::move(encoded)).first;
+        }
+        out.append(fIt->second);
+    };
+
+    out.append("]},\"design\":{\"units\":[");
     for (std::size_t i = 0; i < result.structure.size(); ++i) {
-        if (i) output << ',';
+        if (i) out.push_back(',');
         const auto& unit = result.structure[i];
-        output << "{\"name\":"; jsonString(output, unit.name);
-        output << ",\"kind\":"; jsonString(output, parser::designUnitKindName(unit.kind));
-        output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(unit.location.file));
-        output << ",\"line\":" << unit.location.line << ",\"column\":" << unit.location.column
-               << ",\"topLevel\":" << (unit.topLevel ? "true" : "false") << ",\"ports\":[";
+        out.append("{\"name\":");
+        appendJsonString(out, unit.name);
+        out.append(",\"kind\":");
+        appendJsonString(out, parser::designUnitKindName(unit.kind));
+        out.append(",\"file\":");
+        appendCachedFile(unit.location.file);
+        out.append(",\"line\":");
+        appendInt(out, unit.location.line);
+        out.append(",\"column\":");
+        appendInt(out, unit.location.column);
+        out.append(",\"topLevel\":");
+        out.append(unit.topLevel ? "true" : "false");
+        out.append(",\"ports\":[");
         for (std::size_t j = 0; j < unit.ports.size(); ++j) {
-            if (j) output << ',';
+            if (j) out.push_back(',');
             const auto& port = unit.ports[j];
-            output << "{\"name\":"; jsonString(output, port.name);
-            output << ",\"direction\":"; jsonString(output, parser::portDirectionName(port.direction));
-            output << ",\"hasDefault\":" << (port.hasDefault ? "true" : "false")
-                   << ",\"file\":";
-            jsonString(output, core::pathToGenericUtf8(port.location.file));
-            output << ",\"line\":" << port.location.line << ",\"column\":"
-                   << port.location.column << '}';
+            out.append("{\"name\":");
+            appendJsonString(out, port.name);
+            out.append(",\"direction\":");
+            appendJsonString(out, parser::portDirectionName(port.direction));
+            out.append(",\"hasDefault\":");
+            out.append(port.hasDefault ? "true" : "false");
+            out.append(",\"file\":");
+            appendCachedFile(port.location.file);
+            out.append(",\"line\":");
+            appendInt(out, port.location.line);
+            out.append(",\"column\":");
+            appendInt(out, port.location.column);
+            out.push_back('}');
         }
-        output << "],\"parameters\":[";
+        out.append("],\"parameters\":[");
         for (std::size_t j = 0; j < unit.parameters.size(); ++j) {
-            if (j) output << ',';
+            if (j) out.push_back(',');
             const auto& parameter = unit.parameters[j];
-            output << "{\"name\":"; jsonString(output, parameter.name);
-            output << ",\"hasDefault\":" << (parameter.hasDefault ? "true" : "false")
-                   << ",\"file\":";
-            jsonString(output, core::pathToGenericUtf8(parameter.location.file));
-            output << ",\"line\":" << parameter.location.line << ",\"column\":"
-                   << parameter.location.column << '}';
+            out.append("{\"name\":");
+            appendJsonString(out, parameter.name);
+            out.append(",\"hasDefault\":");
+            out.append(parameter.hasDefault ? "true" : "false");
+            out.append(",\"file\":");
+            appendCachedFile(parameter.location.file);
+            out.append(",\"line\":");
+            appendInt(out, parameter.location.line);
+            out.append(",\"column\":");
+            appendInt(out, parameter.location.column);
+            out.push_back('}');
         }
-        output << "],\"clocks\":[";
+        out.append("],\"clocks\":[");
         for (std::size_t j = 0; j < unit.clocks.size(); ++j) {
-            if (j) output << ',';
+            if (j) out.push_back(',');
             const auto& clock = unit.clocks[j];
-            output << "{\"signal\":"; jsonString(output, clock.signal);
-            output << ",\"edge\":"; jsonString(output, clock.risingEdge ? "rising" : "falling");
-            output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(clock.location.file));
-            output << ",\"line\":" << clock.location.line << ",\"column\":"
-                   << clock.location.column << '}';
+            out.append("{\"signal\":");
+            appendJsonString(out, clock.signal);
+            out.append(",\"edge\":");
+            out.append(clock.risingEdge ? "\"rising\"" : "\"falling\"");
+            out.append(",\"file\":");
+            appendCachedFile(clock.location.file);
+            out.append(",\"line\":");
+            appendInt(out, clock.location.line);
+            out.append(",\"column\":");
+            appendInt(out, clock.location.column);
+            out.push_back('}');
         }
-        output << "],\"resets\":[";
+        out.append("],\"resets\":[");
         for (std::size_t j = 0; j < unit.resets.size(); ++j) {
-            if (j) output << ',';
+            if (j) out.push_back(',');
             const auto& reset = unit.resets[j];
-            output << "{\"signal\":"; jsonString(output, reset.signal);
-            output << ",\"activeLevel\":"; jsonString(output, reset.activeHigh ? "high" : "low");
-            output << ",\"asynchronous\":" << (reset.asynchronous ? "true" : "false");
-            output << ",\"synchronousObserved\":"
-                   << (reset.synchronousObserved ? "true" : "false")
-                   << ",\"asynchronousObserved\":"
-                   << (reset.asynchronousObserved ? "true" : "false")
-                   << ",\"activeHighObserved\":"
-                   << (reset.activeHighObserved ? "true" : "false")
-                   << ",\"activeLowObserved\":"
-                   << (reset.activeLowObserved ? "true" : "false");
-            output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(reset.location.file));
-            output << ",\"line\":" << reset.location.line << ",\"column\":"
-                   << reset.location.column << '}';
+            out.append("{\"signal\":");
+            appendJsonString(out, reset.signal);
+            out.append(",\"activeLevel\":");
+            out.append(reset.activeHigh ? "\"high\"" : "\"low\"");
+            out.append(",\"asynchronous\":");
+            out.append(reset.asynchronous ? "true" : "false");
+            out.append(",\"synchronousObserved\":");
+            out.append(reset.synchronousObserved ? "true" : "false");
+            out.append(",\"asynchronousObserved\":");
+            out.append(reset.asynchronousObserved ? "true" : "false");
+            out.append(",\"activeHighObserved\":");
+            out.append(reset.activeHighObserved ? "true" : "false");
+            out.append(",\"activeLowObserved\":");
+            out.append(reset.activeLowObserved ? "true" : "false");
+            out.append(",\"file\":");
+            appendCachedFile(reset.location.file);
+            out.append(",\"line\":");
+            appendInt(out, reset.location.line);
+            out.append(",\"column\":");
+            appendInt(out, reset.location.column);
+            out.push_back('}');
         }
-        output << "],\"sequentialProcesses\":[";
+        out.append("],\"sequentialProcesses\":[");
         for (std::size_t j = 0; j < unit.sequentialProcesses.size(); ++j) {
-            if (j) output << ',';
+            if (j) out.push_back(',');
             const auto& process = unit.sequentialProcesses[j];
-            output << "{\"clock\":"; jsonString(output, process.clock);
-            output << ",\"edge\":"; jsonString(output, process.risingEdge ? "rising" : "falling");
-            output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(process.location.file));
-            output << ",\"line\":" << process.location.line << ",\"column\":"
-                   << process.location.column << ",\"reads\":[";
+            out.append("{\"clock\":");
+            appendJsonString(out, process.clock);
+            out.append(",\"edge\":");
+            out.append(process.risingEdge ? "\"rising\"" : "\"falling\"");
+            out.append(",\"file\":");
+            appendCachedFile(process.location.file);
+            out.append(",\"line\":");
+            appendInt(out, process.location.line);
+            out.append(",\"column\":");
+            appendInt(out, process.location.column);
+            out.append(",\"reads\":[");
             for (std::size_t k = 0; k < process.reads.size(); ++k) {
-                if (k) output << ',';
-                jsonString(output, process.reads[k]);
+                if (k) out.push_back(',');
+                appendJsonString(out, process.reads[k]);
             }
-            output << "],\"writes\":[";
+            out.append("],\"writes\":[");
             for (std::size_t k = 0; k < process.writes.size(); ++k) {
-                if (k) output << ',';
-                jsonString(output, process.writes[k]);
+                if (k) out.push_back(',');
+                appendJsonString(out, process.writes[k]);
             }
-            output << "],\"indexedSignals\":[";
+            out.append("],\"indexedSignals\":[");
             for (std::size_t k = 0; k < process.indexedSignals.size(); ++k) {
-                if (k) output << ',';
-                jsonString(output, process.indexedSignals[k]);
+                if (k) out.push_back(',');
+                appendJsonString(out, process.indexedSignals[k]);
             }
-            output << "],\"resets\":[";
+            out.append("],\"resets\":[");
             for (std::size_t k = 0; k < process.resets.size(); ++k) {
-                if (k) output << ',';
+                if (k) out.push_back(',');
                 const auto& reset = process.resets[k];
-                output << "{\"signal\":"; jsonString(output, reset.signal);
-                output << ",\"activeLevel\":";
-                jsonString(output, reset.activeHigh ? "high" : "low");
-                output << ",\"asynchronous\":"
-                       << (reset.asynchronous ? "true" : "false") << ",\"file\":";
-                jsonString(output, core::pathToGenericUtf8(reset.location.file));
-                output << ",\"line\":" << reset.location.line << ",\"column\":"
-                       << reset.location.column << '}';
+                out.append("{\"signal\":");
+                appendJsonString(out, reset.signal);
+                out.append(",\"activeLevel\":");
+                out.append(reset.activeHigh ? "\"high\"" : "\"low\"");
+                out.append(",\"asynchronous\":");
+                out.append(reset.asynchronous ? "true" : "false");
+                out.append(",\"file\":");
+                appendCachedFile(reset.location.file);
+                out.append(",\"line\":");
+                appendInt(out, reset.location.line);
+                out.append(",\"column\":");
+                appendInt(out, reset.location.column);
+                out.push_back('}');
             }
-            output << "],\"clockEvents\":[";
+            out.append("],\"clockEvents\":[");
             for (std::size_t k = 0; k < process.clockEvents.size(); ++k) {
-                if (k) output << ',';
+                if (k) out.push_back(',');
                 const auto& clock = process.clockEvents[k];
-                output << "{\"signal\":"; jsonString(output, clock.signal);
-                output << ",\"edge\":"; jsonString(output, clock.risingEdge ? "rising" : "falling");
-                output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(clock.location.file));
-                output << ",\"line\":" << clock.location.line << ",\"column\":"
-                       << clock.location.column << '}';
+                out.append("{\"signal\":");
+                appendJsonString(out, clock.signal);
+                out.append(",\"edge\":");
+                out.append(clock.risingEdge ? "\"rising\"" : "\"falling\"");
+                out.append(",\"file\":");
+                appendCachedFile(clock.location.file);
+                out.append(",\"line\":");
+                appendInt(out, clock.location.line);
+                out.append(",\"column\":");
+                appendInt(out, clock.location.column);
+                out.push_back('}');
             }
-            output << "]}";
+            out.append("]}");
         }
-        output << "],\"cdcSynchronizers\":[";
+        out.append("],\"cdcSynchronizers\":[");
         for (std::size_t j = 0; j < unit.cdcSynchronizers.size(); ++j) {
-            if (j) output << ',';
+            if (j) out.push_back(',');
             const auto& synchronizer = unit.cdcSynchronizers[j];
-            output << "{\"sourceSignal\":"; jsonString(output, synchronizer.sourceSignal);
-            output << ",\"firstStage\":"; jsonString(output, synchronizer.firstStage);
-            output << ",\"secondStage\":"; jsonString(output, synchronizer.secondStage);
-            output << ",\"destinationClock\":";
-            jsonString(output, synchronizer.destinationClock);
-            output << ",\"edge\":";
-            jsonString(output, synchronizer.risingEdge ? "rising" : "falling");
-            output << ",\"file\":";
-            jsonString(output, core::pathToGenericUtf8(synchronizer.location.file));
-            output << ",\"line\":" << synchronizer.location.line << ",\"column\":"
-                   << synchronizer.location.column << '}';
+            out.append("{\"sourceSignal\":");
+            appendJsonString(out, synchronizer.sourceSignal);
+            out.append(",\"firstStage\":");
+            appendJsonString(out, synchronizer.firstStage);
+            out.append(",\"secondStage\":");
+            appendJsonString(out, synchronizer.secondStage);
+            out.append(",\"destinationClock\":");
+            appendJsonString(out, synchronizer.destinationClock);
+            out.append(",\"edge\":");
+            out.append(synchronizer.risingEdge ? "\"rising\"" : "\"falling\"");
+            out.append(",\"file\":");
+            appendCachedFile(synchronizer.location.file);
+            out.append(",\"line\":");
+            appendInt(out, synchronizer.location.line);
+            out.append(",\"column\":");
+            appendInt(out, synchronizer.location.column);
+            out.push_back('}');
         }
-        output << "],\"instances\":[";
+        out.append("],\"instances\":[");
         for (std::size_t j = 0; j < unit.instances.size(); ++j) {
-            if (j) output << ',';
+            if (j) out.push_back(',');
             const auto& instance = unit.instances[j];
-            output << "{\"name\":"; jsonString(output, instance.name);
-            output << ",\"target\":"; jsonString(output, instance.target);
-            output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(instance.location.file));
-            output << ",\"line\":" << instance.location.line
-                   << ",\"column\":" << instance.location.column
-                   << ",\"resolved\":" << (instance.resolved ? "true" : "false")
-                   << ",\"external\":" << (instance.external ? "true" : "false")
-                   << ",\"namedParameterOverrides\":[";
+            out.append("{\"name\":");
+            appendJsonString(out, instance.name);
+            out.append(",\"target\":");
+            appendJsonString(out, instance.target);
+            out.append(",\"file\":");
+            appendCachedFile(instance.location.file);
+            out.append(",\"line\":");
+            appendInt(out, instance.location.line);
+            out.append(",\"column\":");
+            appendInt(out, instance.location.column);
+            out.append(",\"resolved\":");
+            out.append(instance.resolved ? "true" : "false");
+            out.append(",\"external\":");
+            out.append(instance.external ? "true" : "false");
+            out.append(",\"namedParameterOverrides\":[");
             for (std::size_t k = 0; k < instance.namedParameterOverrides.size(); ++k) {
-                if (k) output << ',';
+                if (k) out.push_back(',');
                 const auto& override = instance.namedParameterOverrides[k];
-                output << "{\"formal\":"; jsonString(output, override.formal);
-                output << ",\"file\":";
-                jsonString(output, core::pathToGenericUtf8(override.location.file));
-                output << ",\"line\":" << override.location.line << ",\"column\":"
-                       << override.location.column << '}';
+                out.append("{\"formal\":");
+                appendJsonString(out, override.formal);
+                out.append(",\"file\":");
+                appendCachedFile(override.location.file);
+                out.append(",\"line\":");
+                appendInt(out, override.location.line);
+                out.append(",\"column\":");
+                appendInt(out, override.location.column);
+                out.push_back('}');
             }
-            output << "],\"parameterOverrideCount\":" << instance.parameterOverrideCount
-                   << ",\"parameterOverrideStyle\":";
-            jsonString(output,
+            out.append("],\"parameterOverrideCount\":");
+            appendInt(out, instance.parameterOverrideCount);
+            out.append(",\"parameterOverrideStyle\":");
+            out.append(
                 instance.hasNamedParameterOverrides && instance.hasPositionalParameterOverrides ?
-                    "mixed" : instance.hasNamedParameterOverrides ? "named" :
-                    instance.hasPositionalParameterOverrides ? "positional" : "none");
-            output << ",\"namedConnections\":[";
+                    "\"mixed\"" : instance.hasNamedParameterOverrides ? "\"named\"" :
+                    instance.hasPositionalParameterOverrides ? "\"positional\"" : "\"none\"");
+            out.append(",\"namedConnections\":[");
             for (std::size_t k = 0; k < instance.namedConnections.size(); ++k) {
-                if (k) output << ',';
+                if (k) out.push_back(',');
                 const auto& connection = instance.namedConnections[k];
-                output << "{\"formal\":"; jsonString(output, connection.formal);
-                output << ",\"actualConnected\":"
-                       << (connection.actualConnected ? "true" : "false")
-                       << ",\"file\":";
-                jsonString(output, core::pathToGenericUtf8(connection.location.file));
-                output << ",\"line\":" << connection.location.line << ",\"column\":"
-                       << connection.location.column << '}';
+                out.append("{\"formal\":");
+                appendJsonString(out, connection.formal);
+                out.append(",\"actualConnected\":");
+                out.append(connection.actualConnected ? "true" : "false");
+                out.append(",\"file\":");
+                appendCachedFile(connection.location.file);
+                out.append(",\"line\":");
+                appendInt(out, connection.location.line);
+                out.append(",\"column\":");
+                appendInt(out, connection.location.column);
+                out.push_back('}');
             }
-            output << "],\"positionalConnections\":[";
+            out.append("],\"positionalConnections\":[");
             for (std::size_t k = 0; k < instance.positionalConnections.size(); ++k) {
-                if (k) output << ',';
+                if (k) out.push_back(',');
                 const auto& connection = instance.positionalConnections[k];
-                output << "{\"actualConnected\":"
-                       << (connection.actualConnected ? "true" : "false")
-                       << ",\"file\":";
-                jsonString(output, core::pathToGenericUtf8(connection.location.file));
-                output << ",\"line\":" << connection.location.line << ",\"column\":"
-                       << connection.location.column << '}';
+                out.append("{\"actualConnected\":");
+                out.append(connection.actualConnected ? "true" : "false");
+                out.append(",\"file\":");
+                appendCachedFile(connection.location.file);
+                out.append(",\"line\":");
+                appendInt(out, connection.location.line);
+                out.append(",\"column\":");
+                appendInt(out, connection.location.column);
+                out.push_back('}');
             }
-            output << "],\"portConnectionCount\":" << instance.portConnectionCount
-                   << ",\"hasPortConnectionList\":"
-                   << (instance.hasPortConnectionList ? "true" : "false")
-                   << ",\"connectionStyle\":";
-            jsonString(output,
-                instance.hasNamedConnections && instance.hasPositionalConnections ? "mixed" :
-                instance.hasNamedConnections ? "named" :
-                instance.hasPositionalConnections ? "positional" : "none");
-            output << ",\"hasWildcardConnection\":"
-                   << (instance.hasWildcardConnection ? "true" : "false")
-                   << ",\"invalidPortAssociationOrder\":"
-                   << (instance.invalidPortAssociationOrder ? "true" : "false")
-                   << ",\"invalidParameterAssociationOrder\":"
-                   << (instance.invalidParameterAssociationOrder ? "true" : "false");
-            output << '}';
+            out.append("],\"portConnectionCount\":");
+            appendInt(out, instance.portConnectionCount);
+            out.append(",\"hasPortConnectionList\":");
+            out.append(instance.hasPortConnectionList ? "true" : "false");
+            out.append(",\"connectionStyle\":");
+            out.append(
+                instance.hasNamedConnections && instance.hasPositionalConnections ? "\"mixed\"" :
+                instance.hasNamedConnections ? "\"named\"" :
+                instance.hasPositionalConnections ? "\"positional\"" : "\"none\"");
+            out.append(",\"hasWildcardConnection\":");
+            out.append(instance.hasWildcardConnection ? "true" : "false");
+            out.append(",\"invalidPortAssociationOrder\":");
+            out.append(instance.invalidPortAssociationOrder ? "true" : "false");
+            out.append(",\"invalidParameterAssociationOrder\":");
+            out.append(instance.invalidParameterAssociationOrder ? "true" : "false");
+            out.push_back('}');
         }
-        output << "]}";
+        out.append("]}");
     }
-    output << "]},\"violations\":[";
+    out.append("]},\"violations\":[");
     {
-        std::unordered_map<std::string, std::string> ruleIdCache;
-        ruleIdCache.reserve(64);
-        std::map<std::filesystem::path, std::string> filePathCache;
+        std::unordered_map<std::string, std::string> quotedRuleIdCache;
+        quotedRuleIdCache.reserve(64);
         for (std::size_t i = 0; i < result.violations.size(); ++i) {
-            if (i) output.put(',');
+            if (i) out.push_back(',');
             const auto& violation = result.violations[i];
-            auto rIt = ruleIdCache.find(violation.ruleId);
-            if (rIt == ruleIdCache.end()) {
-                rIt = ruleIdCache.emplace(violation.ruleId, reportedRuleId(violation.ruleId)).first;
+            auto rIt = quotedRuleIdCache.find(violation.ruleId);
+            if (rIt == quotedRuleIdCache.end()) {
+                std::string encoded;
+                const auto disp = reportedRuleId(violation.ruleId);
+                encoded.reserve(disp.size() + 4);
+                appendJsonString(encoded, disp);
+                rIt = quotedRuleIdCache.emplace(violation.ruleId, std::move(encoded)).first;
             }
-            auto fIt = filePathCache.find(violation.file);
-            if (fIt == filePathCache.end()) {
-                fIt = filePathCache.emplace(violation.file, core::pathToGenericUtf8(violation.file)).first;
+            out.append("{\"ruleId\":");
+            out.append(rIt->second);
+            out.append(",\"severity\":");
+            appendJsonString(out, analysis::severityName(violation.severity));
+            out.append(",\"message\":");
+            appendJsonString(out, violation.message);
+            out.append(",\"description\":");
+            appendJsonString(out, violation.description);
+            out.append(",\"recommendation\":");
+            appendJsonString(out, violation.recommendation);
+            out.append(",\"file\":");
+            appendCachedFile(violation.file);
+            out.append(",\"line\":");
+            appendInt(out, violation.line);
+            out.append(",\"column\":");
+            appendInt(out, violation.column);
+            if (violation.module) {
+                out.append(",\"designUnit\":");
+                appendJsonString(out, *violation.module);
             }
-            output << "{\"ruleId\":"; jsonString(output, rIt->second);
-            output << ",\"severity\":"; jsonString(output, analysis::severityName(violation.severity));
-            output << ",\"message\":"; jsonString(output, violation.message);
-            output << ",\"description\":"; jsonString(output, violation.description);
-            output << ",\"recommendation\":"; jsonString(output, violation.recommendation);
-            output << ",\"file\":"; jsonString(output, fIt->second);
-            output << ",\"line\":" << violation.line << ",\"column\":" << violation.column;
-            if (violation.module) { output << ",\"designUnit\":"; jsonString(output, *violation.module); }
-            if (violation.signal) { output << ",\"signal\":"; jsonString(output, *violation.signal); }
-            output.put('}');
+            if (violation.signal) {
+                out.append(",\"signal\":");
+                appendJsonString(out, *violation.signal);
+            }
+            out.push_back('}');
         }
     }
-    output << "],\"waivedViolations\":[";
+    out.append("],\"waivedViolations\":[");
     for (std::size_t i = 0; i < result.waivedViolations.size(); ++i) {
-        if (i) output << ',';
+        if (i) out.push_back(',');
         const auto& w = result.waivedViolations[i];
-        output << "{\"ruleId\":"; jsonString(output, reportedRuleId(w.violation.ruleId));
-        output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(w.violation.file));
-        output << ",\"line\":" << w.violation.line << ",\"column\":" << w.violation.column;
-        output << ",\"message\":"; jsonString(output, w.violation.message);
-        output << ",\"reason\":"; jsonString(output, w.waiver.reason);
-        output << ",\"author\":"; jsonString(output, w.waiver.author);
-        output << ",\"approver\":"; jsonString(output, w.waiver.approver);
-        output << ",\"date\":"; jsonString(output, w.waiver.createdAt);
-        output << '}';
+        out.append("{\"ruleId\":");
+        appendJsonString(out, reportedRuleId(w.violation.ruleId));
+        out.append(",\"file\":");
+        appendCachedFile(w.violation.file);
+        out.append(",\"line\":");
+        appendInt(out, w.violation.line);
+        out.append(",\"column\":");
+        appendInt(out, w.violation.column);
+        out.append(",\"message\":");
+        appendJsonString(out, w.violation.message);
+        out.append(",\"reason\":");
+        appendJsonString(out, w.waiver.reason);
+        out.append(",\"author\":");
+        appendJsonString(out, w.waiver.author);
+        out.append(",\"approver\":");
+        appendJsonString(out, w.waiver.approver);
+        out.append(",\"date\":");
+        appendJsonString(out, w.waiver.createdAt);
+        out.push_back('}');
     }
-    output << "],\"cdcCrossings\":[";
+    out.append("],\"cdcCrossings\":[");
     for (std::size_t i = 0; i < result.cdcCrossings.size(); ++i) {
-        if (i) output << ',';
+        if (i) out.push_back(',');
         const auto& c = result.cdcCrossings[i];
-        output << "{\"module\":"; jsonString(output, c.moduleName);
-        output << ",\"sourceClock\":"; jsonString(output, c.sourceClock);
-        output << ",\"destinationClock\":"; jsonString(output, c.destinationClock);
-        output << ",\"signal\":"; jsonString(output, c.signalName);
-        output << ",\"status\":"; jsonString(output, c.status);
-        output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(c.location.file));
-        output << ",\"line\":" << c.location.line << '}';
+        out.append("{\"module\":");
+        appendJsonString(out, c.moduleName);
+        out.append(",\"sourceClock\":");
+        appendJsonString(out, c.sourceClock);
+        out.append(",\"destinationClock\":");
+        appendJsonString(out, c.destinationClock);
+        out.append(",\"signal\":");
+        appendJsonString(out, c.signalName);
+        out.append(",\"status\":");
+        appendJsonString(out, c.status);
+        out.append(",\"file\":");
+        appendCachedFile(c.location.file);
+        out.append(",\"line\":");
+        appendInt(out, c.location.line);
+        out.push_back('}');
     }
-    output << "],\"fsmDiagrams\":[";
+    out.append("],\"fsmDiagrams\":[");
     for (std::size_t i = 0; i < result.fsmDiagrams.size(); ++i) {
-        if (i) output << ',';
+        if (i) out.push_back(',');
         const auto& f = result.fsmDiagrams[i];
-        output << "{\"module\":"; jsonString(output, f.moduleName);
-        output << ",\"stateSignal\":"; jsonString(output, f.stateSignal);
-        output << ",\"hasSafeAttribute\":" << (f.hasSafeAttribute ? "true" : "false");
-        output << ",\"states\":[";
+        out.append("{\"module\":");
+        appendJsonString(out, f.moduleName);
+        out.append(",\"stateSignal\":");
+        appendJsonString(out, f.stateSignal);
+        out.append(",\"hasSafeAttribute\":");
+        out.append(f.hasSafeAttribute ? "true" : "false");
+        out.append(",\"states\":[");
         for (std::size_t j = 0; j < f.states.size(); ++j) {
-            if (j) output << ',';
-            jsonString(output, f.states[j]);
+            if (j) out.push_back(',');
+            appendJsonString(out, f.states[j]);
         }
-        output << "],\"unreachableStates\":[";
+        out.append("],\"unreachableStates\":[");
         for (std::size_t j = 0; j < f.unreachableStates.size(); ++j) {
-            if (j) output << ',';
-            jsonString(output, f.unreachableStates[j]);
+            if (j) out.push_back(',');
+            appendJsonString(out, f.unreachableStates[j]);
         }
-        output << "],\"deadlockStates\":[";
+        out.append("],\"deadlockStates\":[");
         for (std::size_t j = 0; j < f.deadlockStates.size(); ++j) {
-            if (j) output << ',';
-            jsonString(output, f.deadlockStates[j]);
+            if (j) out.push_back(',');
+            appendJsonString(out, f.deadlockStates[j]);
         }
-        output << "],\"transitions\":[";
+        out.append("],\"transitions\":[");
         for (std::size_t j = 0; j < f.transitions.size(); ++j) {
-            if (j) output << ',';
-            output << "{\"from\":"; jsonString(output, f.transitions[j].fromState);
-            output << ",\"to\":"; jsonString(output, f.transitions[j].toState);
-            output << ",\"hammingDistance\":" << f.transitions[j].hammingDistance;
+            if (j) out.push_back(',');
+            out.append("{\"from\":");
+            appendJsonString(out, f.transitions[j].fromState);
+            out.append(",\"to\":");
+            appendJsonString(out, f.transitions[j].toState);
+            out.append(",\"hammingDistance\":");
+            appendInt(out, f.transitions[j].hammingDistance);
             if (!f.transitions[j].condition.empty()) {
-                output << ",\"condition\":"; jsonString(output, f.transitions[j].condition);
+                out.append(",\"condition\":");
+                appendJsonString(out, f.transitions[j].condition);
             }
-            output << '}';
+            out.push_back('}');
         }
-        output << "]}";
+        out.append("]}");
     }
     const auto qg = analysis::computeQualityGateSummary(result);
-    output << "],\"moduleMetrics\":[";
+    out.append("],\"moduleMetrics\":[");
     for (std::size_t i = 0; i < result.moduleMetrics.size(); ++i) {
-        if (i) output << ',';
+        if (i) out.push_back(',');
         const auto& m = result.moduleMetrics[i];
-        output << "{\"module\":"; jsonString(output, m.moduleName);
-        output << ",\"registers\":" << m.registerCount
-               << ",\"combAssignments\":" << m.combAssignCount
-               << ",\"clocks\":" << m.clockCount
-               << ",\"resets\":" << m.resetCount
-               << ",\"instances\":" << m.instanceCount
-               << ",\"fsms\":" << m.fsmCount
-               << ",\"cdcRisks\":" << m.cdcRiskCount
-               << ",\"maxBranchDepth\":" << m.maxBranchDepth << '}';
+        out.append("{\"module\":");
+        appendJsonString(out, m.moduleName);
+        out.append(",\"registers\":");
+        appendInt(out, m.registerCount);
+        out.append(",\"combAssignments\":");
+        appendInt(out, m.combAssignCount);
+        out.append(",\"clocks\":");
+        appendInt(out, m.clockCount);
+        out.append(",\"resets\":");
+        appendInt(out, m.resetCount);
+        out.append(",\"instances\":");
+        appendInt(out, m.instanceCount);
+        out.append(",\"fsms\":");
+        appendInt(out, m.fsmCount);
+        out.append(",\"cdcRisks\":");
+        appendInt(out, m.cdcRiskCount);
+        out.append(",\"maxBranchDepth\":");
+        appendInt(out, m.maxBranchDepth);
+        out.push_back('}');
     }
-    output << "],\"cacheStats\":{\"hits\":" << result.cacheHits
-           << ",\"misses\":" << result.cacheMisses
-           << "},\"qualityGate\":{\"grade\":\"";
-    output.put(qg.grade);
+    out.append("],\"cacheStats\":{\"hits\":");
+    appendInt(out, result.cacheHits);
+    out.append(",\"misses\":");
+    appendInt(out, result.cacheMisses);
+    out.append("},\"analysisCompleteness\":{\"status\":");
+    appendJsonString(out, analysis::completenessStatusName(result.completeness.status));
+    out.append(",\"complete\":");
+    out.append(result.completeness.complete ? "true" : "false");
+    out.append(",\"scope\":");
+    appendJsonString(out, result.completeness.scope);
+    out.append(",\"eligibleForProjectGate\":");
+    out.append(result.completeness.eligibleForProjectGate ? "true" : "false");
+    out.append(",\"requestedStages\":[");
+    for (std::size_t i = 0; i < result.completeness.requestedStages.size(); ++i) {
+        if (i) out.push_back(',');
+        appendJsonString(out, result.completeness.requestedStages[i]);
+    }
+    out.append("],\"incompleteStages\":[");
+    {
+        bool firstInc = true;
+        for (const auto& st : result.completeness.stages) {
+            if (st.state == analysis::StageCompletenessState::Partial ||
+                st.state == analysis::StageCompletenessState::Failed ||
+                st.state == analysis::StageCompletenessState::Cancelled) {
+                if (!firstInc) out.push_back(',');
+                firstInc = false;
+                appendJsonString(out, st.stage);
+            }
+        }
+    }
+    out.append("],\"stages\":[");
+    for (std::size_t i = 0; i < result.completeness.stages.size(); ++i) {
+        if (i) out.push_back(',');
+        const auto& st = result.completeness.stages[i];
+        out.append("{\"stage\":");
+        appendJsonString(out, st.stage);
+        out.append(",\"state\":");
+        appendJsonString(out, analysis::stageCompletenessStateName(st.state));
+        out.append(",\"evidenceSource\":");
+        appendJsonString(out, st.evidenceSource);
+        out.push_back('}');
+    }
+    out.append("],\"reasons\":[");
+    for (std::size_t i = 0; i < result.completeness.reasons.size(); ++i) {
+        if (i) out.push_back(',');
+        const auto& r = result.completeness.reasons[i];
+        out.append("{\"code\":");
+        appendJsonString(out, r.code);
+        out.append(",\"stage\":");
+        appendJsonString(out, r.stage);
+        out.append(",\"affectedScope\":");
+        appendJsonString(out, r.affectedScope);
+        out.append(",\"detail\":");
+        appendJsonString(out, r.detail);
+        out.push_back('}');
+    }
+    out.append("]},\"qualityGate\":{\"grade\":\"");
+    out.push_back(qg.grade);
     {
         std::ostringstream qnum;
         qnum << std::fixed << std::setprecision(2)
-             << "\",\"mandatoryPassRate\":" << qg.mandatoryPassRate
+             << "\",\"provisional\":" << (qg.provisional ? "true" : "false")
+             << ",\"eligibleForGate\":" << (qg.eligibleForGate ? "true" : "false")
+             << ",\"mandatoryPassRate\":" << qg.mandatoryPassRate
              << ",\"densityPerKloc\":" << qg.densityPerKloc
              << ",\"mandatoryViolations\":" << qg.mandatoryViolations
              << ",\"advisoryViolations\":" << qg.advisoryViolations << '}';
-        output << qnum.str();
+        out.append(qnum.str());
     }
     if (result.comparison) {
         const auto& cmp = *result.comparison;
-        output << ",\"comparison\":{\"baselineReport\":";
-        jsonString(output, core::pathToGenericUtf8(cmp.baselineReportPath));
-        output << ",\"addedCount\":" << cmp.added.size()
-               << ",\"fixedCount\":" << cmp.fixed.size()
-               << ",\"unchangedCount\":" << cmp.unchangedCount << ",\"added\":[";
-        for (std::size_t i = 0; i < cmp.added.size(); ++i) {
-            if (i) output << ',';
-            const auto& v = cmp.added[i];
-            output << "{\"ruleId\":"; jsonString(output, reportedRuleId(v.ruleId));
-            output << ",\"file\":"; jsonString(output, core::pathToGenericUtf8(v.file));
-            output << ",\"line\":" << v.line << ",\"message\":"; jsonString(output, v.message);
-            output << '}';
+        out.append(",\"comparison\":{\"baselineReport\":");
+        appendJsonString(out, core::pathToGenericUtf8(cmp.baselineReportPath));
+        out.append(",\"previousCompletenessStatus\":");
+        appendJsonString(out, cmp.previousCompletenessStatus);
+        if (!cmp.previousScope.empty()) {
+            out.append(",\"previousScope\":");
+            appendJsonString(out, cmp.previousScope);
         }
-        output << "]}";
+        out.append(",\"previousScopeNotComparable\":");
+        out.append(cmp.previousScopeNotComparable ? "true" : "false");
+        out.append(",\"previousNotGateEligible\":");
+        out.append(cmp.previousNotGateEligible ? "true" : "false");
+        out.append(",\"previousRuleScopeIncompatible\":");
+        out.append(cmp.previousRuleScopeIncompatible ? "true" : "false");
+        out.append(",\"identityAmbiguous\":");
+        out.append(cmp.identityAmbiguous ? "true" : "false");
+        out.append(",\"addedCount\":");
+        appendInt(out, cmp.added.size());
+        out.append(",\"fixedCount\":");
+        appendInt(out, cmp.fixed.size());
+        out.append(",\"unchangedCount\":");
+        appendInt(out, cmp.unchangedCount);
+        out.append(",\"added\":[");
+        for (std::size_t i = 0; i < cmp.added.size(); ++i) {
+            if (i) out.push_back(',');
+            const auto& v = cmp.added[i];
+            out.append("{\"ruleId\":");
+            appendJsonString(out, reportedRuleId(v.ruleId));
+            out.append(",\"file\":");
+            appendCachedFile(v.file);
+            out.append(",\"line\":");
+            appendInt(out, v.line);
+            out.append(",\"message\":");
+            appendJsonString(out, v.message);
+            out.push_back('}');
+        }
+        out.append("],\"fixed\":[");
+        for (std::size_t i = 0; i < cmp.fixed.size(); ++i) {
+            if (i) out.push_back(',');
+            const auto& fv = cmp.fixed[i];
+            out.append("{\"ruleId\":");
+            appendJsonString(out, fv.ruleId);
+            out.append(",\"file\":");
+            appendJsonString(out, fv.file);
+            out.append(",\"line\":");
+            appendInt(out, fv.line);
+            out.append(",\"message\":");
+            appendJsonString(out, fv.message);
+            out.push_back('}');
+        }
+        out.append("]}");
     }
-    output << ",\"errors\":[";
+    out.append(",\"errors\":[");
     for (std::size_t i = 0; i < result.errors.size(); ++i) {
-        if (i) output << ',';
-        jsonString(output, result.errors[i]);
+        if (i) out.push_back(',');
+        appendJsonString(out, result.errors[i]);
     }
-    output << "]}\n";
+    out.append("]}\n");
+    return out;
+}
+
+void writeJson(const analysis::AnalysisResult& result, std::ostream& output) {
+    const std::string payload = renderJson(result);
+    output.write(payload.data(), static_cast<std::streamsize>(payload.size()));
 }
 
 void writeSarif(const analysis::AnalysisResult& result, std::ostream& output) {
@@ -966,7 +1530,26 @@ void writeSarif(const analysis::AnalysisResult& result, std::ostream& output) {
         output << '}';
     }
     output << "],\"invocations\":[{\"executionSuccessful\":"
-           << (result.errors.empty() ? "true" : "false") << "}],\"properties\":{"
+           << (result.errors.empty() && result.completeness.complete ? "true" : "false")
+           << ",\"toolExecutionNotifications\":[";
+    for (std::size_t i = 0; i < result.completeness.reasons.size(); ++i) {
+        if (i) output << ',';
+        const auto& r = result.completeness.reasons[i];
+        output << "{\"descriptor\":{\"id\":"; jsonString(output, r.code);
+        output << "},\"level\":";
+        jsonString(output, result.completeness.status == analysis::CompletenessStatus::Failed ? "error" : "warning");
+        output << ",\"message\":{\"text\":";
+        jsonString(output, "[" + r.stage + "] " + r.affectedScope + ": " + r.detail);
+        output << "}}";
+    }
+    output << "],\"properties\":{\"analysisCompleteness\":{\"status\":";
+    jsonString(output, analysis::completenessStatusName(result.completeness.status));
+    output << ",\"complete\":" << (result.completeness.complete ? "true" : "false")
+           << ",\"scope\":";
+    jsonString(output, result.completeness.scope);
+    output << ",\"eligibleForProjectGate\":"
+           << (result.completeness.eligibleForProjectGate ? "true" : "false")
+           << "}}}],\"properties\":{"
            << "\"filesAnalyzed\":" << result.filesAnalyzed
            << ",\"lineStatistics\":{\"total\":" << result.lineStatistics.total.total
            << ",\"code\":" << result.lineStatistics.total.code
@@ -997,7 +1580,14 @@ void writeSarif(const analysis::AnalysisResult& result, std::ostream& output) {
         jsonString(output, analysis::severityName(result.severityOverrides[i].severity));
         output << '}';
     }
-    output << "]}}]}\n";
+    output << "],\"analysisCompleteness\":{\"status\":";
+    jsonString(output, analysis::completenessStatusName(result.completeness.status));
+    output << ",\"complete\":" << (result.completeness.complete ? "true" : "false")
+           << ",\"scope\":";
+    jsonString(output, result.completeness.scope);
+    output << ",\"eligibleForProjectGate\":"
+           << (result.completeness.eligibleForProjectGate ? "true" : "false")
+           << "}}}]}\n";
 }
 
 void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
@@ -1022,7 +1612,52 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
 :root{color-scheme:light dark;--bg:#f5f7fb;--panel:#fff;--text:#172033;--muted:#667085;--line:#d9dfeb;--error:#b42318;--warning:#b54708;--info:#175cd3}
 @media(prefers-color-scheme:dark){:root{--bg:#101521;--panel:#171e2d;--text:#ecf0f8;--muted:#a5afc2;--line:#303a4d;--error:#ff8a80;--warning:#ffc46b;--info:#84adff}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}.page{max-width:1440px;margin:auto;padding:32px}h1{margin:0 0 4px;font-size:28px}h2{margin:32px 0 12px;font-size:19px}.sub{color:var(--muted)}.cards{display:grid;grid-template-columns:repeat(6,minmax(120px,1fr));gap:12px;margin:24px 0}.card,.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px}.card{padding:15px}.card b{display:block;font-size:24px}.card span{color:var(--muted)}.panel{overflow:auto}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px;border-bottom:1px solid var(--line)}.toolbar input{flex:1;min-width:220px;padding:7px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--text);font:inherit}.toolbar button{padding:6px 12px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text);cursor:pointer;font:inherit}.toolbar button.active{border-color:var(--info);color:var(--info);font-weight:600}.detail{color:var(--muted);font-size:12px;margin-top:3px}table{width:100%;border-collapse:collapse}th,td{padding:10px 12px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}th{white-space:nowrap;color:var(--muted);font-size:12px;text-transform:uppercase}.sev{font-weight:700}.critical,.error{color:var(--error)}.warning{color:var(--warning)}.info,.suggestion{color:var(--info)}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.empty{padding:22px;color:var(--muted)}@media(max-width:800px){.page{padding:18px}.cards{grid-template-columns:repeat(2,1fr)}}
-</style></head><body><main class="page"><h1>FPGA HDL 静态分析报告</h1><div class="sub">静态分析、编码规则检查与设计层次报告</div><div class="cards">)";
+</style></head><body><main class="page"><h1>FPGA HDL 静态分析报告</h1><div class="sub">静态分析、编码规则检查与设计层次报告</div>)";
+    // M3-B05: Prominent first-screen completeness status banner & reasons
+    {
+        const auto& ac = result.completeness;
+        const auto qgBanner = analysis::computeQualityGateSummary(result);
+        const char* bg = "#ecfdf3";
+        const char* border = "#15803d";
+        const char* textCol = "#14532d";
+        const char* titleZh = "分析完整（可参与质量门禁）";
+        if (ac.status == analysis::CompletenessStatus::Complete && !qgBanner.eligibleForGate) {
+            bg = "#eff8ff"; border = "#175cd3"; textCol = "#1849a9";
+            titleZh = "范围执行完成（非全工程范围，不授予工程质量评级资格）";
+        } else if (ac.status == analysis::CompletenessStatus::Partial) {
+            bg = "#fffaeb"; border = "#b54708"; textCol = "#7a2e0e";
+            titleZh = "分析部分完成（暂定结果，不可作为放行门禁依据）";
+        } else if (ac.status == analysis::CompletenessStatus::Failed) {
+            bg = "#fef3f2"; border = "#b42318"; textCol = "#7a271a";
+            titleZh = "分析失败（结果不可信，禁止作为放行依据）";
+        } else if (ac.status == analysis::CompletenessStatus::Cancelled) {
+            bg = "#f2f4f7"; border = "#667085"; textCol = "#344054";
+            titleZh = "分析已取消（剩余产物非完整结果）";
+        }
+        output << "<div style=\"margin:16px 0;padding:12px 16px;border-radius:10px;border:1px solid "
+               << border << ";background:" << bg << ";color:" << textCol << "\">"
+               << "<div style=\"font-weight:700\">完整性状态：";
+        htmlText(output, titleZh);
+        output << "（status=" << analysis::completenessStatusName(ac.status)
+               << " · scope=";
+        htmlText(output, ac.scope);
+        output << " · eligibleForGate=" << (qgBanner.eligibleForGate ? "true" : "false") << "）</div>";
+        if (!ac.reasons.empty()) {
+            output << "<ul style=\"margin:6px 0 0 18px;padding:0\">";
+            for (const auto& r : ac.reasons) {
+                output << "<li><code>";
+                htmlText(output, r.stage + "/" + r.code);
+                output << "</code>（";
+                htmlText(output, r.affectedScope);
+                output << "）：";
+                htmlText(output, r.detail);
+                output << "</li>";
+            }
+            output << "</ul>";
+        }
+        output << "</div>";
+    }
+    output << "<div class=\"cards\">";
     const auto card = [&](std::string_view label, std::size_t value) {
         output << "<div class=\"card\"><b>" << value << "</b><span>";
         htmlText(output, label);
@@ -1053,7 +1688,8 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
     // Quality Gate SVG Dashboard + Top Rule Distribution Bar Chart (100% offline pure SVG)
     {
         const auto qg = analysis::computeQualityGateSummary(result);
-        const char* gradeColor = (qg.grade == 'A') ? "#15803d" : (qg.grade == 'B') ? "#175cd3"
+        const char* gradeColor = (qg.provisional || !qg.eligibleForGate) ? "#b54708"
+                               : (qg.grade == 'A') ? "#15803d" : (qg.grade == 'B') ? "#175cd3"
                                : (qg.grade == 'C') ? "#b54708" : "#b42318";
         constexpr double kCircumference = 2.0 * 3.14159265358979323846 * 40.0;
         const double dash = kCircumference * std::clamp(qg.mandatoryPassRate, 0.0, 100.0) / 100.0;
@@ -1074,8 +1710,12 @@ void writeHtml(const analysis::AnalysisResult& result, std::ostream& output) {
                << gradeColor << "\">" << qg.grade << "</text>"
                << "<text x=\"52\" y=\"67\" text-anchor=\"middle\" font-size=\"11\" fill=\"var(--muted)\">"
                << rateBuf.str() << "</text></svg>"
-               << "<div><div style=\"font-size:16px;font-weight:700\">综合质量评级：" << qg.grade << " 级</div>"
+               << "<div><div style=\"font-size:16px;font-weight:700\">综合质量评级：" << qg.grade << " 级"
+               << (qg.provisional ? "（暂定 · 非完整）" : (!qg.eligibleForGate ? "（非全工程门禁范围）" : ""))
+               << "</div>"
                << "<div class=\"sub\" style=\"margin-top:4px\">强制条款通过率：" << rateBuf.str() << "</div>"
+               << "<div class=\"sub\">门禁资格：" << (qg.eligibleForGate ? "具备" : "不具备")
+               << " · 暂定标记：" << (qg.provisional ? "是" : "否") << "</div>"
                << "<div class=\"sub\">强制项违规：" << qg.mandatoryViolations
                << " · 建议项违规：" << qg.advisoryViolations << "</div>"
                << "<div class=\"sub\">代码缺陷密度：" << densBuf.str() << "</div></div></div>";

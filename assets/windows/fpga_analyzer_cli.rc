@@ -1,10 +1,10 @@
 #include <winver.h>
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 3,2,0,0
- PRODUCTVERSION 3,2,0,0
+ FILEVERSION 3,3,0,1
+ PRODUCTVERSION 3,3,0,1
  FILEFLAGSMASK 0x3fL
- FILEFLAGS 0x0L
+ FILEFLAGS 0x2L
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
  FILESUBTYPE 0x0L
@@ -14,12 +14,12 @@ BEGIN
         BLOCK "080404B0"
         BEGIN
             VALUE "CompanyName",      "FPGA HDL Static Analyzer Project"
-            VALUE "FileDescription",  "FPGA HDL Static Analyzer V3 CLI"
-            VALUE "FileVersion",      "3.2.0.0"
+            VALUE "FileDescription",  "FPGA HDL Static Analyzer V3 CLI (Release Candidate)"
+            VALUE "FileVersion",      "3.3.0.1"
             VALUE "InternalName",     "fpga_analyzer_cli"
             VALUE "OriginalFilename", "fpga_analyzer_cli.exe"
             VALUE "ProductName",      "FPGA HDL Static Analyzer"
-            VALUE "ProductVersion",   "3.2.0"
+            VALUE "ProductVersion",   "3.3.0-rc.1"
         END
     END
     BLOCK "VarFileInfo"

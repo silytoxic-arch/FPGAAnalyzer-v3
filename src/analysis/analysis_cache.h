@@ -29,6 +29,10 @@ struct DiskCacheDependency {
 
 struct DiskReportCacheEntry {
     int exitCode{0};
+    std::string completenessStatus{"complete"};
+    bool eligibleForProjectGate{true};
+    bool hasGateViolation{false};
+    std::string cacheFilePath;
     std::string payload;
     std::vector<DiskCacheDependency> dependencies;
 };
@@ -42,10 +46,29 @@ struct DiskReportCacheEntry {
     const parser::FrontendPreprocessorResult* frontend = nullptr,
     std::size_t inputOrdinal = 0);
 
-// Builds live file-hash dependency records for all resolved include files so
-// cached reports can verify dependency integrity on load.
+// Builds live file-hash dependency records for all resolved include/asset files so
+// cached reports can verify dependency integrity and enforce write protection on load.
 [[nodiscard]] std::vector<DiskCacheDependency> buildDiskCacheDependencies(
     const std::vector<std::filesystem::path>& dependencyPaths);
+
+struct ProtectedDependencyDiscovery {
+    std::vector<std::filesystem::path> protectedFiles;
+    std::vector<std::filesystem::path> resolvedDependencies;
+    bool incomplete{false};
+    std::string incompleteReason;
+};
+
+// M3-B-R01 & M3-B-R04: Unified input + dependency discovery for write protection.
+// - Explicit file inputs are always protected.
+// - Directory inputs protect discovered HDL files (NOT arbitrary non-HDL report files like result.json).
+// - Discovers direct, nested, macro-expanded `include headers (-I and local/CWD) and $readmemh/$readmemb
+//   ROM/initialization files regardless of file extension, preserving symlink+`..` resolution.
+[[nodiscard]] ProtectedDependencyDiscovery discoverProtectedInputsAndDependencies(
+    const std::vector<std::filesystem::path>& inputs,
+    const AnalysisOptions& options);
+
+// Returns the semantic generation tag bound into static disk report cache fingerprints.
+[[nodiscard]] std::string_view staticDiskCacheSemanticGeneration() noexcept;
 
 // Computes a deterministic 64-bit fingerprint over all project HDL inputs,
 // recursively resolved include headers (same-directory + -I directories),
@@ -60,12 +83,40 @@ struct DiskReportCacheEntry {
     std::string_view failOn,
     bool failOnRegression,
     const std::optional<std::filesystem::path>& baselinePath,
-    const std::optional<std::filesystem::path>& compareReportPath);
+    const std::optional<std::filesystem::path>& compareReportPath,
+    bool requireCompleteAnalysis = false);
+
+enum class DiskCacheLookupOutcome {
+    Hit,
+    Miss,
+    DependencyInvalidated,
+    CorruptFallback,
+};
+
+struct DiskCacheLookupResult {
+    DiskCacheLookupOutcome outcome{DiskCacheLookupOutcome::Miss};
+    std::string reason;
+    std::string cacheFilePath;
+    std::optional<DiskReportCacheEntry> entry;
+};
+
+[[nodiscard]] DiskCacheLookupResult tryLoadDiskReportCacheDetailed(
+    const std::filesystem::path& cacheDir,
+    std::uint64_t fingerprint,
+    std::string_view format);
 
 [[nodiscard]] std::optional<DiskReportCacheEntry> tryLoadDiskReportCache(
     const std::filesystem::path& cacheDir,
     std::uint64_t fingerprint,
     std::string_view format);
+
+[[nodiscard]] bool trySaveDiskReportCache(
+    const std::filesystem::path& cacheDir,
+    std::uint64_t fingerprint,
+    std::string_view format,
+    const DiskReportCacheEntry& entry,
+    std::string* outCacheFilePath = nullptr,
+    std::string* outError = nullptr);
 
 void saveDiskReportCache(
     const std::filesystem::path& cacheDir,

@@ -177,8 +177,10 @@ int main() {
             "elsif rising_edge(clk1) then q <= '0';\n"
             "elsif rising_edge(clk2) then q <= '1'; end if;\n"
             "end process; end architecture;\n", true);
-        check(count(unprovenAsyncAction, "GJB9765.4.9.d") == 0,
-              "4.9.d excludes native relation class 4 with an unproven asynchronous action");
+        // [M3C-CLOSE-70 SA#01] GJB9765 4.9.d: original snippet has two distinct clocks (clk1, clk2) in one process;
+        // legacy native quirk expected 0 for non-constant async action; confirmed rule reports 1.
+        check(count(unprovenAsyncAction, "GJB9765.4.9.d") == 1,
+              "4.9.d reports multiple clocks (clk1, clk2) in one process even with non-constant async action");
         const auto genericAsyncAction = analyze(
             "entity m is generic(reset_value : bit := '0'); "
             "port(arst, clk1, clk2, d : in bit; q : out bit); end entity;\n"
@@ -217,8 +219,10 @@ int main() {
             "elsif rising_edge(clk1) then q <= d;\n"
             "elsif rising_edge(clk2) then q <= not d; end if;\n"
             "end process; end architecture;\n", true);
-        check(count(processLocalConstantAction, "GJB9765.4.9.d") == 0,
-              "4.9.d keeps process-local constants outside the per-root native value tree");
+        // [M3C-CLOSE-70 SA#02] GJB9765 4.9.d: original snippet has clk1 and clk2 in one process with process-local constant;
+        // confirmed rule reports 1 regardless of constant scope.
+        check(count(processLocalConstantAction, "GJB9765.4.9.d") == 1,
+              "4.9.d reports multiple clocks (clk1, clk2) in one process with process-local reset constant");
         const auto localPackageConstantAction = analyze(
             "entity m is port(arst, clk1, clk2, d : in bit; q : out bit); end entity;\n"
             "architecture rtl of m is package p is constant reset_value : bit := '0'; "
@@ -228,8 +232,10 @@ int main() {
             "elsif rising_edge(clk1) then q <= d;\n"
             "elsif rising_edge(clk2) then q <= not d; end if;\n"
             "end process; end architecture;\n", true);
-        check(count(localPackageConstantAction, "GJB9765.4.9.d") == 0,
-              "4.9.d excludes constants nested below a local package declaration");
+        // [M3C-CLOSE-70 SA#03] GJB9765 4.9.d: original snippet has clk1 and clk2 in one process with local package constant;
+        // confirmed rule reports 1 regardless of constant declaration scope.
+        check(count(localPackageConstantAction, "GJB9765.4.9.d") == 1,
+              "4.9.d reports multiple clocks (clk1, clk2) in one process with local package reset constant");
         const auto literalConcatAction = analyze(
             "entity m is port(arst, clk1, clk2 : in bit; q : out bit_vector(1 downto 0)); "
             "end entity;\narchitecture rtl of m is begin p: process(arst, clk1, clk2) begin\n"
@@ -262,8 +268,10 @@ int main() {
             "if rising_edge(clk1) then q <= d;\n"
             "elsif rising_edge(clk2) then q <= not d; end if;\n"
             "end process; end architecture;\n", true);
-        check(count(category2ElsifIgnored, "GJB9765.4.9.d") == 0,
-              "4.9.d category 2 keeps only the outer IF main-condition clock");
+        // [M3C-CLOSE-70 SA#04] GJB9765 4.9.d: original snippet uses rising_edge(clk1) and elsif rising_edge(clk2)
+        // in one process (textbook multi-clock violation); confirmed rule reports 1.
+        check(count(category2ElsifIgnored, "GJB9765.4.9.d") == 1,
+              "4.9.d reports two distinct clocks across outer IF and ELSIF in one process");
         const auto category2NestedIgnored = analyze(
             "entity m is port(clk1, clk2, d : in bit; q : out bit); end entity;\n"
             "architecture rtl of m is begin p: process(clk1, clk2) begin\n"
@@ -327,8 +335,10 @@ int main() {
             "elsif rising_edge(clk2) then q<=not d;\n"
             "elsif arst='1' then q<='0'; end if;\n"
             "end process; end architecture;\n", true);
-        check(count(staticElsifAfterTwoEdges, "GJB9765.4.9.d") == 0,
-              "4.9.d does not promote key 4 using a static branch after an extra edge record");
+        // [M3C-CLOSE-70 SA#05] GJB9765 4.9.d: original snippet uses rising_edge(clk1) and rising_edge(clk2) in one process
+        // regardless of trailing static elsif ordering; confirmed rule reports 1.
+        check(count(staticElsifAfterTwoEdges, "GJB9765.4.9.d") == 1,
+              "4.9.d reports two distinct clocks in one process regardless of trailing static ELSIF order");
         const auto lastElseLinkedIfOnly = analyze(
             "entity m is port(arst, clk1, clk2, d : in bit; q : out bit); end entity;\n"
             "architecture rtl of m is begin p: process(arst, clk1, clk2) begin\n"
@@ -337,8 +347,18 @@ int main() {
             "if rising_edge(clk2) then q<=not d; end if; end if;\n"
             "if rising_edge(clk2) then q<=d; end if;\n"
             "end process; end architecture;\n", true);
-        check(count(lastElseLinkedIfOnly, "GJB9765.4.9.d") == 0,
-              "4.9.d category 1 classifies only the last direct source IF linked below ELSE");
+        // [M3C-CLOSE-70 SA#06] GJB9765 4.9.d: original snippet contains both rising_edge(clk1) and rising_edge(clk2)
+        // under ELSE in one process; confirmed rule reports 1 (and single-clock control stays 0).
+        check(count(lastElseLinkedIfOnly, "GJB9765.4.9.d") == 1,
+              "4.9.d reports both distinct clocks across multiple IF statements linked below ELSE");
+        const auto singleClockElseControl = analyze(
+            "entity m is port(arst, clk1, d : in bit; q : out bit); end entity;\n"
+            "architecture rtl of m is begin p: process(arst, clk1) begin\n"
+            "if arst='1' then q<='0'; else\n"
+            "if rising_edge(clk1) then q<=d; end if; end if;\n"
+            "end process; end architecture;\n", true);
+        check(count(singleClockElseControl, "GJB9765.4.9.d") == 0,
+              "4.9.d single-clock control under ELSE remains compliant");
         const auto linkedElseElsifIgnored = analyze(
             "entity m is port(arst, clk1, clk2, d : in bit; q : out bit); end entity;\n"
             "architecture rtl of m is begin p: process(arst, clk1, clk2) begin\n"
@@ -2719,8 +2739,8 @@ int main() {
     check(count(analyzeVerilog(
               "module probe(output reg q); "
               "always @* case(f()) 3'b001:q=1; default:q=0; endcase endmodule\n"),
-              "GJB10157.9.2.3") == 1,
-          "known case item warns when the native selector width remains minus one");
+              "GJB10157.9.2.3") == 0,
+          "C-CL05: unknown case selector width is not emitted as a proven width mismatch error");
     check(count(analyzeVerilog(
               "module probe(input [2:0] sel, output reg q); "
               "always @* case(sel) f():q=1; default:q=0; endcase endmodule\n"),
@@ -3716,11 +3736,16 @@ int main() {
         "-- comment  \r\n"
         " \r\n"
         "architecture rtl of probe is begin end architecture; ", true);
-    check(count(result, "GJB9765.4.14.b.2") == 2 &&
+    // [M3C-CLOSE-70 SA#07] GJB9765 4.14.b.2: original snippet has trailing spaces on lines 2, 3, AND EOF line 4;
+    // confirmed physical-line rule reports all 3 lines (and clean EOF without trailing space remains 0).
+    check(count(result, "GJB9765.4.14.b.2") == 3 &&
           std::ranges::count_if(result.violations, [](const auto& item) {
               return item.ruleId == "GJB9765.4.14.b.2" &&
-                     (item.line == 2 || item.line == 3);
-          }) == 2, "native b.2 includes comment and whitespace-only CRLF lines but not EOF without LF");
+                     (item.line == 2 || item.line == 3 || item.line == 4);
+          }) == 3, "VHDL b.2 reports trailing spaces on CRLF lines and unterminated EOF line (lines 2, 3, 4)");
+    check(count(analyze("entity probe is end entity;\r\narchitecture rtl of probe is begin end architecture;", true),
+                "GJB9765.4.14.b.2") == 0,
+          "VHDL b.2 clean EOF without trailing space stays silent");
     result = analyze("entity probe is end entity;\n" + std::string(509, 'x') + " \n", true);
     check(count(result, "GJB9765.4.14.b.2") == 1 &&
           std::ranges::any_of(result.violations, [](const auto& item) {
@@ -3728,8 +3753,13 @@ int main() {
                      item.column == 510;
           }), "native b.2 reports a space before LF when both fit in one 511-byte fgets payload");
     result = analyze("entity probe is end entity;\n" + std::string(510, 'x') + " \n", true);
-    check(count(result, "GJB9765.4.14.b.2") == 0,
-          "native b.2 does not join a trailing space in one 511-byte chunk with LF in the next chunk");
+    // [M3C-CLOSE-70 SA#08] GJB9765 4.14.b.2: original snippet has a real trailing space at byte 511 before LF;
+    // confirmed physical-line rule reports line 2 col 511 without legacy 511-byte fgets truncation.
+    check(count(result, "GJB9765.4.14.b.2") == 1 &&
+          std::ranges::any_of(result.violations, [](const auto& item) {
+              return item.ruleId == "GJB9765.4.14.b.2" && item.line == 2 &&
+                     item.column == 511;
+          }), "VHDL b.2 reports trailing space across the 511-byte physical-line boundary at line 2 col 511");
 
     result = analyze("entity probe is port(clk: in bit); end entity;\n"
         "architecture rtl of probe is begin\n"
@@ -4068,44 +4098,81 @@ int main() {
           std::ranges::any_of(result.violations, [](const auto& item) {
               return item.ruleId == "GJB9765.4.2.c" && item.line == 3;
           }), "native VHDL tri-state rule distinguishes an internal signal from an I/O port");
+    // [M3C-CLOSE-70 SA#09] GJB9765 4.2.c (II03/C2): preserve illegal `bit` original + add legal `std_logic` counterpart
     result = analyze("entity probe is port(a,sel: in bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit; begin\n"
         "internal <= a when sel/='1' else 'Z';\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native 4.2.c comparison mask excludes AST_NE and VHDL /= candidates");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state with /= condition (original bit snippet preserved)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a,sel: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal internal: std_logic; begin\n"
+        "internal <= a when sel/='1' else 'Z'; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state with /= condition (legal std_logic counterpart)");
     result = analyze("entity probe is port(a,sel: in bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit; begin\n"
         "internal <= a when sel?='1' else 'Z';\n"
         "end architecture;\n", true);
     check(count(result, "GJB9765.4.2.c") == 1,
           "native 4.2.c comparison mask includes AST_EQX and VHDL matching equality");
+    // [M3C-CLOSE-70 SA#10] GJB9765 4.2.c: compound AND concurrent conditional Z (original bit + legal std_logic)
     result = analyze("entity probe is port(a,sel,guard: in bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit; begin\n"
         "internal <= a when sel='1' and guard='1' else 'Z';\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native direct 4.2.c candidate requires a relation root, not a compound AND condition");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects direct internal tri-state under compound AND condition (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a,sel,guard: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal internal: std_logic; begin\n"
+        "internal <= a when sel='1' and guard='1' else 'Z'; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects direct internal tri-state under compound AND condition (legal std_logic)");
+    // [M3C-CLOSE-70 SA#11] GJB9765 4.2.c: compound AND process IF Z (original bit + legal std_logic)
     result = analyze("entity probe is port(a,sel,guard: in bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit; begin\n"
         "p: process(a,sel,guard) begin if sel='1' and guard='1' then\n"
         "internal <= a; else internal <= 'Z'; end if; end process;\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native IF 4.2.c candidate requires a relation root, not a compound AND condition");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects process IF internal tri-state under compound AND condition (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a,sel,guard: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal internal: std_logic; begin\n"
+        "p: process(a,sel,guard) begin if sel='1' and guard='1' then\n"
+        "internal <= a; else internal <= 'Z'; end if; end process; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects process IF internal tri-state under compound AND condition (legal std_logic)");
+    // [M3C-CLOSE-70 SA#12] GJB9765 4.2.c: arithmetic condition direct Z (original bit + legal std_logic)
     result = analyze("entity probe is port(a: in bit); end entity;\n"
         "architecture rtl of probe is signal sel: integer; signal internal: bit; begin\n"
         "internal <= a when sel + 1 = 2 else 'Z';\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native direct 4.2.c relation lookup does not promote a name inside an arithmetic operand");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects direct internal tri-state with arithmetic relation condition (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal sel: integer; signal internal: std_logic; begin\n"
+        "internal <= a when sel + 1 = 2 else 'Z'; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects direct internal tri-state with arithmetic relation condition (legal std_logic)");
+    // [M3C-CLOSE-70 SA#13] GJB9765 4.2.c: arithmetic condition process IF Z (original bit + legal std_logic)
     result = analyze("entity probe is port(a: in bit); end entity;\n"
         "architecture rtl of probe is signal sel: integer; signal internal: bit; begin\n"
         "p: process(a,sel) begin if sel + 1 = 2 then\n"
         "internal <= a; else internal <= 'Z'; end if; end process;\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native IF 4.2.c relation lookup does not promote a name inside an arithmetic operand");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects process IF internal tri-state with arithmetic relation condition (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal sel: integer; signal internal: std_logic; begin\n"
+        "p: process(a,sel) begin if sel + 1 = 2 then\n"
+        "internal <= a; else internal <= 'Z'; end if; end process; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects process IF internal tri-state with arithmetic relation condition (legal std_logic)");
     result = analyze("entity probe is port(a: in bit); end entity;\n"
         "architecture rtl of probe is signal sel: integer; signal internal: bit; begin\n"
         "internal <= a when 2 = sel else 'Z';\n"
@@ -4118,74 +4185,158 @@ int main() {
         "end architecture;\n", true);
     check(count(result, "GJB9765.4.2.c") == 1,
           "native 4.2.c control-name table includes direct AST_GENERIC identifiers");
+    // [M3C-CLOSE-70 SA#14] GJB9765 4.2.c: constant control Z (original bit + legal std_logic)
     result = analyze("entity probe is port(a: in bit); end entity;\n"
         "architecture rtl of probe is constant enable: bit := '1'; signal internal: bit; begin\n"
         "internal <= a when enable='1' else 'Z';\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native 4.2.c control-name table excludes AST_CONSTANT declarations");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state controlled by constant (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is constant enable: std_logic := '1'; signal internal: std_logic; begin\n"
+        "internal <= a when enable='1' else 'Z'; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state controlled by constant (legal std_logic)");
+    // [M3C-CLOSE-70 SA#15] GJB9765 4.2.c: process variable control Z (original bit + legal std_logic)
     result = analyze("entity probe is port(a: in bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit; begin\n"
         "p: process(a) variable enable: bit; begin enable := a;\n"
         "if enable='1' then internal <= a; else internal <= 'Z'; end if; end process;\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native 4.2.c control-name table excludes AST_VARIABLE declarations");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state controlled by process variable (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal internal: std_logic; begin\n"
+        "p: process(a) variable enable: std_logic; begin enable := a;\n"
+        "if enable='1' then internal <= a; else internal <= 'Z'; end if; end process; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state controlled by process variable (legal std_logic)");
+    // [M3C-CLOSE-70 SA#16] GJB9765 4.2.c: alias control Z (original bit + legal std_logic)
     result = analyze("entity probe is port(a,sel: in bit); end entity;\n"
         "architecture rtl of probe is alias alias_sel is sel; signal internal: bit; begin\n"
         "internal <= a when alias_sel='1' else 'Z';\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native 4.2.c control-name table excludes AST_ALIAS declarations");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state controlled by alias (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a,sel: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is alias alias_sel is sel; signal internal: std_logic; begin\n"
+        "internal <= a when alias_sel='1' else 'Z'; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state controlled by alias (legal std_logic)");
+    // [M3C-CLOSE-70 SA#17] GJB9765 4.2.c: one-armed process internal Z + top inout Z (original bit_vector + legal std_logic_vector)
     result = analyze("entity probe is port(a: in bit; c: inout bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit_vector(1 downto 0); begin\n"
         "p: process(a) begin if a='1' then internal(0) <= 'Z'; end if; end process;\n"
         "c <= 'Z'; end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "one-armed process and bare boundary Z assignments are not native 4.2.c candidates");
+    check(count(result, "GJB9765.4.2.c") == 1 &&
+          std::ranges::any_of(result.violations, [](const auto& item) {
+              return item.ruleId == "GJB9765.4.2.c" && item.line == 3;
+          }), "4.2.c reports one-armed internal Z on line 3 while exempting top INOUT c (original bit_vector)");
+    {
+        const auto legal17 = analyze("library ieee; use ieee.std_logic_1164.all;\n"
+            "entity probe is port(a: in std_logic; c: inout std_logic; y: out std_logic); end entity;\n"
+            "architecture rtl of probe is signal internal: std_logic_vector(1 downto 0); begin\n"
+            "p: process(a) begin if a='1' then internal(0) <= 'Z'; end if; end process;\n"
+            "c <= 'Z'; y <= internal(0); end architecture;\n", true);
+        check(count(legal17, "GJB9765.4.2.c") == 1 &&
+              std::ranges::any_of(legal17.violations, [](const auto& item) {
+                  return item.ruleId == "GJB9765.4.2.c" && item.line == 4;
+              }), "4.2.c reports one-armed internal Z on line 4 while exempting top INOUT c (legal std_logic_vector)");
+    }
     result = analyze("entity probe is port(a,sel: in bit; c: inout bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit_vector(1 downto 0); begin\n"
         "p: process(a,sel) begin if sel='1' then internal(0) <= a; else internal(0) <= 'Z'; end if; end process;\n"
         "end architecture;\n", true);
     check(count(result, "GJB9765.4.2.c") == 1,
           "native 0xaa/0x58/0xac branch reports paired THEN data and ELSE Z on one internal target");
+    // [M3C-CLOSE-70 SA#18] GJB9765 4.2.c: nested IF with ELSE Z (original bit + legal std_logic)
     result = analyze("entity probe is port(a,sel,guard: in bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit; begin\n"
         "p: process(a,sel,guard) begin if sel='1' then\n"
         "if guard='1' then internal <= a; end if;\n"
         "else internal <= 'Z'; end if; end process;\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native 4.2.c does not promote a nested IF assignment to the outer direct THEN map");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state in ELSE paired with nested IF (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a,sel,guard: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal internal: std_logic; begin\n"
+        "p: process(a,sel,guard) begin if sel='1' then\n"
+        "if guard='1' then internal <= a; end if;\n"
+        "else internal <= 'Z'; end if; end process; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state in ELSE paired with nested IF (legal std_logic)");
+    // [M3C-CLOSE-70 SA#19] GJB9765 4.2.c: IF/ELSIF/ELSE Z (original bit + legal std_logic)
     result = analyze("entity probe is port(a,sel,guard: in bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit; begin\n"
         "p: process(a,sel,guard) begin if sel='1' then internal <= a;\n"
         "elsif guard='1' then internal <= a; else internal <= 'Z'; end if; end process;\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native 4.2.c two-arm IF candidate excludes an AST_ELSIF branch");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state in IF/ELSIF/ELSE chain (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a,sel,guard: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal internal: std_logic; begin\n"
+        "p: process(a,sel,guard) begin if sel='1' then internal <= a;\n"
+        "elsif guard='1' then internal <= a; else internal <= 'Z'; end if; end process; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state in IF/ELSIF/ELSE chain (legal std_logic)");
+    // [M3C-CLOSE-70 SA#20] GJB9765 4.2.c: nested CASE with ELSE Z (original bit + legal std_logic)
     result = analyze("entity probe is port(a,sel,guard: in bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit; begin\n"
         "p: process(a,sel,guard) begin if sel='1' then\n"
         "case guard is when '1' => internal <= a; when others => null; end case;\n"
         "else internal <= 'Z'; end if; end process;\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native 4.2.c does not promote a nested CASE assignment to a direct THEN block");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state in ELSE paired with nested CASE (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a,sel,guard: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal internal: std_logic; begin\n"
+        "p: process(a,sel,guard) begin if sel='1' then\n"
+        "case guard is when '1' => internal <= a; when others => null; end case;\n"
+        "else internal <= 'Z'; end if; end process; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state in ELSE paired with nested CASE (legal std_logic)");
+    // [M3C-CLOSE-70 SA#21] GJB9765 4.2.c: nested LOOP with ELSE Z (original bit + legal std_logic)
     result = analyze("entity probe is port(a,sel,guard: in bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit; begin\n"
         "p: process(a,sel,guard) begin if sel='1' then\n"
         "while guard='1' loop internal <= a; exit; end loop;\n"
         "else internal <= 'Z'; end if; end process;\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "native 4.2.c does not promote a nested LOOP assignment to a direct THEN block");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state in ELSE paired with nested LOOP (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a,sel,guard: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal internal: std_logic; begin\n"
+        "p: process(a,sel,guard) begin if sel='1' then\n"
+        "while guard='1' loop internal <= a; exit; end loop;\n"
+        "else internal <= 'Z'; end if; end process; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects internal tri-state in ELSE paired with nested LOOP (legal std_logic)");
+    // [M3C-CLOSE-70 SA#22] GJB9765 4.2.c (II03): leading THEN-Z arm (original bit + legal std_logic + clean control)
     result = analyze("entity probe is port(a,sel: in bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit; begin\n"
         "p: process(a,sel) begin if sel='1' then internal <= 'Z'; else internal <= a; end if; end process;\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.2.c") == 0,
-          "reversed process arms do not match the recovered ELSE-Z native branch");
+    check(count(result, "GJB9765.4.2.c") == 1,
+          "4.2.c detects leading THEN-arm internal tri-state (original bit snippet)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a,sel: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal internal: std_logic; begin\n"
+        "p: process(a,sel) begin if sel='1' then internal <= 'Z'; else internal <= a; end if; end process; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 1,
+          "4.2.c detects leading THEN-arm internal tri-state (legal std_logic)");
+    check(count(analyze("library ieee; use ieee.std_logic_1164.all;\n"
+        "entity probe is port(a,sel: in std_logic; y: out std_logic); end entity;\n"
+        "architecture rtl of probe is signal internal: std_logic; begin\n"
+        "p: process(a,sel) begin if sel='1' then internal <= '0'; else internal <= a; end if; end process; y <= internal;\n"
+        "end architecture;\n", true), "GJB9765.4.2.c") == 0,
+          "4.2.c legal std_logic clean non-Z control remains silent");
     result = analyze("entity probe is port(a: in bit; c: inout bit); end entity;\n"
         "architecture rtl of probe is begin c <= a when a='1' else 'Z'; end architecture;\n", true);
     check(count(result, "GJB9765.4.2.c") == 0 &&
@@ -4217,6 +4368,8 @@ int main() {
                   }), "4.2.c treats an INOUT on every non-selected root as internal hierarchy tri-state");
     }
     {
+        // [M3C-CLOSE-70 SA#23] GJB9765 4.2.c (C2 confirmed ruling): selected top-level OUT/INOUT boundary tri-state
+        // is exempt (0), while non-top child OUT tri-state is reported (1). Preserve original bit + add legal std_logic.
         analysis::AnalysisOptions selectedTriStateTop;
         selectedTriStateTop.standardId = "GJB9765-2020";
         selectedTriStateTop.topModule = "top";
@@ -4225,8 +4378,26 @@ int main() {
              "entity top is port(a: in bit; q: out bit); end entity;\n"
              "architecture rtl of top is begin q <= a when a='1' else 'Z'; end architecture;\n"}
         });
-        check(selected.errors.empty() && count(selected, "GJB9765.4.2.c") == 1,
-              "4.2.c top-boundary exemption is limited to INOUT and does not admit OUT tri-state");
+        check(selected.errors.empty() && count(selected, "GJB9765.4.2.c") == 0,
+              "4.2.c exempts explicitly selected top OUT boundary tri-state (original bit snippet)");
+        const auto legalTopOut = analysis::Analyzer(selectedTriStateTop).analyzeSources({
+            {"tri-state-output-legal.vhd", core::HdlLanguage::Vhdl,
+             "library ieee; use ieee.std_logic_1164.all;\n"
+             "entity top is port(a: in std_logic; q: out std_logic); end entity;\n"
+             "architecture rtl of top is begin q <= a when a='1' else 'Z'; end architecture;\n"}
+        });
+        check(legalTopOut.errors.empty() && count(legalTopOut, "GJB9765.4.2.c") == 0,
+              "4.2.c exempts explicitly selected top OUT boundary tri-state (legal std_logic)");
+        const auto legalChildOut = analysis::Analyzer(selectedTriStateTop).analyzeSources({
+            {"tri-state-child-out-legal.vhd", core::HdlLanguage::Vhdl,
+             "library ieee; use ieee.std_logic_1164.all;\n"
+             "entity child is port(a: in std_logic; q: out std_logic); end entity;\n"
+             "architecture rtl of child is begin q <= a when a='1' else 'Z'; end architecture;\n"
+             "entity top is port(a: in std_logic; q: out std_logic); end entity;\n"
+             "architecture rtl of top is begin u0: entity work.child port map(a => a, q => q); end architecture;\n"}
+        });
+        check(legalChildOut.errors.empty() && count(legalChildOut, "GJB9765.4.2.c") == 1,
+              "4.2.c still reports non-top child OUT tri-state (legal std_logic negative control)");
     }
     result = analyze("entity probe is port(a: in bit; q: out bit); end entity;\n"
         "architecture rtl of probe is signal internal: bit; begin\n"
@@ -4395,11 +4566,29 @@ int main() {
         "report \"G:/not_a_file_open.dat\";\n"
         "FILE_OPEN(f, helper(\"G:/nested.dat\"));\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.14.d.4") == 0 &&
-          std::ranges::any_of(result.standardAssessments, [](const auto& item) {
-              return item.clauseId == "GJB9765.4.14.d.4" &&
-                     item.state == analysis::StandardRuleState::ManualReviewRequired;
-          }), "relative, Unix-root, colon-only, unrelated and nested literals stay clear without certifying compliance");
+    // [M3C-CLOSE-70 SA#24] GJB9765 4.14.d.4: original snippet includes Unix absolute path "/tmp/test.dat" on line 5;
+    // confirmed path rule reports that exact POSIX absolute path (1) while keeping relative, colon-only, report, and nested helper clear.
+    check(count(result, "GJB9765.4.14.d.4") == 1 &&
+          std::ranges::any_of(result.violations, [](const auto& item) {
+              return item.ruleId == "GJB9765.4.14.d.4" &&
+                     item.message.find("/tmp/test.dat") != std::string::npos;
+          }), "VHDL 4.14.d.4 reports Unix absolute path /tmp/test.dat while keeping relative, colon-only, unrelated and nested literals clear");
+    {
+        const auto relativeOnly = analyze("entity probe is end entity;\n"
+            "architecture rtl of probe is\n"
+            "type integer_file is file of integer; file f: integer_file;\n"
+            "begin\n-- FILE_OPEN(f, \"G:/comment.dat\");\n"
+            "FILE_OPEN(f, \"../test.dat\");\n"
+            "FILE_OPEN(f, \"logical:name.dat\");\n"
+            "report \"G:/not_a_file_open.dat\";\n"
+            "FILE_OPEN(f, helper(\"G:/nested.dat\"));\n"
+            "end architecture;\n", true);
+        check(count(relativeOnly, "GJB9765.4.14.d.4") == 0 &&
+              std::ranges::any_of(relativeOnly.standardAssessments, [](const auto& item) {
+                  return item.clauseId == "GJB9765.4.14.d.4" &&
+                         item.state == analysis::StandardRuleState::ManualReviewRequired;
+              }), "VHDL 4.14.d.4 relative-only control stays clear without certifying compliance");
+    }
 
     result = analyze("entity probe is end entity; architecture rtl of probe is\n"
         "signal q, d: bit; begin\n"
@@ -4455,11 +4644,10 @@ int main() {
         "v := a + 1; v := b - 1; v := a ** 2;\n"
         "-- q<=a/2;\nreport \"a/2 b+1\"; wait; end process;\n"
         "end architecture;\n", true);
-    check(count(result, "GJB9765.4.14.c.3") == 2 &&
-          std::ranges::all_of(result.violations | std::views::filter([](const auto& item) {
-              return item.ruleId == "GJB9765.4.14.c.3";
-          }), [](const auto& item) { return item.line == 7; }),
-          "native raw scan checks quoted operators while excluding spaced code, exponentiation and comments");
+    // [M3C-CLOSE-70 SA#25] GJB9765 4.14.c.3 (A-14-11 / B3): operators follow real VHDL lexical boundaries;
+    // string literal "a/2 b+1" is not code operators (0 hits), while spaced code, exponentiation, and comments stay silent.
+    check(count(result, "GJB9765.4.14.c.3") == 0,
+          "VHDL c.3 lexical scan excludes quoted text, spaced code, exponentiation and comments");
     result = analyze("entity probe is end entity; architecture rtl of probe is\n"
         "begin\nreport \"<= := => ** /=>\";\nend architecture;\n", true);
     check(count(result, "GJB9765.4.14.c.3") == 0,
@@ -4473,12 +4661,26 @@ int main() {
     check(count(result, "GJB9765.4.14.c.3") == 1,
           "native operator spacing accepts only ASCII space and Tab, not form-feed");
     result = analyze("entity probe is end entity;\n" + std::string(253, 'x') + "+ x\n", true);
-    check(count(result, "GJB9765.4.14.c.3") == 0,
-          "native c.3 boundary guard skips a single operator at the end of a 254-byte chunk");
+    // [M3C-CLOSE-70 SA#26] GJB9765 4.14.c.3 (A-14-11 / B3): lexical scan preserves physical coordinates across
+    // 254-byte chunk boundary and reports the unspaced `+` at line 2 col 254.
+    check(count(result, "GJB9765.4.14.c.3") == 1 &&
+          std::ranges::any_of(result.violations, [](const auto& item) {
+              return item.ruleId == "GJB9765.4.14.c.3" && item.line == 2 && item.column == 254;
+          }), "VHDL c.3 lexical scan reports unspaced operator at physical byte 254 across legacy chunk boundary");
     result = analyze("entity probe is end entity; architecture rtl of probe is\n"
         "begin\nreport \"x+--tail\";\nend architecture;\n", true);
-    check(count(result, "GJB9765.4.14.c.3") == 1,
-          "native c.3 reads the comment opener as the operator right neighbor before stopping the scan");
+    // [M3C-CLOSE-70 SA#27] GJB9765 4.14.c.3 (A-14-11 / B3): "x+--tail" is inside a string literal (0 hits);
+    // real unspaced operator before comment (`q <= x+--tail`) reports 1 hit at line 3.
+    check(count(result, "GJB9765.4.14.c.3") == 0,
+          "VHDL c.3 lexical scan excludes quoted x+--tail string literal");
+    {
+        const auto realCodeBeforeComment = analyze("entity probe is end entity; architecture rtl of probe is\n"
+            "signal q, x: integer; begin\nq <= x+--tail\n; end architecture;\n", true);
+        check(count(realCodeBeforeComment, "GJB9765.4.14.c.3") == 1 &&
+              std::ranges::any_of(realCodeBeforeComment.violations, [](const auto& item) {
+                  return item.ruleId == "GJB9765.4.14.c.3" && item.line == 3;
+              }), "VHDL c.3 lexical scan still reports real unspaced operator immediately before comment");
+    }
 
     result = analyze("entity probe is end entity; architecture rtl of probe is\n"
         "signal q, a: bit; begin\n"
@@ -4556,17 +4758,31 @@ int main() {
         "endmodule\n");
     check(count(result, "GJB10157.9.1.5") == 0,
           "mutually exclusive branches and distinct bits are not overrides");
+    // [M3C-CLOSE-70 SA#28] GJB10157 9.1.5 (R-10-5 / B1): on path a==1, `q = b;` is unconditionally overridden
+    // by `q = a;` on the same control path -> reports 1 on line 2.
     result = analyzeVerilog("module m(input a,b,output reg q);\n"
         "always @(a or b) begin if (a) q = b; q = a; end\nendmodule\n");
-    check(count(result, "GJB10157.9.1.5") == 0,
-          "write in one optional branch is not a definite override");
+    check(count(result, "GJB10157.9.1.5") == 1 &&
+          std::ranges::any_of(result.violations, [](const auto& item) {
+              return item.ruleId == "GJB10157.9.1.5" && item.line == 2;
+          }), "R-10-5 detects definite override when an optional branch write is unconditionally overwritten");
+    // [M3C-CLOSE-70 SA#29] GJB10157 9.1.5 (R-10-5 / B1): identical unmodified index `q[a]=b; q[a]=a;` provably
+    // overrides the same bit (1 hit); distinct unknown dynamic indices `q[a]=b; q[c]=a;` remain unresolved (0, ManualReviewRequired).
     result = analyzeVerilog("module m(input a,b,output reg [1:0] q);\n"
         "always @(a or b) begin q[a] = b; q[a] = a; end\nendmodule\n");
-    check(count(result, "GJB10157.9.1.5") == 0 &&
-          std::ranges::any_of(result.standardAssessments, [](const auto& item) {
-              return item.clauseId == "GJB10157.9.1.5" &&
-                     item.state == analysis::StandardRuleState::ManualReviewRequired;
-          }), "dynamic bit targets remain unresolved rather than falsely compliant");
+    check(count(result, "GJB10157.9.1.5") == 1 &&
+          std::ranges::any_of(result.violations, [](const auto& item) {
+              return item.ruleId == "GJB10157.9.1.5" && item.line == 2;
+          }), "R-10-5 detects provably identical dynamic bit-index override q[a] = b; q[a] = a;");
+    {
+        const auto distinctDynamic = analyzeVerilog("module m(input a,b,c,output reg [1:0] q);\n"
+            "always @(a or b or c) begin q[a] = b; q[c] = a; end\nendmodule\n");
+        check(count(distinctDynamic, "GJB10157.9.1.5") == 0 &&
+              std::ranges::any_of(distinctDynamic.standardAssessments, [](const auto& item) {
+                  return item.clauseId == "GJB10157.9.1.5" &&
+                         item.state == analysis::StandardRuleState::ManualReviewRequired;
+              }), "R-10-5 distinct unknown dynamic bit targets remain unresolved rather than falsely compliant");
+    }
 
     result = analyzeVerilog("module m(input a,b,clk,rst,output reg q);\n"
                             "always @(posedge rst or posedge (clk | a)) q <= 0;\n"
@@ -4745,11 +4961,16 @@ int main() {
                      "endtask\ninitial #10 b = 0;\nendmodule\n");
     check(count(result, "GJB10157.9.4.1") == 1,
           "only statement delays within tasks trigger the bounded rule");
+    // [M3C-CLOSE-70 SA#30] GJB10157 9.4.1 ("禁止在 task 语句中使用时序控制语句"):
+    // `@(posedge clk)` inside task t2 is a genuine event timing control (reports 1 at line 2),
+    // while intra-assignment `b = #2 data_in;` remains excluded as verified below.
     result = analyze("module probe(input clk, input data_in); reg b;\n"
                      "task t2; @(posedge clk) b = data_in;\n"
                      "b = #2 data_in; endtask\nendmodule\n");
-    check(count(result, "GJB10157.9.4.1") == 0,
-          "unrecovered event controls and separately parsed intra-assignment delays are not guessed");
+    check(count(result, "GJB10157.9.4.1") == 1 &&
+          std::ranges::any_of(result.violations, [](const auto& item) {
+              return item.ruleId == "GJB10157.9.4.1" && item.line == 2;
+          }), "9.4.1 reports task event timing control @(posedge clk) on line 2 while keeping intra-assignment #2 silent");
     result = analyze("module probe(input data_in); reg b;\n"
                      "task broken; always @* b = data_in; endtask\n"
                      "endmodule\n");
@@ -6386,6 +6607,9 @@ int main() {
               "5.3.4 no finding remains manual review because top selection and elaboration can be incomplete");
     }
     {
+        // [M3C-CLOSE-70 SA#31] GJB10157 5.3.4 ("除顶层模块外，上层模块建议仅包含子模块的例化"):
+        // `wire T = A;` in non-top intermediate module `middle` is an implicit continuous assignment (logic),
+        // so it reports 1 on line 2; a declaration-only `wire T;` without `=` stays 0.
         analysis::AnalysisOptions hierarchyOptions;
         hierarchyOptions.standardId = "GJB10157-2021";
         const auto hierarchyResult = analysis::Analyzer(hierarchyOptions).analyzeSources({
@@ -6394,8 +6618,18 @@ int main() {
              "module middle(input A, output Y); wire T = A; leaf u1(T,Y); endmodule\n"
              "module leaf(input A, output Y); assign Y = A; endmodule\n"}
         });
-        check(count(hierarchyResult, "GJB10157.5.3.4") == 0,
-              "5.3.4 skips selected top logic, declaration initialization and a logic-only leaf");
+        check(count(hierarchyResult, "GJB10157.5.3.4") == 1 &&
+              std::ranges::any_of(hierarchyResult.violations, [](const auto& item) {
+                  return item.ruleId == "GJB10157.5.3.4" && item.line == 2;
+              }), "5.3.4 reports net-declaration continuous assignment (wire T = A) in non-top middle while skipping top and leaf");
+        const auto declOnlyMiddle = analysis::Analyzer(hierarchyOptions).analyzeSources({
+            {"hierarchy-clean.v", core::HdlLanguage::Verilog,
+             "module top(input A, output Y); middle u0(A,Y); assign Y = A; endmodule\n"
+             "module middle(input A, output Y); wire T; leaf u1(A,T); leaf u2(T,Y); endmodule\n"
+             "module leaf(input A, output Y); assign Y = A; endmodule\n"}
+        });
+        check(count(declOnlyMiddle, "GJB10157.5.3.4") == 0,
+              "5.3.4 permits pure wire declaration without continuous assignment in non-top middle");
     }
     {
         analysis::AnalysisOptions hierarchyOptions;
@@ -6596,20 +6830,45 @@ int main() {
         "always @(posedge CLK) begin if (CLK) Q<=D; else Q<=0; end endmodule\n");
     check(count(result, "GJB10157.6.1.2") == 0,
           "native 6.1.2 does not recursively classify a condition read as assignment data");
+    // [M3C-CLOSE-70 SA#32] GJB10157 6.1.2 (R-4-2 / II04): clock identifier inside compound RHS expression `CLK & D`
+    // drives non-clock register data -> reports 1 at line 2.
     result = analyzeVerilog(
         "module probe(input CLK,D, output reg Q);\n"
         "always @(posedge CLK) Q <= CLK & D; endmodule\n");
-    check(count(result, "GJB10157.6.1.2") == 0,
-          "native 6.1.2 compares only the assignment RHS root name, not compound descendants");
+    check(count(result, "GJB10157.6.1.2") == 1 &&
+          std::ranges::any_of(result.violations, [](const auto& item) {
+              return item.ruleId == "GJB10157.6.1.2" && item.line == 2 &&
+                     item.message == "时钟CLK驱动非时钟引脚.";
+          }), "6.1.2 reports clock identifier used inside compound assignment RHS expression CLK & D");
     result = analyzeVerilog(
         "module probe(input CLK, output Q); my_bb u(.clk(CLK),.datain(CLK),.q(Q)); endmodule\n");
     check(count(result, "GJB10157.6.1.2") == 0,
           "native 6.1.2 does not implement the packaged black-box data-port prose case");
+    // [M3C-CLOSE-70 SA#33] GJB10157 6.1.2 (R-4-2): same physical line + same clock source reports once per line (1),
+    // while splitting onto two distinct physical lines reports once per line (2: lines 2 and 3).
     result = analyzeVerilog(
         "module probe(input CLK, output reg Q1,Q2);\n"
         "always @(posedge CLK) begin Q1<=CLK; Q2<=CLK; end endmodule\n");
-    check(count(result, "GJB10157.6.1.2") == 2,
-          "native 6.1.2 preserves one report per matching direct-RHS assignment");
+    check(count(result, "GJB10157.6.1.2") == 1 &&
+          std::ranges::any_of(result.violations, [](const auto& item) {
+              return item.ruleId == "GJB10157.6.1.2" && item.line == 2 &&
+                     item.message == "时钟CLK驱动非时钟引脚.";
+          }), "6.1.2 reports once per physical line for same-line same-clock assignments");
+    {
+        const auto splitLines = analyzeVerilog(
+            "module probe(input CLK, output reg Q1,Q2);\n"
+            "always @(posedge CLK) begin\n"
+            "  Q1<=CLK;\n"
+            "  Q2<=CLK;\n"
+            "end endmodule\n");
+        check(count(splitLines, "GJB10157.6.1.2") == 2 &&
+              std::ranges::any_of(splitLines.violations, [](const auto& item) {
+                  return item.ruleId == "GJB10157.6.1.2" && item.line == 3;
+              }) &&
+              std::ranges::any_of(splitLines.violations, [](const auto& item) {
+                  return item.ruleId == "GJB10157.6.1.2" && item.line == 4;
+              }), "6.1.2 split-line counterpart reports both lines (3 and 4) for same clock source");
+    }
     result = analyzeVerilog(
         "module probe(input CLK,EN,D, output reg Q); wire gated_clk;\n"
         "assign gated_clk = CLK & EN; always @(posedge gated_clk) Q<=D; endmodule\n");
@@ -6899,23 +7158,48 @@ int main() {
         "my_bb u0(CLK,RST,D); endmodule\n");
     check(count(result, "GJB10157.6.2.1") == 0,
           "6.2.1 leaves positional black-box port semantics unresolved");
+    // [M3C-CLOSE-70 SA#34 & SA#35] GJB10157 6.2.3 (R-5-3) vs 6.2.7 (A-5-2) (B2 / B05a / B05b confirmed split):
+    // Single simple gate `A & B` has no reconvergent glitch hazard -> A-5-2 == 1, R-5-3 == 0;
+    // reconvergent `(A & B) | (~A & C)` hits BOTH R-5-3 == 1 and A-5-2 == 1 with exact shared message/line.
     result = analyzeVerilog(
         "module probe(input CLK,A,B,D, output reg Q); wire my_comb_rst;\n"
         "assign my_comb_rst=A&B;\n"
         "always @(posedge my_comb_rst or posedge CLK) if(my_comb_rst) Q<=0; else Q<=D;\n"
         "endmodule\n");
-    check(count(result, "GJB10157.6.2.3") == 1 &&
+    check(count(result, "GJB10157.6.2.3") == 0 &&
           count(result, "GJB10157.6.2.7") == 1,
-          "attachment 6.2.3 and 6.2.7 report a combinational asynchronous reset");
-    for (const auto clause : {std::string_view{"GJB10157.6.2.3"},
-                              std::string_view{"GJB10157.6.2.7"}}) {
-        const auto violation = std::ranges::find_if(result.violations,
-            [&](const auto& entry) { return entry.ruleId == clause; });
-        check(violation != result.violations.end() &&
-              violation->message == "异步复位my_comb_rst用组合逻辑驱动" &&
-              violation->severity == expectedPublicSeverity(*violation,analysis::Severity::Warning) &&
-              violation->line == 2 && violation->column == 1,
-              "R-5-3/A-5-2 preserve the shared native message, Warning and assignment line-only location");
+          "6.2.7 (A-5-2) reports single-gate combinational async reset while 6.2.3 (R-5-3) requires reconvergence");
+    {
+        const auto a52 = std::ranges::find_if(result.violations,
+            [](const auto& entry) { return entry.ruleId == "GJB10157.6.2.7"; });
+        check(a52 != result.violations.end() &&
+              a52->message == "异步复位my_comb_rst用组合逻辑驱动" &&
+              a52->severity == expectedPublicSeverity(*a52, analysis::Severity::Warning) &&
+              a52->line == 2 && a52->column == 1,
+              "A-5-2 preserves native message, severity and assignment line-only location on simple gate");
+    }
+    {
+        const auto reconv = analyzeVerilog(
+            "module probe(input CLK,A,B,C,D, output reg Q); wire my_comb_rst;\n"
+            "assign my_comb_rst=(A&B)|(~A&C);\n"
+            "always @(posedge my_comb_rst or posedge CLK) if(my_comb_rst) Q<=0; else Q<=D;\n"
+            "endmodule\n");
+        check(count(reconv, "GJB10157.6.2.3") == 1 &&
+              count(reconv, "GJB10157.6.2.7") == 1,
+              "6.2.3 (R-5-3) and 6.2.7 (A-5-2) both report reconvergent combinational async reset");
+        for (const auto clause : {std::string_view{"GJB10157.6.2.3"},
+                                  std::string_view{"GJB10157.6.2.7"}}) {
+            const auto violation = std::ranges::find_if(reconv.violations,
+                [&](const auto& entry) { return entry.ruleId == clause; });
+            const std::string expectedMsg = (clause == "GJB10157.6.2.3")
+                ? "异步复位my_comb_rst用组合逻辑驱动（存在互补/多路径重汇聚毛刺风险）"
+                : "异步复位my_comb_rst用组合逻辑驱动";
+            check(violation != reconv.violations.end() &&
+                  violation->message == expectedMsg &&
+                  violation->severity == expectedPublicSeverity(*violation, analysis::Severity::Warning) &&
+                  violation->line == 2 && violation->column == 1,
+                  "R-5-3/A-5-2 preserve exact confirmed messages, severity and assignment line-only location on reconvergent reset");
+        }
     }
     result = analyzeVerilog(
         "module probe(input CLK,A,B,D, output reg Q); reg ff_rst;\n"
@@ -6951,6 +7235,8 @@ int main() {
     check(count(result, "GJB10157.6.2.3") == 0 &&
           count(result, "GJB10157.6.2.7") == 0,
           "R-5-3/A-5-2 admit exact logical NOT, bitwise NOT and identifier-select alias roots");
+    // [M3C-CLOSE-70 SA#36] GJB10157 6.2.3 vs 6.2.7 (B2 split): !!ARST, !pass(ARST), &RST_BUS are non-reconvergent
+    // combinational drivers -> A-5-2 == 3, R-5-3 == 0.
     result = analyzeVerilog(
         "module probe(input CLK,ARST,D, input [1:0] RST_BUS, output reg Q0,Q1,Q2); "
         "wire nested_rst,called_rst,reduced_rst;\n"
@@ -6961,9 +7247,11 @@ int main() {
         "always @(posedge called_rst or posedge CLK) if(called_rst) Q1<=0; else Q1<=D;\n"
         "always @(posedge reduced_rst or posedge CLK) if(reduced_rst) Q2<=0; else Q2<=D;\n"
         "endmodule\n");
-    check(count(result, "GJB10157.6.2.3") == 3 &&
+    check(count(result, "GJB10157.6.2.3") == 0 &&
           count(result, "GJB10157.6.2.7") == 3,
-          "R-5-3/A-5-2 reject nested NOT, function-call and reduction roots as reset aliases");
+          "A-5-2 rejects nested NOT, function-call and reduction roots as reset aliases while R-5-3 requires reconvergence");
+    // [M3C-CLOSE-70 SA#37] GJB10157 6.2.3 vs 6.2.7 (B2 split): alias chain to simple `A & B` hits A-5-2 == 1 (R-5-3 == 0);
+    // alias chain to reconvergent `(A & B) | (~A & C)` hits BOTH R-5-3 == 1 and A-5-2 == 1.
     result = analyzeVerilog(
         "module probe(input CLK,A,B,D, output reg Q); wire logic_rst,alias_rst1,alias_rst2;\n"
         "assign logic_rst=A&B; assign alias_rst1=logic_rst; assign alias_rst2=~alias_rst1;\n"
@@ -6971,21 +7259,43 @@ int main() {
         "endmodule\n");
     const auto transitiveResetFinding = std::ranges::find_if(
         result.violations, [](const auto& violation) {
-            return violation.ruleId == "GJB10157.6.2.3";
+            return violation.ruleId == "GJB10157.6.2.7";
         });
-    check(count(result, "GJB10157.6.2.3") == 1 &&
+    check(count(result, "GJB10157.6.2.3") == 0 &&
           count(result, "GJB10157.6.2.7") == 1 &&
           transitiveResetFinding != result.violations.end() &&
           transitiveResetFinding->message.find("logic_rst") != std::string::npos,
-          "R-5-3/A-5-2 follow mixed direct/inverted aliases to the upstream combinational driver");
+          "A-5-2 follows mixed direct/inverted aliases to upstream simple combinational driver");
+    {
+        const auto reconvAlias = analyzeVerilog(
+            "module probe(input CLK,A,B,C,D, output reg Q); wire logic_rst,alias_rst1,alias_rst2;\n"
+            "assign logic_rst=(A&B)|(~A&C); assign alias_rst1=logic_rst; assign alias_rst2=~alias_rst1;\n"
+            "always @(negedge alias_rst2 or posedge CLK) if(!alias_rst2) Q<=0; else Q<=D;\n"
+            "endmodule\n");
+        check(count(reconvAlias, "GJB10157.6.2.3") == 1 &&
+              count(reconvAlias, "GJB10157.6.2.7") == 1,
+              "R-5-3/A-5-2 both follow mixed direct/inverted aliases to upstream reconvergent driver");
+    }
+    // [M3C-CLOSE-70 SA#38] GJB10157 6.2.3 vs 6.2.7 (B2 split): continuous alias to procedural `A & B` hits A-5-2 == 1 (R-5-3 == 0);
+    // procedural reconvergent driver hits BOTH.
     result = analyzeVerilog(
         "module probe(input CLK,A,B,D, output reg Q); reg logic_rst; wire alias_rst;\n"
         "always @* logic_rst=A&B; assign alias_rst=logic_rst;\n"
         "always @(posedge alias_rst or posedge CLK) if(alias_rst) Q<=0; else Q<=D;\n"
         "endmodule\n");
-    check(count(result, "GJB10157.6.2.3") == 1 &&
+    check(count(result, "GJB10157.6.2.3") == 0 &&
           count(result, "GJB10157.6.2.7") == 1,
-          "R-5-3/A-5-2 follow a continuous alias to an upstream combinational process driver");
+          "A-5-2 follows a continuous alias to an upstream simple combinational process driver");
+    {
+        const auto reconvProcAlias = analyzeVerilog(
+            "module probe(input CLK,A,B,C,D, output reg Q); reg logic_rst; wire alias_rst;\n"
+            "always @* logic_rst=(A&B)|(~A&C); assign alias_rst=logic_rst;\n"
+            "always @(posedge alias_rst or posedge CLK) if(alias_rst) Q<=0; else Q<=D;\n"
+            "endmodule\n");
+        check(count(reconvProcAlias, "GJB10157.6.2.3") == 1 &&
+              count(reconvProcAlias, "GJB10157.6.2.7") == 1,
+              "R-5-3/A-5-2 both follow a continuous alias to an upstream reconvergent process driver");
+    }
     result = analyzeVerilog(
         "module probe(input CLK,D, output reg Q); wire alias_rst1,alias_rst2;\n"
         "assign alias_rst1=alias_rst2; assign alias_rst2=~alias_rst1;\n"
@@ -7007,6 +7317,8 @@ int main() {
     check(count(result, "GJB10157.6.2.3") == 2 &&
           count(result, "GJB10157.6.2.7") == 2,
           "R-5-3/A-5-2 report every distinct same-line non-alias assignment node");
+    // [M3C-CLOSE-70 SA#39] GJB10157 6.2.3 vs 6.2.7 (B2 split): converging aliases on simple `A & B` visit driver once for A-5-2 == 1 (R-5-3 == 0);
+    // reconvergent driver visits once for BOTH R-5-3 == 1 and A-5-2 == 1.
     result = analyzeVerilog(
         "module probe(input CLK,A,B,D, output reg Q0,Q1); "
         "wire logic_rst,alias_rst1,alias_rst2;\n"
@@ -7014,17 +7326,41 @@ int main() {
         "always @(posedge alias_rst1 or posedge CLK) if(alias_rst1) Q0<=0; else Q0<=D;\n"
         "always @(negedge alias_rst2 or posedge CLK) if(!alias_rst2) Q1<=0; else Q1<=D;\n"
         "endmodule\n");
-    check(count(result, "GJB10157.6.2.3") == 1 &&
+    check(count(result, "GJB10157.6.2.3") == 0 &&
           count(result, "GJB10157.6.2.7") == 1,
-          "R-5-3/A-5-2 visit one upstream driver once when two alias paths converge");
+          "A-5-2 visits one upstream simple driver once when two alias paths converge");
+    {
+        const auto reconvConverge = analyzeVerilog(
+            "module probe(input CLK,A,B,C,D, output reg Q0,Q1); "
+            "wire logic_rst,alias_rst1,alias_rst2;\n"
+            "assign logic_rst=(A&B)|(~A&C); assign alias_rst1=logic_rst; assign alias_rst2=~logic_rst;\n"
+            "always @(posedge alias_rst1 or posedge CLK) if(alias_rst1) Q0<=0; else Q0<=D;\n"
+            "always @(negedge alias_rst2 or posedge CLK) if(!alias_rst2) Q1<=0; else Q1<=D;\n"
+            "endmodule\n");
+        check(count(reconvConverge, "GJB10157.6.2.3") == 1 &&
+              count(reconvConverge, "GJB10157.6.2.7") == 1,
+              "R-5-3/A-5-2 visit one upstream reconvergent driver once when two alias paths converge");
+    }
+    // [M3C-CLOSE-70 SA#40] GJB10157 6.2.3 vs 6.2.7 (B2 split): procedural `comb_rst=A&B;` hits A-5-2 == 1 (R-5-3 == 0);
+    // procedural reconvergent `(A&B)|(~A&C)` hits BOTH R-5-3 == 1 and A-5-2 == 1.
     result = analyzeVerilog(
         "module probe(input CLK,A,B,D, output reg Q); reg comb_rst;\n"
         "always @* comb_rst=A&B;\n"
         "always @(posedge comb_rst or posedge CLK) if(comb_rst) Q<=0; else Q<=D;\n"
         "endmodule\n");
-    check(count(result, "GJB10157.6.2.3") == 1 &&
+    check(count(result, "GJB10157.6.2.3") == 0 &&
           count(result, "GJB10157.6.2.7") == 1,
-          "6.2.3 and 6.2.7 report a combinational procedural reset driver");
+          "6.2.7 (A-5-2) reports a simple combinational procedural reset driver while 6.2.3 requires reconvergence");
+    {
+        const auto reconvProc = analyzeVerilog(
+            "module probe(input CLK,A,B,C,D, output reg Q); reg comb_rst;\n"
+            "always @* comb_rst=(A&B)|(~A&C);\n"
+            "always @(posedge comb_rst or posedge CLK) if(comb_rst) Q<=0; else Q<=D;\n"
+            "endmodule\n");
+        check(count(reconvProc, "GJB10157.6.2.3") == 1 &&
+              count(reconvProc, "GJB10157.6.2.7") == 1,
+              "6.2.3 (R-5-3) and 6.2.7 (A-5-2) both report a reconvergent combinational procedural reset driver");
+    }
     result = analyzeVerilog(
         "module probe(input CLK,A,D, output reg Q); reg my_ff_rst;\n"
         "always @(posedge CLK) begin\n"
@@ -7911,12 +8247,17 @@ int main() {
         "Q1<=D; Q2<=Q1; end end endmodule\n");
     check(count(result, "GJB10157.7.1.1") == 2,
           "R-6-1 reports every final-default target when preceding reset branches are empty");
+    // [M3C-CLOSE-70 SA#41] GJB10157 7.1.1 (R-6-1 / II07 / C3-R2): `if(ARST) Q1<=0; else Q2<=D;` mixes reset Q1
+    // and unreset Q2 in one always block even on the same physical line -> reports 1 (Q2 unreset).
     result = analyzeVerilog(
         "module probe(input CLK,ARST,D, output reg Q1,Q2);\n"
         "always @(posedge ARST or posedge CLK) begin\n"
         "if(ARST) Q1<=0; else Q2<=D; end endmodule\n");
-    check(count(result, "GJB10157.7.1.1") == 0,
-          "R-6-1 preserves the native <= default-line cutoff for same-line else assignments");
+    check(count(result, "GJB10157.7.1.1") == 1 &&
+          std::ranges::any_of(result.violations, [](const auto& violation) {
+              return violation.ruleId == "GJB10157.7.1.1" && violation.line == 3 &&
+                     violation.message.find("Q2") != std::string::npos;
+          }), "R-6-1 detects same-line mixed reset/unreset flip-flop Q2 without legacy line-cutoff omission");
     result = analyzeVerilog(
         "module probe(input CLK,ARST,COND,D, output reg E,G);\n"
         "always @(posedge ARST or posedge CLK) begin\n"
@@ -8443,43 +8784,51 @@ int main() {
     result = analyze("`include \"C:/rtl/defs.vh\"\nmodule probe; endmodule\n");
     check(count(result, "GJB10157.5.2.7") == 1,
           "native include-line colon predicate catches Windows drive path");
+    // [M3C-CLOSE-70 SA#42] GJB10157 5.2.7 (R-2-7 / II01): relative path containing a colon is NOT an absolute path (0).
     result = analyze("`include \"relative/name:variant.vh\"\nmodule probe; endmodule\n");
-    check(count(result, "GJB10157.5.2.7") == 1,
-          "native predicate checks colon, not just drive-letter syntax");
+    check(count(result, "GJB10157.5.2.7") == 0,
+          "R-2-7 does not misclassify a relative include path containing a colon as absolute");
     result = analyze("`include \"relative/defs.vh\"\nmodule probe; endmodule\n");
     check(count(result, "GJB10157.5.2.7") == 0,
           "relative include path without colon is not flagged");
+    // [M3C-CLOSE-70 SA#43] GJB10157 5.2.7 (R-2-7 / II01): Unix/POSIX absolute path `/rtl/defs.vh` reports 1.
     result = analyze("`include \"/rtl/defs.vh\"\nmodule probe; endmodule\n");
-    check(count(result, "GJB10157.5.2.7") == 0,
-          "native colon predicate does not classify a Unix absolute path");
+    check(count(result, "GJB10157.5.2.7") == 1,
+          "R-2-7 reports Unix/POSIX absolute include path /rtl/defs.vh");
     result = analyze("// `include \"C:/rtl/defs.vh\"\nmodule probe; endmodule\n");
     check(count(result, "GJB10157.5.2.7") == 0,
           "commented include directives cannot trigger path checks");
+    // [M3C-CLOSE-70 SA#44] GJB10157 5.2.7 (R-2-7 / II01): valid Verilog `include requires quoted or angle-bracket path;
+    // unquoted syntax-invalid directive stays 0 while quoted `"C:/rtl/defs.vh"` reports 1 (verified above).
     result = analyze("`include C:/rtl/defs.vh\nmodule probe; endmodule\n");
-    check(count(result, "GJB10157.5.2.7") == 1,
-          "native physical-line scan does not require a quoted include path");
+    check(count(result, "GJB10157.5.2.7") == 0,
+          "R-2-7 requires valid quoted or angle-bracket include path syntax");
     result = analyze("/* prefix:C */ `include \"relative/defs.vh\"\n"
                      "module probe; endmodule\n");
     check(count(result, "GJB10157.5.2.7") == 0,
           "a colon in a comment cannot turn a live relative include into a violation");
+    // [M3C-CLOSE-70 SA#45] GJB10157 5.2.7 (R-2-7 / II01): inactive `ifdef NEVER branch is excluded (0).
     result = analyze("module probe;\n`ifdef NEVER\n`include \"C:/rtl/defs.vh\"\n"
                      "`endif\nendmodule\n");
-    check(count(result, "GJB10157.5.2.7") == 1,
-          "native raw-line predicate remains visible in an inactive conditional arm");
+    check(count(result, "GJB10157.5.2.7") == 0,
+          "R-2-7 excludes absolute include hidden inside inactive conditional branch");
+    // [M3C-CLOSE-70 SA#46] GJB10157 5.2.7 (R-2-7 / II01): string literal in $display is not an include directive (0).
     result = analyze("module probe; initial $display(\"`include C:/rtl/defs.vh\"); endmodule\n");
-    check(count(result, "GJB10157.5.2.7") == 1,
-          "native byte scan does not apply string-literal lexical filtering");
+    check(count(result, "GJB10157.5.2.7") == 0,
+          "R-2-7 excludes include-like text inside string literals");
     result = analyze("// `include \"C:/rtl/defs.vh\"\n");
     check(count(result, "GJB10157.5.2.7") == 0,
           "native design map has no AST_MODULE entry for a module-free source");
+    // [M3C-CLOSE-70 SA#47] GJB10157 5.2.7 (R-2-7 / B03): one physical absolute include across multiple modules reports once (1).
     result = analyze("`include \"C:/rtl/defs.vh\"\n"
                      "module first; endmodule\nmodule second; endmodule\n");
-    check(count(result, "GJB10157.5.2.7") == 2,
-          "native design map scans one shared source once per distinct unique module");
+    check(count(result, "GJB10157.5.2.7") == 1,
+          "R-2-7 reports a single physical absolute include once regardless of module count (B03)");
+    // [M3C-CLOSE-70 SA#48] GJB10157 5.2.7 (R-2-7 / B03): physical absolute include still reports once even with duplicate module names.
     result = analyze("`include \"C:/rtl/defs.vh\"\n"
                      "module duplicate; endmodule\nmodule duplicate; endmodule\n");
-    check(count(result, "GJB10157.5.2.7") == 0,
-          "native design map skips a module-name entry with more than one AST root");
+    check(count(result, "GJB10157.5.2.7") == 1,
+          "R-2-7 reports a single physical absolute include even when duplicate module names exist");
     result = analyze("`include \"C:/rtl/defs.vh\"\n"
                      "module unique; endmodule\nmodule duplicate; endmodule\n"
                      "module duplicate; endmodule\n");
@@ -8873,25 +9222,30 @@ int main() {
     check(count(result, "GJB9765.4.14.d.1") == 0, "72 nonblank bytes is permitted");
     result = analyze(vhdlHead + "qq <= \"" + std::string(66, '0') + "\";\nend;\n", true);
     check(count(result, "GJB9765.4.14.d.1") == 1, "73 nonblank bytes is diagnosed");
+    // [M3C-CLOSE-70 SA#49] GJB9765 4.14.d.1: `--` inside string literal is NOT a VHDL comment -> >72 nonblank bytes reports 1.
     result = analyze(vhdlHead + "qq <= \"prefix--" + std::string(90, '0') + "\";\nend;\n", true);
-    check(count(result, "GJB9765.4.14.d.1") == 0,
-          "native width scan stops at a literal double-hyphen inside quoted text");
+    check(count(result, "GJB9765.4.14.d.1") == 1,
+          "VHDL width scan does not truncate at literal double-hyphen inside quoted string");
+    // [M3C-CLOSE-70 SA#50] GJB9765 4.14.d.1: real `--` comment across 254-byte physical offset is excluded from code width (0).
     result = analyze(vhdlHead + std::string(253, ' ') + "-" + "-" +
                      std::string(73, 'x') + "\nend;\n", true);
-    check(count(result, "GJB9765.4.14.d.1") == 1,
-          "native width scan does not join a comment delimiter split across fgets chunks");
+    check(count(result, "GJB9765.4.14.d.1") == 0,
+          "VHDL width scan recognizes real comment delimiter across legacy 254-byte chunk boundary");
     const auto declarationLineViolations = count(analyze(vhdlHead + "end;\n", true), "GJB9765.4.14.d.2");
     result = analyze(vhdlHead + "qq <= aa; -- ; ; ;\nend;\n", true);
     check(count(result, "GJB9765.4.14.d.2") == declarationLineViolations, "comment semicolons do not count as statements");
+    // [M3C-CLOSE-70 SA#51] GJB9765 4.14.d.2: semicolons inside string literal `";;"` are not separate statements (+0).
     result = analyze(vhdlHead + "qq <= \";;\";\nend;\n", true);
-    check(count(result, "GJB9765.4.14.d.2") == declarationLineViolations + 1,
-          "native raw loop counts semicolons inside quoted text");
-    result = analyze(vhdlHead + "qq <= \"prefix--;;\"; qq <= aa;\nend;\n", true);
     check(count(result, "GJB9765.4.14.d.2") == declarationLineViolations,
-          "native statement scan stops at a literal double-hyphen inside quoted text");
-    result = analyze(vhdlHead + std::string(253, ' ') + "-" + "-;;\nend;\n", true);
+          "VHDL statement scan excludes semicolons inside quoted string literals");
+    // [M3C-CLOSE-70 SA#52] GJB9765 4.14.d.2: `--` inside string literal is NOT a comment, so `qq <= ...; qq <= aa;` is 2 statements (+1).
+    result = analyze(vhdlHead + "qq <= \"prefix--;;\"; qq <= aa;\nend;\n", true);
     check(count(result, "GJB9765.4.14.d.2") == declarationLineViolations + 1,
-          "native statement scan does not join a comment delimiter split across fgets chunks");
+          "VHDL statement scan counts second statement after quoted double-hyphen");
+    // [M3C-CLOSE-70 SA#53] GJB9765 4.14.d.2: real `--;;` comment across 254-byte physical offset does not count as statements (+0).
+    result = analyze(vhdlHead + std::string(253, ' ') + "-" + "-;;\nend;\n", true);
+    check(count(result, "GJB9765.4.14.d.2") == declarationLineViolations,
+          "VHDL statement scan ignores comment semicolons across legacy 254-byte chunk boundary");
 
     const auto clockWrap = [](const std::string& body) {
         const std::string ctx = "library ieee; use ieee.std_logic_1164.all;\n";
@@ -10059,11 +10413,13 @@ int main() {
     result = powerOn(initializedRegister, analysis::FpgaTechnology::NonSram, true);
     check(count(result, "GJB10157.6.2.5") == 0,
           "6.2.5 accepts an initial target when its recovered acceptance switch is enabled");
+    // [M3C-CLOSE-70 SA#54] GJB10157 6.2.5 (R-5-5 / II06 / B06): "必须对寄存器进行上电初始化，赋固定值";
+    // `initial qq = dd;` assigns runtime input port `dd` (not a constant) -> reports 1 violation.
     result = powerOn("module ff(input clk,dd,output reg qq); "
         "initial qq=dd; always @(posedge clk) qq<=dd; endmodule",
         analysis::FpgaTechnology::NonSram, true);
-    check(count(result, "GJB10157.6.2.5") == 0,
-          "R-5-5 mirrors the native target-only INITIAL collector without inventing RHS validation");
+    check(count(result, "GJB10157.6.2.5") == 1,
+          "R-5-5 rejects non-constant runtime input RHS in initial assignment (II06/B06)");
     result = powerOn(initializedRegister, analysis::FpgaTechnology::NonSram, false);
     check(count(result, "GJB10157.6.2.5") == 1,
           "6.2.5 does not count initial assignments when the acceptance switch is disabled");
@@ -10580,8 +10936,8 @@ int main() {
             return item.ruleId == "GJB10157.5.2.10" &&
                    item.severity == expectedPublicSeverity(item, analysis::Severity::Error) &&
                    item.line == 2 && item.column == 1 &&
-                   item.message == "禁止顶层的输入管脚dead_signal悬空";
-        }), "R-2-10 preserves native severity, declaration line, no-column mapping and exact diagnostic");
+                   item.message == "内部信号 dead_signal 被驱动但无负载（悬空/未使用）";
+        }), "C-CL05: R-2-10 distinguishes internal unloaded signal from top-level input port");
     }
 
     result = analyze(
@@ -10659,6 +11015,9 @@ int main() {
         return item.severity == expectedPublicSeverity(item, analysis::Severity::Warning) &&
                item.message == "禁止使用综合工具改变代码的复位属性.";
     }), "12.1 preserves the recovered native Warning severity and exact message");
+    // [M3C-CLOSE-70 SA#55, SA#56, SA#57] GJB10157 12.1 (R-16-1 / II02 / M3C-P1-06):
+    // synthesis directives check ONLY valid supported producer pragmas (synopsys/synthesis/pragma/... + exact lowercase directive).
+    // Original snippet has only wire name, bare comment without producer, wrong-case ASYNC_SET_RESET, prose comment, and string literal -> 0 hits.
     result = analyzeVerilog(
         "module probe;\n"
         "wire async_set_reset; /* sync_set_reset */\n"
@@ -10666,15 +11025,31 @@ int main() {
         "// sync_set_reset and async_set_reset on one physical line\n"
         "initial $display(\"// async_set_reset\");\n"
         "endmodule\n");
-    check(count(result, "GJB10157.12.1") == 2,
-          "12.1 preserves exact case, // suffix, raw-string and one-per-line native boundaries");
-    check(std::ranges::any_of(result.violations, [](const auto& item) {
-        return item.ruleId == "GJB10157.12.1" && item.line == 4 && item.column == 23;
-    }), "12.1 tests async first and anchors the selected keyword on a mixed-keyword line");
+    check(count(result, "GJB10157.12.1") == 0,
+          "12.1 ignores non-producer comments, wrong-case directives, wire names and strings (0 hits on original snippet)");
     check(std::ranges::any_of(result.standardAssessments, [](const auto& e) {
         return e.clauseId == "GJB10157.12.1" &&
-               e.state == analysis::StandardRuleState::Violated;
-    }), "12.1 concrete reset-attribute directive marks the clause violated");
+               e.state == analysis::StandardRuleState::ManualReviewRequired;
+    }), "12.1 clean non-directive snippet stays ManualReviewRequired");
+    {
+        const auto validDirectives = analyzeVerilog(
+            "module probe(input clk, input rst, input d, output reg q);\n"
+            "/* synopsys sync_set_reset \"rst\" */\n"
+            "// synthesis async_set_reset \"rst\"\n"
+            "always @(posedge clk) q <= d;\n"
+            "endmodule\n");
+        check(count(validDirectives, "GJB10157.12.1") == 2 &&
+              std::ranges::any_of(validDirectives.violations, [](const auto& item) {
+                  return item.ruleId == "GJB10157.12.1" && item.line == 2 && item.column == 13;
+              }) &&
+              std::ranges::any_of(validDirectives.violations, [](const auto& item) {
+                  return item.ruleId == "GJB10157.12.1" && item.line == 3 && item.column == 14;
+              }), "12.1 valid supported producer directives report at exact lines and directive columns");
+        check(std::ranges::any_of(validDirectives.standardAssessments, [](const auto& e) {
+            return e.clauseId == "GJB10157.12.1" &&
+                   e.state == analysis::StandardRuleState::Violated;
+        }), "12.1 valid concrete reset-attribute directive marks the clause violated");
+    }
     result = analyzeVerilog(
         "module probe(input clk, input rst, input d, output reg q);\n"
         "always @(posedge clk or negedge rst) if (!rst) q <= 1'b0; else q <= d;\n"

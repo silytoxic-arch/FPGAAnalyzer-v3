@@ -40,6 +40,7 @@
 #include "analysis/verilog_function_return_width.h"
 #include "analysis/verilog_task_argument_width.h"
 #include "analysis/verilog_override_assignment.h"
+#include "analysis/vhdl_tristate_rules.h"
 #include "analysis/verilog_multiple_reset.h"
 #include "analysis/verilog_sized_literal.h"
 #include "analysis/verilog_fsm_state_count.h"
@@ -56,6 +57,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
@@ -77,6 +79,11 @@ namespace fpga::analysis {
 namespace eval_internal {
 
 struct StandardEvalCacheState {
+    const StandardEvalCacheState* readOnlyParent{nullptr};
+    const std::vector<parser::DesignUnitInfo>* boundStructure{nullptr};
+    std::unordered_map<std::string, std::vector<std::size_t>> unitIndicesByNormPath;
+    std::unordered_map<std::string, std::size_t> verilogModuleCounts;
+    bool structureIndexed{false};
     struct TokenKey {
         std::string path;
         core::HdlLanguage language;
@@ -108,6 +115,79 @@ struct StandardEvalCacheState {
 namespace {
 thread_local StandardEvalCacheState* activeStandardEvalCache = nullptr;
 
+unsigned effectiveEvalWorkerThreads() noexcept {
+    unsigned hwThreads = std::max(1u, std::thread::hardware_concurrency());
+    if (const char* envThreads = std::getenv("FPGA_ANALYZER_THREADS"); envThreads && *envThreads) {
+        char* endPtr = nullptr;
+        const long parsed = std::strtol(envThreads, &endPtr, 10);
+        if (endPtr != envThreads && parsed >= 1) {
+            hwThreads = std::min<unsigned>(hwThreads, static_cast<unsigned>(parsed));
+        }
+    }
+    return hwThreads;
+}
+
+template <class Fn>
+void forUnitsInSource(const AnalysisResult& result, const core::SourceFile& source, Fn&& fn) {
+    if (activeStandardEvalCache && activeStandardEvalCache->boundStructure == &result.structure) {
+        const StandardEvalCacheState* idxState = nullptr;
+        if (activeStandardEvalCache->structureIndexed) {
+            idxState = activeStandardEvalCache;
+        } else if (activeStandardEvalCache->readOnlyParent &&
+                   activeStandardEvalCache->readOnlyParent->structureIndexed) {
+            idxState = activeStandardEvalCache->readOnlyParent;
+        }
+        if (idxState) {
+            const auto normKey = core::pathToGenericUtf8(source.path().lexically_normal());
+            if (const auto it = idxState->unitIndicesByNormPath.find(normKey);
+                it != idxState->unitIndicesByNormPath.end()) {
+                for (const std::size_t idx : it->second) {
+                    if (idx < result.structure.size()) {
+                        if (!fn(result.structure[idx])) return;
+                    }
+                }
+            }
+            return;
+        }
+    }
+    const auto sourceNorm = source.path().lexically_normal();
+    for (const auto& unit : result.structure) {
+        if (unit.location.file.lexically_normal() != sourceNorm) continue;
+        if (!fn(unit)) return;
+    }
+}
+
+std::vector<const parser::DesignUnitInfo*>
+sourceUnits(const AnalysisResult& result, const core::SourceFile& source) {
+    std::vector<const parser::DesignUnitInfo*> matched;
+    forUnitsInSource(result, source, [&](const parser::DesignUnitInfo& unit) {
+        matched.push_back(&unit);
+        return true;
+    });
+    return matched;
+}
+
+std::size_t verilogModuleCountFor(const AnalysisResult& result, const std::string& name) {
+    if (activeStandardEvalCache && activeStandardEvalCache->boundStructure == &result.structure) {
+        const StandardEvalCacheState* idxState = nullptr;
+        if (activeStandardEvalCache->structureIndexed) {
+            idxState = activeStandardEvalCache;
+        } else if (activeStandardEvalCache->readOnlyParent &&
+                   activeStandardEvalCache->readOnlyParent->structureIndexed) {
+            idxState = activeStandardEvalCache->readOnlyParent;
+        }
+        if (idxState) {
+            const auto it = idxState->verilogModuleCounts.find(name);
+            return it == idxState->verilogModuleCounts.end() ? 0 : it->second;
+        }
+    }
+    std::size_t count = 0;
+    for (const auto& unit : result.structure) {
+        if (unit.kind == parser::DesignUnitKind::VerilogModule && unit.name == name) ++count;
+    }
+    return count;
+}
+
 std::uint64_t fnv1a64(std::string_view text) noexcept {
     std::uint64_t hash = 14695981039346656037ULL;
     for (const unsigned char c : text) {
@@ -123,8 +203,65 @@ StandardEvalCacheScope::StandardEvalCacheScope()
     activeStandardEvalCache = impl_.get();
 }
 
+StandardEvalCacheScope::StandardEvalCacheScope(const StandardEvalCacheState* readOnlyParent)
+    : impl_(std::make_unique<StandardEvalCacheState>()), previous_(activeStandardEvalCache) {
+    impl_->readOnlyParent = readOnlyParent;
+    activeStandardEvalCache = impl_.get();
+}
+
 StandardEvalCacheScope::~StandardEvalCacheScope() {
-    activeStandardEvalCache = previous_;
+    if (activeStandardEvalCache == impl_.get()) {
+        activeStandardEvalCache = previous_;
+    }
+}
+
+const StandardEvalCacheState* StandardEvalCacheScope::state() const noexcept {
+    return impl_.get();
+}
+
+std::unique_ptr<StandardEvalCacheState> StandardEvalCacheScope::extractState() {
+    if (activeStandardEvalCache == impl_.get()) {
+        activeStandardEvalCache = previous_;
+    }
+    return std::move(impl_);
+}
+
+void StandardEvalCacheScope::mergeState(std::unique_ptr<StandardEvalCacheState> other) {
+    if (!impl_ || !other) return;
+    impl_->standardTokenCache.reserve(
+        impl_->standardTokenCache.size() + other->standardTokenCache.size());
+    for (auto& [k, v] : other->standardTokenCache) {
+        impl_->standardTokenCache.try_emplace(k, std::move(v));
+    }
+    for (auto& [k, v] : other->sourceViewCache) {
+        impl_->sourceViewCache.try_emplace(k, std::move(v));
+    }
+    for (auto& [k, v] : other->preprocessCache) {
+        impl_->preprocessCache.try_emplace(k, std::move(v));
+    }
+}
+
+void StandardEvalCacheScope::indexStructure(const std::vector<parser::DesignUnitInfo>& structure) {
+    if (!impl_) return;
+    impl_->unitIndicesByNormPath.clear();
+    impl_->verilogModuleCounts.clear();
+    impl_->unitIndicesByNormPath.reserve(structure.size() * 2 + 16);
+    impl_->verilogModuleCounts.reserve(structure.size() * 2 + 16);
+    for (std::size_t i = 0; i < structure.size(); ++i) {
+        const auto& unit = structure[i];
+        impl_->unitIndicesByNormPath[core::pathToGenericUtf8(unit.location.file.lexically_normal())]
+            .push_back(i);
+        if (unit.kind == parser::DesignUnitKind::VerilogModule) {
+            ++impl_->verilogModuleCounts[unit.name];
+        }
+    }
+    impl_->structureIndexed = true;
+    impl_->boundStructure = &structure;
+}
+
+void StandardEvalCacheScope::bindStructure(
+    const std::vector<parser::DesignUnitInfo>* structure) noexcept {
+    if (impl_) impl_->boundStructure = structure;
 }
 
 const ExpandedWidthProject& cachedExpandedWidthProject(
@@ -132,6 +269,10 @@ const ExpandedWidthProject& cachedExpandedWidthProject(
     const FrontendInputMap& inputs,
     std::optional<ExpandedWidthProject>& fallback) {
     if (activeStandardEvalCache) {
+        if (activeStandardEvalCache->readOnlyParent &&
+            activeStandardEvalCache->readOnlyParent->expandedWidthProject) {
+            return *activeStandardEvalCache->readOnlyParent->expandedWidthProject;
+        }
         if (!activeStandardEvalCache->expandedWidthProject) {
             activeStandardEvalCache->expandedWidthProject.emplace(sources, inputs);
         }
@@ -147,6 +288,12 @@ const parser::FrontendSourceView& cachedFrontendSourceView(
     std::optional<parser::FrontendSourceView>& fallback) {
     if (activeStandardEvalCache) {
         const auto key = std::make_pair(&original, &frontend);
+        if (const auto* parent = activeStandardEvalCache->readOnlyParent) {
+            const auto pIt = parent->sourceViewCache.find(key);
+            if (pIt != parent->sourceViewCache.end() && pIt->second) {
+                return *pIt->second;
+            }
+        }
         auto& slot = activeStandardEvalCache->sourceViewCache[key];
         if (!slot) slot = std::make_unique<parser::FrontendSourceView>(original, frontend);
         return *slot;
@@ -162,6 +309,10 @@ parser::PreprocessorResult projectPreprocess(
     const auto* frontend = found == inputs.end() ? nullptr : found->second;
     if (activeStandardEvalCache) {
         const auto key = std::make_pair(&source, frontend);
+        if (const auto* parent = activeStandardEvalCache->readOnlyParent) {
+            const auto pIt = parent->preprocessCache.find(key);
+            if (pIt != parent->preprocessCache.end()) return pIt->second;
+        }
         const auto cached = activeStandardEvalCache->preprocessCache.find(key);
         if (cached != activeStandardEvalCache->preprocessCache.end()) return cached->second;
         auto computed = parser::preprocess(
@@ -523,9 +674,9 @@ void checkVhdlPortDeclarationComments(AnalysisResult& result,
                                       const core::SourceFile& source,
                                       const std::vector<std::string>& lines) {
     if (!parser::checkSyntax(source).empty()) return;
-    for (const auto& unit : result.structure) {
-        if (unit.kind != parser::DesignUnitKind::VhdlEntity ||
-            unit.location.file.lexically_normal() != source.path().lexically_normal()) continue;
+    for (const auto* unitPtr : sourceUnits(result, source)) {
+        const auto& unit = *unitPtr;
+        if (unit.kind != parser::DesignUnitKind::VhdlEntity) continue;
         for (const auto& port : unit.ports) {
             const auto line = port.location.line;
             if (line == 0 || line > lines.size()) continue;
@@ -669,9 +820,9 @@ void checkVerilogDeclarationLeftAlignment(
             ++moduleEnd;
 
         std::vector<Candidate> portLines;
-        for (const auto& unit : result.structure) {
+        for (const auto* unitPtr : sourceUnits(result, source)) {
+            const auto& unit = *unitPtr;
             if (unit.kind != parser::DesignUnitKind::VerilogModule ||
-                unit.location.file.lexically_normal() != source.path().lexically_normal() ||
                 unit.location.line < tokens[module].line ||
                 (moduleEnd < tokens.size() && unit.location.line > tokens[moduleEnd].line)) continue;
             for (const auto& port : unit.ports)
@@ -806,7 +957,11 @@ standardTokensView(const core::SourceFile& source) {
             auto token = raw[i];
             if (token.text == "'" && i + 1 < raw.size() &&
                 raw[i + 1].offset == token.offset + 1) {
-                if (vhdl && i + 2 < raw.size() && raw[i + 1].text.size() == 1 &&
+                const bool qualifiedOpenParen = vhdl && raw[i + 1].text == "(" && i > 0 &&
+                    raw[i - 1].kind == parser::HdlTokenKind::Identifier &&
+                    raw[i - 1].offset + raw[i - 1].text.size() == token.offset;
+                if (vhdl && !qualifiedOpenParen && i + 2 < raw.size() &&
+                    raw[i + 1].text.size() == 1 &&
                     raw[i + 2].text == "'" && raw[i + 2].offset == token.offset + 2) {
                     token.text += raw[i + 1].text + "'";
                     token.kind = parser::HdlTokenKind::Number;
@@ -847,6 +1002,13 @@ standardTokensView(const core::SourceFile& source) {
     const StandardEvalCacheState::TokenKey key{
         core::pathToGenericUtf8(source.path()), source.language(),
         source.content().size(), fnv1a64(source.content())};
+    if (const auto* parent = activeStandardEvalCache->readOnlyParent) {
+        const auto pFound = parent->standardTokenCache.find(key);
+        if (pFound != parent->standardTokenCache.end() &&
+            pFound->second.content == source.content()) {
+            return pFound->second.tokens;
+        }
+    }
     const auto found = activeStandardEvalCache->standardTokenCache.find(key);
     if (found != activeStandardEvalCache->standardTokenCache.end() &&
         found->second.content == source.content()) {
@@ -919,85 +1081,20 @@ bool explicitConditionalTriStateDrivers(const std::vector<parser::HdlToken>& tok
 }
 
 void checkVhdlMultipleDrivers(AnalysisResult& result, const core::SourceFile& source,
-                              const std::vector<parser::HdlToken>& tokens) {
-    std::set<std::string> reported;
-    const auto genericIssues = result.violations;
-    for (const auto& issue : genericIssues) {
+                              const std::vector<parser::HdlToken>& tokens,
+                              const std::vector<Violation>& frozenGenericFacts) {
+    // Component OUT/INOUT port map drivers and local <= drivers are unified inside
+    // analyzeVhdl (semantic_analyzer.cpp) with full generate-condition intersection,
+    // local-signal scoping, and bit-slice overlap tracking.
+    std::set<std::pair<std::string, std::size_t>> reportedBySite;
+    for (const auto& issue : frozenGenericFacts) {
         if (issue.ruleId != "RTL-MULTIPLE-DRIVERS" || issue.file != source.path() ||
             !issue.signal) continue;
         const auto name = lower(*issue.signal);
         if (explicitConditionalTriStateDrivers(tokens, name)) continue;
-        if (reported.insert(name).second)
+        if (reportedBySite.insert({name, issue.line}).second)
             emit(result, "GJB9765.4.6.f", source, issue.line, issue.column,
                  "同一模块中的信号存在多个独立驱动源：" + *issue.signal);
-    }
-
-    // A component OUT port is a driver of its mapped actual even though it
-    // does not appear as a local <= assignment. Admit only a declared OUT
-    // formal and a simple named association; unresolved bindings need review.
-    std::map<std::string, std::set<std::string>> outputs;
-    for (std::size_t i = 0; i + 4 < tokens.size(); ++i) {
-        if (lower(tokens[i].text) != "component" ||
-            lower(tokens[i + 2].text) != "is") continue;
-        const auto component = lower(tokens[i + 1].text);
-        std::size_t port = i + 3;
-        while (port + 1 < tokens.size() && lower(tokens[port].text) != "port" &&
-               lower(tokens[port].text) != "begin" &&
-               lower(tokens[port].text) != "end") ++port;
-        if (port + 1 >= tokens.size() || lower(tokens[port].text) != "port" ||
-            tokens[port + 1].text != "(") continue;
-        std::size_t segment = port + 2;
-        for (std::size_t j = segment; j < tokens.size(); ++j) {
-            if (tokens[j].text != ";" && tokens[j].text != ")") continue;
-            std::size_t colon = segment;
-            while (colon < j && tokens[colon].text != ":") ++colon;
-            if (colon + 1 < j && (lower(tokens[colon + 1].text) == "out" ||
-                                  lower(tokens[colon + 1].text) == "inout")) {
-                for (std::size_t name = segment; name < colon; ++name)
-                    if (tokens[name].kind == parser::HdlTokenKind::Identifier)
-                        outputs[component].insert(lower(tokens[name].text));
-            }
-            segment = j + 1;
-            if (tokens[j].text == ")") break;
-        }
-    }
-    std::size_t architecture = 0;
-    std::vector<std::size_t> architectureAt(tokens.size());
-    for (std::size_t i = 0; i < tokens.size(); ++i) {
-        if (lower(tokens[i].text) == "architecture" &&
-            (i == 0 || lower(tokens[i - 1].text) != "end")) ++architecture;
-        architectureAt[i] = architecture;
-    }
-    for (std::size_t i = 2; i + 2 < tokens.size(); ++i) {
-        if (lower(tokens[i].text) != "port" || lower(tokens[i + 1].text) != "map" ||
-            tokens[i + 2].text != "(") continue;
-        std::size_t label = i;
-        while (label > 0 && i - label < 16 && tokens[label].text != ":" &&
-               tokens[label].text != ";") --label;
-        if (tokens[label].text != ":" || label + 1 >= i) continue;
-        const auto component = lower(tokens[label + 1].text);
-        const auto known = outputs.find(component);
-        if (known == outputs.end()) continue;
-        for (std::size_t j = i + 3; j + 2 < tokens.size() && tokens[j].text != ")"; ++j) {
-            if (tokens[j + 1].text != "=>" ||
-                !known->second.contains(lower(tokens[j].text)) ||
-                tokens[j + 2].kind != parser::HdlTokenKind::Identifier) continue;
-            const auto actual = lower(tokens[j + 2].text);
-            if (!reported.insert(actual).second) continue;
-            bool locallyDriven = false;
-            for (std::size_t k = 0; k + 1 < tokens.size(); ++k) {
-                if (architectureAt[k] == architectureAt[i] &&
-                    lower(tokens[k].text) == actual && tokens[k + 1].text == "<=") {
-                    locallyDriven = true;
-                    break;
-                }
-            }
-            if (locallyDriven)
-                emit(result, "GJB9765.4.6.f", source, tokens[j + 2].line,
-                     tokens[j + 2].column,
-                     "组件输出端口与本地赋值共同驱动信号：" + tokens[j + 2].text);
-            else reported.erase(actual);
-        }
     }
 }
 
@@ -1092,8 +1189,8 @@ void checkVhdlComponentPortConnections(AnalysisResult& result, const core::Sourc
                            lower(tokens[index + 2].text) == "open"
                      : lower(tokens[index].text) == "open";
     };
-    for (const auto& unit : result.structure) {
-        if (unit.location.file.lexically_normal() != source.path().lexically_normal()) continue;
+    for (const auto* unitPtr : sourceUnits(result, source)) {
+        const auto& unit = *unitPtr;
         for (const auto& instance : unit.instances) {
             const auto targetToken = std::ranges::find_if(tokens, [&](const auto& token) {
                 return token.line == instance.location.line &&
@@ -1174,8 +1271,8 @@ void checkVhdlResetPortsNotOpen(AnalysisResult& result, const core::SourceFile& 
                      : lower(tokens[index].text) == "open";
     };
 
-    for (const auto& unit : result.structure) {
-        if (unit.location.file.lexically_normal() != source.path().lexically_normal()) continue;
+    for (const auto* unitPtr : sourceUnits(result, source)) {
+        const auto& unit = *unitPtr;
         for (const auto& instance : unit.instances) {
             if (!instance.hasPortConnectionList) continue;
             const auto targetToken = std::ranges::find_if(tokens, [&](const auto& token) {
@@ -1281,8 +1378,8 @@ void checkVhdlSingleResetDomain(AnalysisResult& result, const core::SourceFile& 
                             actual->line, actual->column};
     };
 
-    for (const auto& unit : result.structure) {
-        if (unit.location.file.lexically_normal() != source.path().lexically_normal()) continue;
+    for (const auto* unitPtr : sourceUnits(result, source)) {
+        const auto& unit = *unitPtr;
         for (const auto& instance : unit.instances) {
             if (!instance.hasPortConnectionList) continue;
             const auto target = tokenAt(instance.location.line, instance.location.column);
@@ -1951,9 +2048,9 @@ void checkVerilogStatementLeftAlignment(AnalysisResult& result,
 }
 
 void checkVerilogPortOrder(AnalysisResult& result, const core::SourceFile& source) {
-    for (const auto& unit : result.structure) {
-        if (unit.kind != parser::DesignUnitKind::VerilogModule ||
-            unit.location.file.lexically_normal() != source.path().lexically_normal()) continue;
+    for (const auto* unitPtr : sourceUnits(result, source)) {
+        const auto& unit = *unitPtr;
+        if (unit.kind != parser::DesignUnitKind::VerilogModule) continue;
 
         std::set<std::string> clocks;
         std::set<std::string> resets;
@@ -2015,10 +2112,10 @@ void checkTopLevelVerilogPortTypes(AnalysisResult& result,
         "tri0", "tri1", "supply0", "supply1", "integer", "time"
     };
     const auto sameFile = [&](const auto& unit) {
-        return unit.kind == parser::DesignUnitKind::VerilogModule && selectedTop(unit, options) &&
-            unit.location.file.lexically_normal() == source.path().lexically_normal();
+        return unit.kind == parser::DesignUnitKind::VerilogModule && selectedTop(unit, options);
     };
-    for (const auto& unit : result.structure) {
+    for (const auto* unitPtr : sourceUnits(result, source)) {
+        const auto& unit = *unitPtr;
         if (!sameFile(unit)) continue;
         std::size_t module = tokens.size();
         for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {
@@ -3307,9 +3404,11 @@ void checkVhdlFsmEnumerationType(
                         });
                     bool separateOutputDecoder = false;
                     if (pureTransition) {
+                        const auto stateTargets = directAssignments(stateProcess->begin + 1, stateProcess->end);
                         for (const auto& outputProcess : processes) {
                             if (outputProcess.clocked || outputProcess.begin == process.begin ||
                                 outputProcess.begin == stateProcess->begin) continue;
+                            // Case 1: explicit `case <control> is ... end case` output decoder
                             for (auto candidate = outputProcess.begin + 1;
                                  candidate + 2 < outputProcess.end; ++candidate) {
                                 if (lower(tokens[candidate].text) != "case" ||
@@ -3337,6 +3436,37 @@ void checkVhdlFsmEnumerationType(
                                 }
                             }
                             if (separateOutputDecoder) break;
+                            // Case 2: independent combinational output decoder using if/elsif
+                            // control-flow branches conditioned on `control` (not restricted to `case`).
+                            bool dependsOnControl = false;
+                            for (auto cur = outputProcess.begin + 1; cur < outputProcess.end; ++cur) {
+                                const auto w = lower(tokens[cur].text);
+                                if (w != "if" && w != "elsif") continue;
+                                if (cur > outputProcess.begin + 1 && lower(tokens[cur - 1].text) == "end") continue;
+                                for (auto cond = cur + 1; cond < outputProcess.end; ++cond) {
+                                    const auto cw = lower(tokens[cond].text);
+                                    if (cw == "then" || cw == ";") break;
+                                    if (tokens[cond].kind == parser::HdlTokenKind::Identifier &&
+                                        cw == control) {
+                                        dependsOnControl = true;
+                                        break;
+                                    }
+                                }
+                                if (dependsOnControl) break;
+                            }
+                            if (dependsOnControl) {
+                                const auto outputTargets = directAssignments(
+                                    outputProcess.begin + 1, outputProcess.end);
+                                const bool sharesOutputWithState = std::ranges::any_of(
+                                    outputTargets, [&](const auto& tgt) {
+                                        return tgt != control && stateTargets.contains(tgt);
+                                    });
+                                if (!outputTargets.empty() && !outputTargets.contains(control) &&
+                                    !outputTargets.contains(*nextState) && !sharesOutputWithState) {
+                                    separateOutputDecoder = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                     threeStage = pureTransition && separateOutputDecoder;
@@ -3945,13 +4075,75 @@ VerilogFsmSafeDirective nativeVerilogFsmSafeDirective(
     return VerilogFsmSafeDirective::Missing;
 }
 
+void runExpandedAsyncResetProjectPass(AnalysisResult& result,
+    std::span<const core::SourceFile> sources,
+    const FrontendInputMap& inputs) {
+    std::vector<ExpandedAsyncResetFile> asyncResetFiles;
+    std::vector<std::optional<parser::FrontendSourceView>> fallbackViews;
+    if (!activeStandardEvalCache) fallbackViews.resize(sources.size());
+    asyncResetFiles.reserve(sources.size());
+    for (std::size_t idx = 0; idx < sources.size(); ++idx) {
+        const auto& original = sources[idx];
+        if (original.language() != core::HdlLanguage::Verilog &&
+            original.language() != core::HdlLanguage::SystemVerilog) continue;
+        const auto found = inputs.find(&original);
+        if (found == inputs.end() || !found->second) continue;
+        std::optional<parser::FrontendSourceView> dummy;
+        auto& fb = fallbackViews.empty() ? dummy : fallbackViews[idx];
+        const auto& view = cachedFrontendSourceView(original, *found->second, fb);
+        if (!view.admitted()) continue;
+        const auto& source = view.input();
+        auto tokensPtr = standardTokensView(source);
+        auto units = *parser::parseDesignUnitsView(source);
+        asyncResetFiles.push_back({&source, &view, idx, std::move(tokensPtr), std::move(units)});
+    }
+    if (!asyncResetFiles.empty()) {
+        checkCombinationalOutputUsedAsAsyncResetProject(result, asyncResetFiles);
+    }
+}
+
+detail::VerilogProjectParamEnvs buildExpandedVerilogParamEnvs(
+    std::span<const core::SourceFile> sources, const AnalysisOptions& options,
+    const FrontendInputMap& inputs) {
+    std::vector<std::optional<parser::FrontendSourceView>> fallbackViews;
+    if (!activeStandardEvalCache) fallbackViews.resize(sources.size());
+    std::vector<std::shared_ptr<const std::vector<parser::HdlToken>>> projectTokenOwners;
+    std::vector<const std::vector<parser::HdlToken>*> projectTokenPtrs;
+    projectTokenOwners.reserve(sources.size());
+    projectTokenPtrs.reserve(sources.size());
+    for (std::size_t idx = 0; idx < sources.size(); ++idx) {
+        const auto& original = sources[idx];
+        if (original.language() != core::HdlLanguage::Verilog &&
+            original.language() != core::HdlLanguage::SystemVerilog) continue;
+        const auto found = inputs.find(&original);
+        if (found == inputs.end() || !found->second) continue;
+        std::optional<parser::FrontendSourceView> dummy;
+        auto& fb = fallbackViews.empty() ? dummy : fallbackViews[idx];
+        const auto& view = cachedFrontendSourceView(original, *found->second, fb);
+        if (!view.admitted()) continue;
+        auto tokPtr = standardTokensView(view.input());
+        projectTokenPtrs.push_back(tokPtr.get());
+        projectTokenOwners.push_back(std::move(tokPtr));
+    }
+    const std::optional<std::string> configuredTop =
+        options.topModule ? std::optional<std::string>(configuredVerilogTop(*options.topModule)) : std::nullopt;
+    return detail::VerilogProjectParamEnvs::build(projectTokenPtrs, configuredTop);
+}
+
 void checkExpandedClockAndResetRules(AnalysisResult& result,
     std::span<const core::SourceFile> sources,const AnalysisOptions& options,
-    const FrontendInputMap& inputs) {
+    const FrontendInputMap& inputs,
+    bool runProjectAsyncResetPass = true) {
+    std::vector<ExpandedAsyncResetFile> asyncResetFiles;
+    std::vector<std::optional<parser::FrontendSourceView>> retainedViews;
+    if (runProjectAsyncResetPass) {
+        retainedViews.reserve(sources.size());
+        asyncResetFiles.reserve(sources.size());
+    }
     forExpandedRuleRoots(result,sources,inputs,[&](const ExpandedRuleInput& input) {
         const auto& source=input.source;
         AnalysisResult model;
-        model.structure=parser::parseDesignUnits(source);
+        model.structure=*parser::parseDesignUnitsView(source);
         for(auto& timing:parser::extractTimingInfo(source))mergeTimingInfo(model,std::move(timing));
         const auto tokensPtr=standardTokensView(source);
         const auto& tokens=*tokensPtr;
@@ -3963,7 +4155,6 @@ void checkExpandedClockAndResetRules(AnalysisResult& result,
         checkSynchronousUseOfAsynchronousReset(model, source, tokens);
         checkClockUsedAsData(model, source, tokens);
         checkCombinationalOutputUsedAsClock(model, source, tokens);
-        checkCombinationalOutputUsedAsAsyncReset(model, source, tokens);
         checkMixedClockEdges(model, source, tokens);
         checkGatedClocks(model, source, tokens);
         checkMultipleClockDomains(model, source, tokens, options);
@@ -3971,37 +4162,96 @@ void checkExpandedClockAndResetRules(AnalysisResult& result,
         result.violations.insert(result.violations.end(),
             std::make_move_iterator(model.violations.begin()),
             std::make_move_iterator(model.violations.end()));
+        if (runProjectAsyncResetPass) {
+            retainedViews.emplace_back(input.view);
+            asyncResetFiles.push_back({&retainedViews.back()->input(), &*retainedViews.back(),
+                                       input.inputOrdinal, tokensPtr, std::move(model.structure)});
+        }
     });
+    if (runProjectAsyncResetPass && !asyncResetFiles.empty()) {
+        checkCombinationalOutputUsedAsAsyncResetProject(result, asyncResetFiles);
+    }
 }
 
 void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
     std::span<const core::SourceFile> sources,const AnalysisOptions& options,
-    const FrontendInputMap& inputs) {
+    const FrontendInputMap& inputs,
+    const std::vector<Violation>* inheritedFacts = nullptr,
+    const parser::ParseCacheState* sharedParseParent = nullptr,
+    const StandardEvalCacheState* sharedEvalParent = nullptr,
+    const detail::VerilogProjectParamEnvs* prebuiltParamEnvs = nullptr) {
     (void)options;
     std::optional<ExpandedWidthProject> widthProjectFallback;
     const auto& widthProject = cachedExpandedWidthProject(sources, inputs, widthProjectFallback);
-    forExpandedRuleRoots(result,sources,inputs,[&](const ExpandedRuleInput& input) {
-        const auto& source=input.source;
-        const auto tokensPtr=standardTokensView(source);
-        const auto& tokens=*tokensPtr;
-        AnalysisResult model;
-        model.structure=parser::parseDesignUnits(source);
-        for(auto& timing:parser::extractTimingInfo(source))mergeTimingInfo(model,std::move(timing));
-        // Inherited generic facts refer to the same parsed root. Restore their
-        // parsed coordinates for process joins, never the coarse display origin.
-        for(const auto& violation:result.violations) {
-            if(!violation.identity||violation.identity->inputOrdinal!=input.inputOrdinal||
-               violation.identity->producer!=violation.ruleId)continue;
-            auto parsed=violation;
-            parsed.file=violation.identity->parsedLocation.file;
-            parsed.line=violation.identity->parsedLocation.line;
-            parsed.column=violation.identity->parsedLocation.column;
-            model.violations.push_back(std::move(parsed));
+
+    // M2-03 / C-CL04: Pre-index frozen generic semantic facts by inputOrdinal ONCE
+    // from an explicit immutable snapshot (when provided) instead of reading a mutating
+    // or empty worker-local result.violations, guaranteeing 100% identical A-7-1
+    // (GJB10157.7.2.3) results across 1, 2, 8, and default thread counts.
+    const auto& factSource = inheritedFacts ? *inheritedFacts : result.violations;
+    std::unordered_map<std::size_t, std::vector<Violation>> inheritedByOrdinal;
+    for (const auto& violation : factSource) {
+        if (!violation.identity || violation.identity->producer != violation.ruleId) continue;
+        auto parsed = violation;
+        parsed.file = violation.identity->parsedLocation.file;
+        parsed.line = violation.identity->parsedLocation.line;
+        parsed.column = violation.identity->parsedLocation.column;
+        inheritedByOrdinal[violation.identity->inputOrdinal].push_back(std::move(parsed));
+    }
+
+    struct AdmittedRoot {
+        std::size_t inputOrdinal{0};
+        const parser::FrontendSourceView* view{nullptr};
+    };
+    std::vector<AdmittedRoot> roots;
+    roots.reserve(sources.size());
+    std::vector<std::optional<parser::FrontendSourceView>> fallbackViews;
+    if (!activeStandardEvalCache) fallbackViews.resize(sources.size());
+    for (std::size_t idx = 0; idx < sources.size(); ++idx) {
+        const auto& original = sources[idx];
+        if (original.language() != core::HdlLanguage::Verilog &&
+            original.language() != core::HdlLanguage::SystemVerilog) continue;
+        const auto found = inputs.find(&original);
+        if (found == inputs.end() || !found->second) continue;
+        std::optional<parser::FrontendSourceView> dummy;
+        auto& fb = fallbackViews.empty() ? dummy : fallbackViews[idx];
+        const auto& view = cachedFrontendSourceView(original, *found->second, fb);
+        if (!view.admitted()) continue;
+        roots.push_back(AdmittedRoot{idx, &view});
+    }
+
+    std::optional<detail::VerilogProjectParamEnvs> localParamEnvs;
+    if (!prebuiltParamEnvs) {
+        std::vector<std::shared_ptr<const std::vector<parser::HdlToken>>> projectTokenOwners;
+        std::vector<const std::vector<parser::HdlToken>*> projectTokenPtrs;
+        projectTokenOwners.reserve(roots.size());
+        projectTokenPtrs.reserve(roots.size());
+        for (const auto& root : roots) {
+            auto tokPtr = standardTokensView(root.view->input());
+            projectTokenPtrs.push_back(tokPtr.get());
+            projectTokenOwners.push_back(std::move(tokPtr));
         }
-        const auto inherited=model.violations.size();
-        checkLatchMixedWithCombinationalLogic(model,source,tokens);
-        checkCombinationalTristateEnable(model,source,tokens,widthProject);
-        checkInternalVerilogTristate(model,source,tokens);
+        const std::optional<std::string> configuredTop =
+            options.topModule ? std::optional<std::string>(configuredVerilogTop(*options.topModule)) : std::nullopt;
+        localParamEnvs = detail::VerilogProjectParamEnvs::build(projectTokenPtrs, configuredTop);
+    }
+    const auto& projectParamEnvs = prebuiltParamEnvs ? *prebuiltParamEnvs : *localParamEnvs;
+
+    auto processRoot = [&](const AdmittedRoot& root, AnalysisResult& out) {
+        const auto& view = *root.view;
+        const auto& source = view.input();
+        const auto tokensPtr = standardTokensView(source);
+        const auto& tokens = *tokensPtr;
+        AnalysisResult model;
+        model.structure = *parser::parseDesignUnitsView(source);
+        for (auto& timing : parser::extractTimingInfo(source)) mergeTimingInfo(model, std::move(timing));
+        if (const auto it = inheritedByOrdinal.find(root.inputOrdinal); it != inheritedByOrdinal.end()) {
+            model.violations = it->second;
+        }
+        const auto inherited = model.violations.size();
+        checkLatchMixedWithCombinationalLogic(model, source, tokens);
+        checkCombinationalTristateEnable(model, source, tokens, widthProject);
+        checkInternalVerilogTristate(model, source, tokens);
         checkAlwaysIfElseNative(model, source, tokens);
         checkDefinitelyEmptyVerilogFor(model, source, tokens);
         checkForBodyRuntimeArithmetic(model, source, tokens);
@@ -4019,11 +4269,7 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
             emit(model, "GJB10157.8.6", source, tokens[index].line,
                  tokens[index].column,
                  "显式位宽小于字面量所需位数（二进制前导零及未知位计入位数）");
-        // These native predicates consume AST/module/process/function
-        // structures. Run their bounded adapters only on the configured
-        // active branch, so an inactive directive arm cannot create a
-        // finding and an active arm is not discarded wholesale.
-        for (const auto index : detail::VerilogOverrideAssignments(tokens).find())
+        for (const auto index : detail::VerilogOverrideAssignments(tokens, &projectParamEnvs).find())
             emit(model, "GJB10157.9.1.5", source,
                  tokens[index].line, tokens[index].column,
                  "同一控制路径中对相同信号位重复赋值，后一次赋值覆盖前一次");
@@ -4034,14 +4280,18 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
                 tokens[i + 2].text != "(") continue;
             const auto close = closeParen(tokens, i + 2);
             if (close == tokens.size()) continue;
-            const bool hasOrOperator = std::ranges::any_of(
+            const bool hasEventOp = std::ranges::any_of(
                 tokens.begin() + static_cast<std::ptrdiff_t>(i + 3),
                 tokens.begin() + static_cast<std::ptrdiff_t>(close),
-                [](const auto& token) { return token.text == "|" || token.text == "||"; });
-            if (hasOrOperator)
+                [](const auto& token) {
+                    return token.text == "|" || token.text == "||" ||
+                           token.text == "&" || token.text == "^" ||
+                           token.text == "^~" || token.text == "~^";
+                });
+            if (hasEventOp)
                 emit(model, "GJB10157.9.2.5", source,
                      tokens[i].line, tokens[i].column,
-                     "显式敏感列表使用了 | 或 || 连接事件，应使用 or 或逗号分隔");
+                     "显式敏感列表使用了按位或逻辑连接符，应使用 or 或逗号分隔");
             i = close;
         }
         const VerilogConstantExpressions activeConstants(tokens);
@@ -4055,12 +4305,7 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
             emit(model, "GJB10157.9.3.6", source,
                  tokens[index].line, tokens[index].column,
                  "避免在repeat语句表达式中使用变量.");
-        const auto recursion = detail::functionRecursion(
-            source, tokens);
-        // Native R-12-5 stores one finding per distinct cycle-member set,
-        // locates it at the first function in the discovered path, and
-        // formats the complete module/function path. Its internal text
-        // says Warning, but the official mandatory profile remains Error.
+        const auto recursion = detail::functionRecursion(source, tokens);
         for (const auto& cycle : recursion.cycles) {
             if (cycle.functions.empty()) continue;
             const auto function = cycle.functions.front();
@@ -4079,6 +4324,41 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
                  tokens[index].line, tokens[index].column,
                  message);
         }
+        if (recursion.incomplete) {
+            std::string reasonCode;
+            std::string detailMsg;
+            const std::string fileLabel = core::pathToUtf8(source.path().filename());
+            if (recursion.ffiFailed) {
+                reasonCode = "rust_graph_cycles_ffi_failed";
+                detailMsg = "文件 " + fileLabel + " 递归图分析 FFI 执行异常：" +
+                    (recursion.ffiErrorDetail.empty() ? "返回空指针或不一致结构" : recursion.ffiErrorDetail);
+            } else if (recursion.nodeLimitExceeded) {
+                reasonCode = "node_limit_exceeded";
+                detailMsg = "文件 " + fileLabel + " 函数调用图节点数(" +
+                    std::to_string(recursion.nodeCount) + ")超过上限 " +
+                    std::to_string(recursion.nodeLimit) + "，递归检查已截断，需人工复核";
+            } else if (recursion.unresolvedCallee) {
+                reasonCode = "unresolved_callee";
+                detailMsg = "文件 " + fileLabel + " 存在未解析的外部/限定或宏函数调用，递归检查未覆盖全部调用路径，需人工复核";
+            } else if (recursion.unsupportedConstruct) {
+                reasonCode = "unsupported_construct";
+                detailMsg = "文件 " + fileLabel + " 含 class/extern/pure virtual 函数结构，超出静态递归检查范围，需人工复核";
+            } else {
+                reasonCode = "syntax_truncated";
+                detailMsg = "文件 " + fileLabel + " 函数或模块语法边界未闭合，递归检查未完成，需人工复核";
+            }
+            auto& note = out.incompleteRuleNotes["GJB10157.9.3.5"];
+            if (note.reasonCode.empty() || reasonCode == "rust_graph_cycles_ffi_failed" || reasonCode == "node_limit_exceeded") {
+                note.reasonCode = reasonCode;
+            } else if (note.reasonCode.find(reasonCode) == std::string::npos) {
+                note.reasonCode += "," + reasonCode;
+            }
+            if (note.detail.empty()) {
+                note.detail = detailMsg;
+            } else if (note.detail.find(detailMsg) == std::string::npos) {
+                note.detail += "；" + detailMsg;
+            }
+        }
         for (const auto index :
              VerilogIndexChecks(source, tokens).complexIndexIndices())
             emit(model, "GJB10157.9.4.10", source,
@@ -4088,9 +4368,6 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
             emit(model, "GJB10157.9.4.3", source,
                  tokens[index].line, tokens[index].column,
                  "禁止在function语句中使用非阻塞赋值.");
-        // Native R-13-4 emits at the ASSIGN_EQ first child and uses a
-        // distinct function/task prefix followed by the normalized signal
-        // name and the shared suffix. The inventory severity is Warning.
         for (const auto& write : detail::globalRegBlockingWrites(tokens)) {
             const auto& token = tokens[write.token];
             emit(model, "GJB10157.9.4.4", source, token.line, token.column,
@@ -4098,8 +4375,6 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
                                               "在task语句中，禁止对全局信号"} +
                      write.signal + "进行赋值");
         }
-        // Native R-13-5 reports the assignment root location and embeds
-        // both independently inferred child widths in this exact text.
         for (const auto& mismatch : detail::functionReturnWidthMismatches(tokens)) {
             const auto& token = tokens[mismatch.token];
             emit(model, "GJB10157.9.4.5", source, token.line, token.column,
@@ -4108,8 +4383,6 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
                      "与输入信号的位宽" + std::to_string(mismatch.inputWidth) +
                      "不一致");
         }
-        // Native R-13-6 formats widths in assignment-child order and
-        // appends the internal task formal's source name by direction.
         for (const auto& mismatch : detail::taskArgumentWidthMismatches(tokens)) {
             const auto& token = tokens[mismatch.token];
             emit(model, "GJB10157.9.4.6", source, token.line, token.column,
@@ -4120,11 +4393,7 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
                           "，任务输入：" : "，任务输出：") +
                      mismatch.formalName);
         }
-        // Native 8.4/8.5 and 9.2.2/9.2.4/9.2.8/9.2.9 consume
-        // expression/case nodes produced by the frontend. Run the bounded
-        // source adapters on the immutable expanded branch. Offsets address
-        // that input; native source-line gates resolve through input.view.
-        expressionChecks(model, source, tokens, false,&input.view);
+        expressionChecks(model, source, tokens, false, &view);
         unsigned activeModuleDepth = 0;
         unsigned activeTaskDepth = 0;
         unsigned activeSubprogramDepth = 0;
@@ -4161,6 +4430,20 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
                 emit(model, "GJB10157.9.4.1", source, token.line, token.column,
                      "task 中使用了前置 # 延时控制语句");
             }
+            if (activeTaskDepth != 0 && token.text == "@" &&
+                !assignmentDelay &&
+                !(i > 0 && tokens[i - 1].kind == parser::HdlTokenKind::Identifier &&
+                  tokens[i - 1].text == "always")) {
+                emit(model, "GJB10157.9.4.1", source, token.line, token.column,
+                     "task 中使用了事件控制语句 @");
+            }
+            if (activeTaskDepth != 0 &&
+                token.kind == parser::HdlTokenKind::Identifier &&
+                token.text == "wait" &&
+                i + 1 < tokens.size() && tokens[i + 1].text == "(") {
+                emit(model, "GJB10157.9.4.1", source, token.line, token.column,
+                     "task 中使用了 wait 等待控制语句");
+            }
             if (token.text == "initial" &&
                 token.kind == parser::HdlTokenKind::Identifier &&
                 activeModuleDepth != 0 && activeSubprogramDepth == 0) {
@@ -4169,10 +4452,63 @@ void checkExpandedControlAndSubprogramRules(AnalysisResult& result,
             }
         }
 
-        result.violations.insert(result.violations.end(),
-            std::make_move_iterator(model.violations.begin()+static_cast<std::ptrdiff_t>(inherited)),
+        const auto outFirst = out.violations.size();
+        out.violations.insert(out.violations.end(),
+            std::make_move_iterator(model.violations.begin() + static_cast<std::ptrdiff_t>(inherited)),
             std::make_move_iterator(model.violations.end()));
-    });
+        for (auto at = outFirst; at < out.violations.size(); ++at) {
+            auto& violation = out.violations[at];
+            const auto mapped = view.reportLocation(violation.line, violation.column);
+            violation.identity = DiagnosticIdentity{
+                root.inputOrdinal, "expanded:" + violation.ruleId, at - outFirst,
+                {view.input().path(), violation.line, violation.column, 0}, !mapped.exactToken};
+            violation.file = mapped.location.file;
+            violation.line = mapped.location.line;
+            violation.column = mapped.location.column;
+        }
+    };
+
+    const std::size_t workers = std::min<std::size_t>(roots.size(), effectiveEvalWorkerThreads());
+    if (roots.size() >= 4 && workers >= 2) {
+        std::vector<AnalysisResult> perRoot(roots.size());
+        std::atomic<std::size_t> nextRoot{0};
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+        for (std::size_t w = 0; w < workers; ++w) {
+            threads.emplace_back([&] {
+                parser::ParseCacheScope workerParseCache(sharedParseParent);
+                StandardEvalCacheScope workerEvalCache(sharedEvalParent);
+                for (;;) {
+                    const auto slot = nextRoot.fetch_add(1, std::memory_order_relaxed);
+                    if (slot >= roots.size()) break;
+                    processRoot(roots[slot], perRoot[slot]);
+                }
+            });
+        }
+        for (auto& t : threads) t.join();
+        for (auto& batch : perRoot) {
+            result.violations.insert(result.violations.end(),
+                                     std::make_move_iterator(batch.violations.begin()),
+                                     std::make_move_iterator(batch.violations.end()));
+            for (const auto& [clauseId, inc] : batch.incompleteRuleNotes) {
+                auto& dst = result.incompleteRuleNotes[clauseId];
+                if (dst.reasonCode.empty() || inc.reasonCode == "node_limit_exceeded") {
+                    dst.reasonCode = inc.reasonCode;
+                } else if (!inc.reasonCode.empty() && dst.reasonCode.find(inc.reasonCode) == std::string::npos) {
+                    dst.reasonCode += "," + inc.reasonCode;
+                }
+                if (dst.detail.empty()) {
+                    dst.detail = inc.detail;
+                } else if (!inc.detail.empty() && dst.detail.find(inc.detail) == std::string::npos) {
+                    dst.detail += "；" + inc.detail;
+                }
+            }
+        }
+    } else {
+        for (const auto& root : roots) {
+            processRoot(root, result);
+        }
+    }
 }
 
 void checkExpandedPortAndTopRules(AnalysisResult& result,
@@ -4236,7 +4572,9 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                   std::string_view standardId, const AnalysisOptions& options,
                   const parser::FrontendPreprocessorResult* expandedFrontend,
                   const std::map<std::string,std::size_t>& frontendModules,
-                  bool frontendModuleIndexKnown) {
+                  bool frontendModuleIndexKnown,
+                  const std::vector<Violation>& frozenGenericFacts,
+                  const detail::VhdlTriStateProjectContext* vhdlTriStateProjectCtx = nullptr) {
     const bool vhdl = standardId == "GJB9765-2020";
     const auto lines = linesOf(source.content());
     const auto tokensPtr = standardTokensView(source);
@@ -4246,8 +4584,11 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
     // to use source/tokens below. VHDL does not consume this Verilog branch.
     auto preprocessed = parser::preprocess(
         source, {options.includeDirectories, options.defines},expandedFrontend);
-    const auto activeTokens = preprocessed.issues.empty()
-        ? standardTokens(preprocessed.source) : std::vector<parser::HdlToken>{};
+    const auto activeTokensPtr = preprocessed.issues.empty()
+        ? standardTokensView(preprocessed.source)
+        : std::shared_ptr<const std::vector<parser::HdlToken>>{};
+    static const std::vector<parser::HdlToken> kEmptyStandardTokens;
+    const auto& activeTokens = activeTokensPtr ? *activeTokensPtr : kEmptyStandardTokens;
     if (expandedFrontend) {
         const auto& frontend=*expandedFrontend;
         for (const auto& issue:frontend.issues) {
@@ -4261,7 +4602,8 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                 issue.location.file,issue.location.line,issue.location.column,std::nullopt,std::nullopt});
         }
         if (frontend.issues.empty()) {
-            const auto expandedTokens=standardTokens(frontend.source);
+            const auto expandedTokensPtr = standardTokensView(frontend.source);
+            const auto& expandedTokens = *expandedTokensPtr;
             const auto shape=scanVerilogNamingShape(frontend.source,expandedTokens);
             // Count expanded owners across every source in this analysis, not
             // the raw structure or just this physical root. Include files and
@@ -4331,44 +4673,123 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                      issue.signal.value_or(""));
     }
     if (!vhdl) {
-        bool inBlockComment = false;
-        for (std::size_t index = 0; index < lines.size(); ++index) {
-            const auto& line = lines[index];
-            std::size_t comment = std::string::npos;
-            for (std::size_t pos = 0; pos < line.size(); ++pos) {
-                const char c = line[pos];
-                const char next = pos + 1 < line.size() ? line[pos + 1] : '\0';
-                if (inBlockComment) {
-                    if (c == '*' && next == '/') {
-                        inBlockComment = false;
-                        ++pos;
+        static const std::set<std::string> pragmaProducers{
+            "synopsys", "synthesis", "pragma", "cadence", "ambit",
+            "exemplar", "altera", "xilinx", "mentor", "translate", "rtl_synthesis"
+        };
+        static const std::set<std::string> resetDirectives{
+            "async_set_reset", "sync_set_reset",
+            "async_set_reset_local", "sync_set_reset_local",
+            "async_set_reset_local_all", "sync_set_reset_local_all"
+        };
+        const auto matchResetPragma = [&](std::string_view commentContent,
+                                          std::size_t baseOffset) -> std::optional<std::size_t> {
+            std::size_t p = 0;
+            while (p < commentContent.size() &&
+                   (commentContent[p] == ' ' || commentContent[p] == '\t')) ++p;
+            const std::size_t prodStart = p;
+            while (p < commentContent.size() &&
+                   (std::isalnum(static_cast<unsigned char>(commentContent[p])) ||
+                    commentContent[p] == '_')) ++p;
+            if (p == prodStart) return std::nullopt;
+            const std::string producer = lower(std::string(commentContent.substr(prodStart, p - prodStart)));
+            if (!pragmaProducers.contains(producer)) return std::nullopt;
+            while (p < commentContent.size() &&
+                   (commentContent[p] == ' ' || commentContent[p] == '\t')) ++p;
+            const std::size_t dirStart = p;
+            while (p < commentContent.size() &&
+                   (std::isalnum(static_cast<unsigned char>(commentContent[p])) ||
+                    commentContent[p] == '_')) ++p;
+            if (p == dirStart) return std::nullopt;
+            const std::string directive = std::string(commentContent.substr(dirStart, p - dirStart));
+            if (!resetDirectives.contains(directive)) return std::nullopt;
+            return baseOffset + dirStart;
+        };
+        // Consume the exact active preprocessed stream and source-origin map produced
+        // by the product frontend (FrontendPreprocessorSession). Inactive branches,
+        // unincluded headers, and unexpanded macro bodies are never present in
+        // activeFrontend->source, so header `define/`undef/`resetall, nested and
+        // repeated includes, conditional switching, cross-file session macros, and
+        // CLI -D defines all match the real frontend without scanning unconsumed text.
+        std::optional<parser::FrontendPreprocessorResult> fallbackFrontend;
+        const parser::FrontendPreprocessorResult* activeFrontend = expandedFrontend;
+        if (!activeFrontend) {
+            fallbackFrontend.emplace(parser::expandFrontendSource(
+                source, {options.includeDirectories, options.defines}));
+            activeFrontend = &*fallbackFrontend;
+        }
+        if (activeFrontend && activeFrontend->issues.empty() && !activeFrontend->origins.empty()) {
+            const std::string_view expandedText = activeFrontend->source.content();
+            bool inBlockComment = false;
+            std::size_t lineStart = 0;
+            std::size_t lineIndex = 0;
+            while (lineStart < expandedText.size()) {
+                const std::size_t nl = expandedText.find('\n', lineStart);
+                std::size_t lineEnd = (nl == std::string_view::npos) ? expandedText.size() : nl;
+                if (lineEnd > lineStart && expandedText[lineEnd - 1] == '\r') --lineEnd;
+                const std::string_view line = expandedText.substr(lineStart, lineEnd - lineStart);
+                bool inString = false;
+                std::optional<std::size_t> hitOffset;
+                for (std::size_t pos = 0; pos < line.size(); ++pos) {
+                    const char c = line[pos];
+                    const char next = pos + 1 < line.size() ? line[pos + 1] : '\0';
+                    if (inBlockComment) {
+                        if (c == '*' && next == '/') {
+                            inBlockComment = false;
+                            ++pos;
+                        }
+                        continue;
                     }
-                    continue;
+                    if (inString) {
+                        if (c == '\\' && pos + 1 < line.size()) { ++pos; continue; }
+                        if (c == '"') inString = false;
+                        continue;
+                    }
+                    if (c == '"') { inString = true; continue; }
+                    if (c == '/' && next == '*') {
+                        const std::size_t bodyStart = pos + 2;
+                        const auto endPos = line.find("*/", bodyStart);
+                        if (endPos != std::string_view::npos) {
+                            if (!hitOffset) {
+                                const std::string_view blockBody = line.substr(bodyStart, endPos - bodyStart);
+                                hitOffset = matchResetPragma(blockBody, bodyStart);
+                            }
+                            pos = endPos + 1;
+                        } else {
+                            if (!hitOffset) {
+                                const std::string_view blockBody = line.substr(bodyStart);
+                                hitOffset = matchResetPragma(blockBody, bodyStart);
+                            }
+                            inBlockComment = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (c == '/' && next == '/') {
+                        if (!hitOffset) {
+                            const std::size_t bodyStart = pos + 2;
+                            const std::string_view beforeComment = line.substr(0, pos);
+                            const bool commentOnlyLine =
+                                beforeComment.find_first_not_of(" \t\r") == std::string_view::npos;
+                            const std::string_view commentBody = line.substr(bodyStart);
+                            if (!(commentOnlyLine && looksLikeCommentedRtlCode(commentBody, false))) {
+                                hitOffset = matchResetPragma(commentBody, bodyStart);
+                            }
+                        }
+                        break;
+                    }
                 }
-                if (c == '/' && next == '*') {
-                    inBlockComment = true;
-                    ++pos;
-                    continue;
+                if (hitOffset) {
+                    auto loc = activeFrontend->origin(lineIndex + 1);
+                    if (loc.line > 0 && !loc.file.empty()) {
+                        loc.column = *hitOffset + 1;
+                        emitAtLocation(result, "GJB10157.12.1", loc,
+                                       "禁止使用综合工具改变代码的复位属性.");
+                    }
                 }
-                if (c == '/' && next == '/') {
-                    comment = pos;
-                    break;
-                }
+                lineStart = (nl == std::string_view::npos) ? expandedText.size() : nl + 1;
+                ++lineIndex;
             }
-            if (comment == std::string::npos) continue;
-            // Skip commented-out RTL code lines (e.g. "// // synopsys ..." or "// input rst; // synopsys ...").
-            const std::string_view beforeComment(line.data(), comment);
-            const bool commentOnlyLine = beforeComment.find_first_not_of(" \t\r") == std::string_view::npos;
-            const std::string_view commentBody(line.data() + comment + 2, line.size() - comment - 2);
-            if (commentOnlyLine && looksLikeCommentedRtlCode(commentBody, false)) continue;
-            const auto asyncReset = line.find("async_set_reset", comment);
-            const auto syncReset = asyncReset == std::string::npos
-                ? line.find("sync_set_reset", comment)
-                : std::string::npos;
-            const auto keyword = asyncReset != std::string::npos ? asyncReset : syncReset;
-            if (keyword == std::string::npos) continue;
-            emit(result, "GJB10157.12.1", source, index + 1, keyword + 1,
-                 "禁止使用综合工具改变代码的复位属性.");
         }
     }
     if (!vhdl && preprocessed.issues.empty()) {
@@ -4380,10 +4801,9 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
     if (!vhdl) checkVerilogPortOrder(result, source);
     if (vhdl) {
         std::vector<const parser::DesignUnitInfo*> fileEntities;
-        for (const auto& unit : result.structure) {
-            if (unit.kind == parser::DesignUnitKind::VhdlEntity &&
-                unit.location.file.lexically_normal() == source.path().lexically_normal())
-                fileEntities.push_back(&unit);
+        for (const auto* unitPtr : sourceUnits(result, source)) {
+            if (unitPtr->kind == parser::DesignUnitKind::VhdlEntity)
+                fileEntities.push_back(unitPtr);
         }
         if (fileEntities.size() > 1) {
             for (const auto* entity : fileEntities) {
@@ -4585,88 +5005,8 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
             }
             architecture = bodyBegin;
         }
+        (void)r94StaticNames;
 
-        const auto literalAtom = [&](std::size_t begin, std::size_t end) {
-            if (begin >= end) return false;
-            if (end == begin + 1) {
-                const auto& item = tokens[begin];
-                const auto& value = item.text;
-                return item.kind == parser::HdlTokenKind::Number ||
-                    item.kind == parser::HdlTokenKind::String ||
-                    (value.size() >= 2 &&
-                     ((value.front() == '\'' && value.back() == '\'') ||
-                      (value.front() == '"' && value.back() == '"')));
-            }
-            const bool character = end == begin + 3 && tokens[begin].text == "'" &&
-                tokens[begin + 2].text == "'" &&
-                tokens[begin + 1].offset == tokens[begin].offset + 1 &&
-                tokens[begin + 2].offset == tokens[begin + 1].offset +
-                    tokens[begin + 1].text.size();
-            const bool joinedCharacter = end == begin + 2 && tokens[begin].text == "'" &&
-                tokens[begin + 1].kind == parser::HdlTokenKind::Number &&
-                tokens[begin + 1].text.size() == 2 &&
-                tokens[begin + 1].text.back() == '\'' &&
-                tokens[begin + 1].offset == tokens[begin].offset + 1;
-            return character || joinedCharacter;
-        };
-        const auto nativeStaticRhs = [&](std::size_t begin, std::size_t end,
-                                         const std::set<std::string>& staticNames) {
-            while (begin < end && tokens[begin].text == "(" &&
-                   closeParen(tokens, begin) + 1 == end) {
-                ++begin;
-                --end;
-            }
-            if (literalAtom(begin, end)) return true;
-            if (end == begin + 1 &&
-                tokens[begin].kind == parser::HdlTokenKind::Identifier &&
-                staticNames.contains(lower(tokens[begin].text))) return true;
-
-            // The native AST_CONCAT path immediately accepts a first
-            // AST_OTHERS child; otherwise every direct child must be a literal.
-            if (begin + 2 < end && lower(tokens[begin].text) == "others" &&
-                tokens[begin + 1].text == "=>") return true;
-            std::vector<std::pair<std::size_t, std::size_t>> atoms;
-            auto atom = begin;
-            int depth = 0;
-            for (auto cursor = begin; cursor <= end; ++cursor) {
-                if (cursor < end && tokens[cursor].text == "(") ++depth;
-                else if (cursor < end && tokens[cursor].text == ")" && depth > 0) --depth;
-                const bool separator = cursor == end ||
-                    (depth == 0 && (tokens[cursor].text == "&" ||
-                                    tokens[cursor].text == ","));
-                if (!separator) continue;
-                atoms.push_back({atom, cursor});
-                atom = cursor + 1;
-            }
-            return atoms.size() > 1 && std::ranges::all_of(atoms, [&](const auto& item) {
-                return literalAtom(item.first, item.second);
-            });
-        };
-        const auto directNativeStaticAssignment = [&](std::size_t begin,
-                                                       std::size_t limit,
-                                                       std::size_t architecture) {
-            const auto foundNames = r94StaticNames.find(architecture);
-            const std::set<std::string> emptyNames;
-            const auto& staticNames = foundNames == r94StaticNames.end()
-                ? emptyNames : foundNames->second;
-            for (auto token = begin; token + 2 < limit; ++token) {
-                std::size_t rhs = token + 2;
-                if (tokens[token + 1].text == "<=") {
-                    // already positioned
-                } else if (token + 3 < limit && tokens[token + 1].text == "<" &&
-                           tokens[token + 2].text == "=" &&
-                           tokens[token + 2].offset == tokens[token + 1].offset + 1) {
-                    rhs = token + 3;
-                } else {
-                    continue;
-                }
-                auto finish = rhs;
-                while (finish < limit && tokens[finish].text != ";") ++finish;
-                if (finish >= limit) continue;
-                if (nativeStaticRhs(rhs, finish, staticNames)) return true;
-            }
-            return false;
-        };
         for (std::size_t process = 0; process + 1 < tokens.size(); ++process) {
             if (lower(tokens[process].text) != "process" ||
                 !r94DirectArchitectureToken[process] ||
@@ -4741,19 +5081,14 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                 }
                 if (firstThen >= sourceIf.end) continue;
 
+                std::vector<NativeProcessClock> categoryClocks;
                 if (auto mainEdge = firstEdgeInCondition(sourceIf.begin + 1, firstThen)) {
-                    // Native category 2 stores only the outer main-condition
-                    // relation.  ELSIF and nested linked-source IF clocks are
-                    // internal metadata for neighboring rules.
-                    clocks.push_back(std::move(*mainEdge));
-                    continue;
+                    categoryClocks.push_back(std::move(*mainEdge));
                 }
 
-                // Category 1 walks every direct ELSIF in source order.  Its
-                // static-action flag may be established by the main branch or
-                // a non-edge ELSIF while no *extra* edge record exists.  Once
-                // a second edge has been appended, later non-edge branches no
-                // longer change the category-1/category-4 decision.
+                // Walk every direct ELSIF and ELSE-IF in source order to aggregate all
+                // clock edge triggers in this process (asynchronous reset branches without
+                // rising_edge/falling_edge/'event are naturally excluded by firstEdgeInCondition).
                 std::vector<std::size_t> elsifTokens;
                 std::size_t elseToken = sourceIf.end;
                 unsigned nestedIf = 0;
@@ -4775,12 +5110,6 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                     }
                 }
 
-                const auto firstBranchEnd = !elsifTokens.empty() ? elsifTokens.front()
-                    : elseToken < sourceIf.end ? elseToken : sourceIf.end;
-                bool staticAction = directNativeStaticAssignment(
-                    firstThen + 1, firstBranchEnd, r94ArchitectureAt[process]);
-                std::vector<NativeProcessClock> categoryClocks;
-                std::size_t extraEdges = 0;
                 for (std::size_t branch = 0; branch < elsifTokens.size(); ++branch) {
                     const auto elsifToken = elsifTokens[branch];
                     const auto branchEnd = branch + 1 < elsifTokens.size()
@@ -4796,18 +5125,10 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                     }
                     if (thenToken >= branchEnd) continue;
                     if (auto edge = firstEdgeInCondition(elsifToken + 1, thenToken)) {
-                        if (!categoryClocks.empty()) ++extraEdges;
                         categoryClocks.push_back(std::move(*edge));
-                    } else if (extraEdges == 0) {
-                        staticAction = staticAction || directNativeStaticAssignment(
-                            thenToken + 1, branchEnd, r94ArchitectureAt[process]);
                     }
                 }
 
-                // AST_ELSE may contain several direct source-linked IFs.  The
-                // native loop overwrites its pointer and classifies only the
-                // last such IF; its direct main AST_COND is the relation root.
-                std::optional<TopLevelSourceIf> linkedElseIf;
                 if (elseToken < sourceIf.end) {
                     std::optional<std::size_t> directIf;
                     unsigned elseIfDepth = 0;
@@ -4820,7 +5141,19 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                             if (closing == "if" && elseIfDepth != 0) {
                                 --elseIfDepth;
                                 if (elseIfDepth == 0 && directIf) {
-                                    linkedElseIf = TopLevelSourceIf{*directIf, token};
+                                    auto linkedThen = *directIf + 1;
+                                    conditionDepth = 0;
+                                    for (; linkedThen < token; ++linkedThen) {
+                                        if (tokens[linkedThen].text == "(") ++conditionDepth;
+                                        else if (tokens[linkedThen].text == ")" && conditionDepth > 0)
+                                            --conditionDepth;
+                                        if (conditionDepth == 0 && lower(tokens[linkedThen].text) == "then") break;
+                                    }
+                                    if (linkedThen < token) {
+                                        if (auto edge = firstEdgeInCondition(*directIf + 1, linkedThen)) {
+                                            categoryClocks.push_back(std::move(*edge));
+                                        }
+                                    }
                                     directIf.reset();
                                 }
                             } else if (closing == "case" && elseCaseDepth != 0) {
@@ -4843,30 +5176,8 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                         }
                     }
                 }
-                if (linkedElseIf) {
-                    auto linkedThen = linkedElseIf->begin + 1;
-                    conditionDepth = 0;
-                    for (; linkedThen < linkedElseIf->end; ++linkedThen) {
-                        if (tokens[linkedThen].text == "(") ++conditionDepth;
-                        else if (tokens[linkedThen].text == ")" && conditionDepth > 0)
-                            --conditionDepth;
-                        if (conditionDepth == 0 && lower(tokens[linkedThen].text) == "then") break;
-                    }
-                    if (linkedThen < linkedElseIf->end) {
-                        if (auto edge = firstEdgeInCondition(
-                                linkedElseIf->begin + 1, linkedThen)) {
-                            if (!categoryClocks.empty()) ++extraEdges;
-                            categoryClocks.push_back(std::move(*edge));
-                        } else if (extraEdges == 0) {
-                            staticAction = staticAction || directNativeStaticAssignment(
-                                linkedElseIf->begin, linkedElseIf->end,
-                                r94ArchitectureAt[process]);
-                        }
-                    }
-                }
 
-                if (!staticAction || categoryClocks.empty())
-                    continue; // no edge is key 3; unproven static action is key 4
+                if (categoryClocks.empty()) continue;
                 clocks.insert(clocks.end(), categoryClocks.begin(), categoryClocks.end());
             }
             std::map<std::string, bool> clockEdges;
@@ -5006,7 +5317,7 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
         checkVhdlFsmEnumerationType(result, source, tokens);
         checkVhdlTriStateSharedSource(result, source, tokens);
         checkVhdlCombinationalTriStateEnable(result, source, tokens);
-        checkVhdlMultipleDrivers(result, source, tokens);
+        checkVhdlMultipleDrivers(result, source, tokens, frozenGenericFacts);
         checkVhdlTopLevelInstantiationOnly(result, source, tokens, options);
         checkVhdlComponentPortConnections(result, source, tokens);
         checkVhdlResetPortsNotOpen(result, source, tokens);
@@ -5021,23 +5332,30 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
         checkVhdlSemanticSignalNames(result, source, tokens);
         checkVhdlStatementLabelSuffixes(result, source, tokens);
         const auto vhdlLineKinds = classifySourceLines(source);
-        const auto bChunks = nativeVhdlTextChunks(source.content(), 511);
-        for (std::size_t index = 0; index < bChunks.size(); ++index) {
-            if (index < vhdlLineKinds.size() && vhdlLineKinds[index] == SourceLineKind::CommentedCodeOnly)
-                continue;
-            const auto& chunk = bChunks[index];
-            std::size_t space = std::string::npos;
-            if (chunk.size() > 1 && chunk.back() == '\n' &&
-                chunk[chunk.size() - 2] == ' ')
-                space = chunk.size() - 2;
-            else if (chunk.size() > 2 && chunk.back() == '\n' &&
-                     chunk[chunk.size() - 2] == '\r' &&
-                     chunk[chunk.size() - 3] == ' ')
-                space = chunk.size() - 3;
-            if (space != std::string::npos)
-                emit(result, "GJB9765.4.14.b.2", source, index + 1,
-                     space + 1, "换行前存在多余的 ASCII 空格");
+        // Physical line scan for trailing ASCII space (GJB9765.4.14.b.2 / A-14-4):
+        // preserves exact physical line numbers across LF, CRLF, long lines (>511 bytes),
+        // and final lines without a trailing newline (no 511-byte chunk drift!).
+        {
+            const auto& raw = source.content();
+            std::size_t lineNo = 1;
+            std::size_t lineStart = 0;
+            while (lineStart < raw.size()) {
+                const auto nl = raw.find('\n', lineStart);
+                const std::size_t lineEnd = (nl == std::string::npos) ? raw.size() : nl;
+                std::size_t contentEnd = lineEnd;
+                if (contentEnd > lineStart && raw[contentEnd - 1] == '\r') --contentEnd;
+                const bool commentedCodeOnly = (lineNo - 1 < vhdlLineKinds.size() &&
+                    vhdlLineKinds[lineNo - 1] == SourceLineKind::CommentedCodeOnly);
+                if (!commentedCodeOnly && contentEnd > lineStart && raw[contentEnd - 1] == ' ') {
+                    emit(result, "GJB9765.4.14.b.2", source, lineNo,
+                         (contentEnd - lineStart), "换行前存在多余的 ASCII 空格");
+                }
+                if (nl == std::string::npos) break;
+                lineStart = nl + 1;
+                ++lineNo;
+            }
         }
+        const auto bChunks = nativeVhdlTextChunks(source.content(), 511);
         for (std::size_t index = 0; index < tokens.size(); ++index) {
             if (lower(tokens[index].text) != "process" ||
                 (index > 0 && lower(tokens[index - 1].text) == "end")) continue;
@@ -5202,6 +5520,34 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                     architectureConstants.insert(declaredNames.begin(), declaredNames.end());
                 continue;
             }
+            // Also record VHDL enumeration literals from `type <name> is (<lit1>, <lit2>, ...);`
+            // so qualified enumeration literals like `t_mode'(M0)` are recognized as static constants.
+            if (architectureDeclarations && word == "type" && index + 3 < tokens.size() &&
+                tokens[index + 1].kind == parser::HdlTokenKind::Identifier &&
+                lower(tokens[index + 2].text) == "is" && tokens[index + 3].text == "(") {
+                const auto close = closeParen(tokens, index + 3);
+                if (close < tokens.size()) {
+                    bool allEnumItems = true;
+                    std::vector<std::string> enumLits;
+                    for (auto k = index + 4; k < close; ++k) {
+                        if (tokens[k].text == ",") continue;
+                        if (tokens[k].text == "'" && k + 1 < close &&
+                            tokens[k + 1].text.size() == 2 && tokens[k + 1].text.back() == '\'') {
+                            ++k;
+                            continue;
+                        }
+                        if (tokens[k].kind == parser::HdlTokenKind::Identifier) {
+                            enumLits.push_back(lower(tokens[k].text));
+                            continue;
+                        }
+                        allEnumItems = false;
+                        break;
+                    }
+                    if (allEnumItems)
+                        architectureConstants.insert(enumLits.begin(), enumLits.end());
+                }
+                continue;
+            }
             if (!architectureBody || word != "case" || !startsCaseStatement(index)) continue;
             auto end = index + 1;
             while (end < tokens.size() && lower(tokens[end].text) != "is") ++end;
@@ -5217,6 +5563,19 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
             bool allKnown = true;
             for (auto cursor = begin; cursor < end; ++cursor) {
                 const auto& part = tokens[cursor];
+                // VHDL qualified expression: `<type_mark>'(<expr>)` or `<pkg>.<type_mark>'(<expr>)`.
+                // Penetrate the type mark and apostrophe to evaluate the qualified inner expression!
+                if (part.kind == parser::HdlTokenKind::Identifier) {
+                    auto q = cursor + 1;
+                    while (q + 1 < end && tokens[q].text == "." &&
+                           tokens[q + 1].kind == parser::HdlTokenKind::Identifier) {
+                        q += 2;
+                    }
+                    if (q + 1 < end && tokens[q].text == "'" && tokens[q + 1].text == "(") {
+                        cursor = q; // skip type mark and apostrophe; next iteration consumes '('
+                        continue;
+                    }
+                }
                 // The shared lexer may split a VHDL character literal into
                 // apostrophe plus a one-character token ending in apostrophe.
                 if (part.text == "'" && cursor + 1 < end &&
@@ -5480,62 +5839,346 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                 ++position;
             }
         }
-        for (std::size_t chunkIndex = 0; chunkIndex < cChunks.size(); ++chunkIndex) {
-            const auto& chunk = cChunks[chunkIndex];
-            const auto comment = chunk.find("--");
-            const auto limit = comment == std::string::npos ? chunk.size() : comment;
-            for (std::size_t position = 0; position < limit; ++position) {
-                const auto current = chunk[position];
-                const auto previous = position > 0 ? chunk[position - 1] : '\0';
-                const auto hasNext = position + 1 < chunk.size();
-                const auto next = hasNext ? chunk[position + 1] : '\0';
-                std::size_t width = 0;
-                if (current == '/' && next == '=') {
-                    // The native /= branch rejects a following > before its
-                    // spacing predicate, even though /=> is not valid VHDL.
-                    if (position + 2 < chunk.size() && chunk[position + 2] != '>') width = 2;
-                } else if (hasNext && (current == '+' || current == '-')) {
-                    width = 1;
-                } else if (hasNext && current == '*') {
-                    if (previous != '*' && next != '*') width = 1;
-                } else if (hasNext && current == '/') {
-                    if (next != '=') width = 1;
-                } else if (hasNext && current == '=') {
-                    if (previous != '/' && previous != ':' && previous != '<' && next != '>')
-                        width = 1;
+        // GJB9765.4.14.c.3 (A-14-11): VHDL lexical-boundary-aware operator spacing scan.
+        // Scans the full physical source stream (no 254-byte chunk splitting) while tracking
+        // exact 1-based physical line/column and respecting VHDL strings (with "" escapes and
+        // embedded --), character literals vs attribute/qualified ticks, extended identifiers
+        // (\...\, with \\ escapes), single-line (--) and VHDL-2008 block (/* ... */) comments,
+        // and numeric scientific exponents.
+        {
+            static const std::set<std::string_view> vhdlKeywordsNotPrimary{
+                "abs", "access", "after", "alias", "and", "architecture", "array", "assert",
+                "assume", "assume_guarantee", "attribute", "begin", "block", "body", "buffer",
+                "bus", "case", "component", "configuration", "constant", "context", "cover",
+                "default", "disconnect", "downto", "else", "elsif", "end", "entity", "exit",
+                "fairness", "file", "for", "force", "function", "generate", "generic", "group",
+                "guarded", "if", "impure", "in", "inertial", "inout", "is", "label", "library",
+                "linkage", "literal", "loop", "map", "mod", "nand", "new", "next", "nor", "not",
+                "null", "of", "on", "open", "or", "others", "out", "package", "parameter", "port",
+                "postponed", "procedure", "process", "property", "protected", "pure", "range",
+                "record", "register", "reject", "release", "rem", "report", "restrict",
+                "restrict_guarantee", "return", "rol", "ror", "select", "sequence", "severity",
+                "shared", "signal", "sla", "sll", "sra", "srl", "strong", "subtype", "then",
+                "to", "transport", "type", "unaffected", "units", "until", "use", "variable",
+                "vmode", "vprop", "vunit", "wait", "when", "while", "with", "xnor", "xor"
+            };
+            const auto& raw = source.content();
+            const std::size_t n = raw.size();
+            const auto separated = [](char value) {
+                return value == ' ' || value == '\t';
+            };
+            const auto isIdentStart = [](unsigned char ch) {
+                return std::isalpha(ch) || ch == '_';
+            };
+            const auto isIdentChar = [](unsigned char ch) {
+                return std::isalnum(ch) || ch == '_';
+            };
+            const auto utf8CharLen = [&](std::size_t pos) -> std::size_t {
+                if (pos >= n) return 0;
+                const unsigned char b = static_cast<unsigned char>(raw[pos]);
+                if (b < 0x80) return 1;
+                if ((b & 0xE0) == 0xC0 && pos + 1 < n) return 2;
+                if ((b & 0xF0) == 0xE0 && pos + 2 < n) return 3;
+                if ((b & 0xF8) == 0xF0 && pos + 3 < n) return 4;
+                return 1;
+            };
+
+            std::size_t line = 1;
+            std::size_t col = 1;
+            bool prevWasPrimary = false;
+
+            std::size_t i = 0;
+            while (i < n) {
+                const char c = raw[i];
+                const char next = (i + 1 < n) ? raw[i + 1] : '\0';
+
+                // Physical line endings (CRLF and LF)
+                if (c == '\r' && next == '\n') {
+                    i += 2;
+                    ++line;
+                    col = 1;
+                    prevWasPrimary = false;
+                    continue;
                 }
-                if (width == 0) continue;
-                const auto separated = [](char value) {
-                    return value == ' ' || value == '\t';
-                };
-                const bool leftSeparated = position > 0 && separated(previous);
-                const bool rightSeparated = position + width < chunk.size() &&
-                    separated(chunk[position + width]);
-                if (!leftSeparated || !rightSeparated) {
-                    const auto op = chunk.substr(position, width);
-                    emit(result, "GJB9765.4.14.c.3", source,
-                         chunkIndex + 1, position + 1,
-                         "运算符 " + op + " 两侧应保留空格或 Tab");
+                if (c == '\n') {
+                    ++i;
+                    ++line;
+                    col = 1;
+                    prevWasPrimary = false;
+                    continue;
                 }
-                if (width == 2) ++position;
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') {
+                    ++i;
+                    ++col;
+                    continue;
+                }
+
+                // Single-line VHDL comment `-- ...`
+                if (c == '-' && next == '-') {
+                    i += 2;
+                    col += 2;
+                    while (i < n && raw[i] != '\n' && !(raw[i] == '\r' && i + 1 < n && raw[i + 1] == '\n')) {
+                        ++i;
+                        ++col;
+                    }
+                    continue;
+                }
+
+                // VHDL-2008 block comment `/* ... */` (preserving exact physical line & col!)
+                if (c == '/' && next == '*') {
+                    i += 2;
+                    col += 2;
+                    while (i < n) {
+                        if (raw[i] == '*' && i + 1 < n && raw[i + 1] == '/') {
+                            i += 2;
+                            col += 2;
+                            break;
+                        }
+                        if (raw[i] == '\r' && i + 1 < n && raw[i + 1] == '\n') {
+                            i += 2;
+                            ++line;
+                            col = 1;
+                            prevWasPrimary = false;
+                            continue;
+                        }
+                        if (raw[i] == '\n') {
+                            ++i;
+                            ++line;
+                            col = 1;
+                            prevWasPrimary = false;
+                            continue;
+                        }
+                        ++i;
+                        ++col;
+                    }
+                    continue;
+                }
+
+                // Double-quoted VHDL string / bit-string literal `"..."` (with `""` escapes)
+                if (c == '"') {
+                    ++i;
+                    ++col;
+                    while (i < n) {
+                        if (raw[i] == '"') {
+                            if (i + 1 < n && raw[i + 1] == '"') {
+                                i += 2;
+                                col += 2;
+                                continue;
+                            }
+                            ++i;
+                            ++col;
+                            break;
+                        }
+                        if (raw[i] == '\n' || (raw[i] == '\r' && i + 1 < n && raw[i + 1] == '\n')) {
+                            break; // Unterminated string recovers cleanly at EOL
+                        }
+                        ++i;
+                        ++col;
+                    }
+                    prevWasPrimary = true;
+                    continue;
+                }
+
+                // VHDL extended identifier `\...\`, with `\\` escapes
+                if (c == '\\') {
+                    ++i;
+                    ++col;
+                    while (i < n) {
+                        if (raw[i] == '\\') {
+                            if (i + 1 < n && raw[i + 1] == '\\') {
+                                i += 2;
+                                col += 2;
+                                continue;
+                            }
+                            ++i;
+                            ++col;
+                            break;
+                        }
+                        if (raw[i] == '\n' || (raw[i] == '\r' && i + 1 < n && raw[i + 1] == '\n')) {
+                            break;
+                        }
+                        ++i;
+                        ++col;
+                    }
+                    prevWasPrimary = true;
+                    continue;
+                }
+
+                // VHDL character literal `'c'` vs attribute/qualified-expression tick `'`
+                if (c == '\'') {
+                    if (!prevWasPrimary && i + 1 < n && raw[i + 1] != '\n' && raw[i + 1] != '\r') {
+                        const std::size_t chLen = utf8CharLen(i + 1);
+                        if (chLen > 0 && i + 1 + chLen < n && raw[i + 1 + chLen] == '\'') {
+                            const std::size_t step = 2 + chLen;
+                            i += step;
+                            col += step;
+                            prevWasPrimary = true;
+                            continue;
+                        }
+                    }
+                    // Attribute / qualified expression tick
+                    ++i;
+                    ++col;
+                    prevWasPrimary = false;
+                    continue;
+                }
+
+                // Identifier or keyword (note: bit-string base specifier immediately before `"` is handled on next iter)
+                if (isIdentStart(static_cast<unsigned char>(c))) {
+                    const std::size_t start = i;
+                    while (i < n && isIdentChar(static_cast<unsigned char>(raw[i]))) {
+                        ++i;
+                        ++col;
+                    }
+                    const std::string word = lower(raw.substr(start, i - start));
+                    prevWasPrimary = !vhdlKeywordsNotPrimary.contains(word);
+                    continue;
+                }
+
+                // Numeric literal (including based literals `16#...#` and scientific exponents `1.0e-5`, `1E+3`)
+                if (std::isdigit(static_cast<unsigned char>(c))) {
+                    while (i < n && (std::isdigit(static_cast<unsigned char>(raw[i])) || raw[i] == '_')) {
+                        ++i;
+                        ++col;
+                    }
+                    if (i < n && raw[i] == '#') {
+                        ++i;
+                        ++col;
+                        while (i < n && raw[i] != '#' && raw[i] != '\n' && raw[i] != '\r') {
+                            ++i;
+                            ++col;
+                        }
+                        if (i < n && raw[i] == '#') {
+                            ++i;
+                            ++col;
+                        }
+                    } else if (i + 1 < n && raw[i] == '.' && std::isdigit(static_cast<unsigned char>(raw[i + 1]))) {
+                        ++i;
+                        ++col;
+                        while (i < n && (std::isdigit(static_cast<unsigned char>(raw[i])) || raw[i] == '_')) {
+                            ++i;
+                            ++col;
+                        }
+                    }
+                    if (i < n && (raw[i] == 'e' || raw[i] == 'E')) {
+                        std::size_t look = i + 1;
+                        if (look < n && (raw[look] == '+' || raw[look] == '-')) ++look;
+                        if (look < n && std::isdigit(static_cast<unsigned char>(raw[look]))) {
+                            const std::size_t adv = look - i;
+                            i = look;
+                            col += adv;
+                            while (i < n && (std::isdigit(static_cast<unsigned char>(raw[i])) || raw[i] == '_')) {
+                                ++i;
+                                ++col;
+                            }
+                        }
+                    }
+                    prevWasPrimary = true;
+                    continue;
+                }
+
+                // Compound non-c.3 delimiters / operators (skip atomically so inner chars aren't misread as bare `=`/`/`/`*`)
+                if ((c == '<' && (next == '=' || next == '>')) ||
+                    (c == ':' && next == '=') ||
+                    (c == '=' && next == '>') ||
+                    (c == '*' && next == '*') ||
+                    (c == '>' && next == '=') ||
+                    (c == '?' && (next == '=' || next == '?'))) {
+                    i += 2;
+                    col += 2;
+                    prevWasPrimary = false;
+                    continue;
+                }
+                if (c == '?' && ((next == '/' && i + 2 < n && raw[i + 2] == '=') ||
+                                 (next == '<' && i + 2 < n && raw[i + 2] == '=') ||
+                                 (next == '>' && i + 2 < n && raw[i + 2] == '='))) {
+                    i += 3;
+                    col += 3;
+                    prevWasPrimary = false;
+                    continue;
+                }
+
+                // Real VHDL operators checked by GJB9765.4.14.c.3 (`A-14-11`): `/=`, `+`, `-`, `*`, `/`, `=`
+                std::size_t opWidth = 0;
+                if (c == '/' && next == '=') {
+                    if (!(i + 2 < n && raw[i + 2] == '>')) opWidth = 2;
+                } else if (c == '+' || c == '-' || c == '*' || c == '/' || c == '=') {
+                    opWidth = 1;
+                }
+                if (opWidth > 0) {
+                    const bool leftSeparated = (i > 0 && separated(raw[i - 1]));
+                    const bool rightSeparated = (i + opWidth < n && separated(raw[i + opWidth]));
+                    if (!leftSeparated || !rightSeparated) {
+                        const std::string op = raw.substr(i, opWidth);
+                        emit(result, "GJB9765.4.14.c.3", source, line, col,
+                             "运算符 " + op + " 两侧应保留空格或 Tab");
+                    }
+                    i += opWidth;
+                    col += opWidth;
+                    prevWasPrimary = false;
+                    continue;
+                }
+
+                // Closing delimiters can precede an attribute tick (e.g. `arr(0)'high+1`)
+                prevWasPrimary = (c == ')' || c == ']');
+                ++i;
+                ++col;
             }
         }
+        const auto isAbsoluteVhdlPath = [](std::string_view quoted) -> bool {
+            std::string_view p = quoted;
+            if (p.size() >= 2 && p.front() == '"' && p.back() == '"')
+                p = p.substr(1, p.size() - 2);
+            if (p.empty()) return false;
+            if (p.front() == '/') return true;
+            if (p.size() >= 2 && p[0] == '\\' && p[1] == '\\') return true;
+            if (p.size() >= 3 && std::isalpha(static_cast<unsigned char>(p[0])) &&
+                p[1] == ':' && (p[2] == '/' || p[2] == '\\')) return true;
+            if (p.find("://") != std::string_view::npos) return true;
+            return false;
+        };
         for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {
-            if (tokens[i].kind != parser::HdlTokenKind::Identifier ||
-                lower(tokens[i].text) != "file_open" || tokens[i + 1].text != "(") continue;
-            const auto close = closeParen(tokens, i + 1);
-            if (close == tokens.size()) continue;
-            int depth = 1;
-            for (auto j = i + 2; j < close; ++j) {
-                if (tokens[j].text == "(") { ++depth; continue; }
-                if (tokens[j].text == ")") { --depth; continue; }
-                if (depth != 1 || tokens[j].kind != parser::HdlTokenKind::String) continue;
-                const auto& literal = tokens[j].text;
-                if (literal.find(":/") == std::string::npos &&
-                    literal.find(":\\") == std::string::npos) continue;
-                emit(result, "GJB9765.4.14.d.4", source,
-                     tokens[j].line, tokens[j].column,
-                     "FILE_OPEN 使用了含盘符或协议前缀的路径字面量：" + literal);
+            if (tokens[i].kind != parser::HdlTokenKind::Identifier) continue;
+            const auto kw = lower(tokens[i].text);
+            if (kw == "file_open" && tokens[i + 1].text == "(") {
+                const auto close = closeParen(tokens, i + 1);
+                if (close == tokens.size()) continue;
+                int depth = 1;
+                for (auto j = i + 2; j < close; ++j) {
+                    if (tokens[j].text == "(") { ++depth; continue; }
+                    if (tokens[j].text == ")") { --depth; continue; }
+                    if (depth != 1 || tokens[j].kind != parser::HdlTokenKind::String) continue;
+                    const auto& literal = tokens[j].text;
+                    if (!isAbsoluteVhdlPath(literal)) continue;
+                    emit(result, "GJB9765.4.14.d.4", source,
+                         tokens[j].line, tokens[j].column,
+                         "FILE_OPEN 使用了绝对路径字面量：" + literal);
+                }
+            } else if (kw == "file" &&
+                       (i + 1 < tokens.size() && lower(tokens[i + 1].text) != "of")) {
+                // VHDL file object declaration: `file <name> : <type> [open <mode>] is "<path>";`
+                // Distinguish from file type declaration (`type T is file of ...`) via following `of`,
+                // so a file object declared directly after `architecture/process/package ... is` is never skipped.
+                bool sawColon = false;
+                int depth = 0;
+                for (auto j = i + 1; j < tokens.size(); ++j) {
+                    if (tokens[j].text == "(") { ++depth; continue; }
+                    if (tokens[j].text == ")") { if (depth > 0) --depth; continue; }
+                    if (depth != 0) continue;
+                    if (tokens[j].text == ";") break;
+                    if (tokens[j].text == ":") { sawColon = true; continue; }
+                    if (sawColon && tokens[j].kind == parser::HdlTokenKind::Identifier &&
+                        lower(tokens[j].text) == "is" && j + 1 < tokens.size() &&
+                        tokens[j + 1].kind == parser::HdlTokenKind::String) {
+                        const auto& literal = tokens[j + 1].text;
+                        if (isAbsoluteVhdlPath(literal)) {
+                            emit(result, "GJB9765.4.14.d.4", source,
+                                 tokens[j + 1].line, tokens[j + 1].column,
+                                 "file 声明使用了绝对路径字面量：" + literal);
+                        }
+                        break;
+                    }
+                }
             }
         }
         const auto rawTokensPtr = parser::tokenizeView(source);
@@ -5582,7 +6225,7 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
             }
             for (const auto& feedback : VerilogGateFeedback(activeTokens).findings(false)) {
                 const auto& token = activeTokens[feedback.token];
-                const bool alreadyReported = std::ranges::any_of(result.violations,
+                const bool alreadyReported = std::ranges::any_of(frozenGenericFacts,
                     [&](const auto& violation) {
                         return violation.ruleId == "RTL-COMBINATIONAL-LOOP" &&
                             violation.file == source.path() &&
@@ -5823,26 +6466,85 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
         segmentStart = tokenIndex + 1;
     }
     if (vhdl) {
-        const auto chunks = nativeVhdlTextChunks(stripBlockCommentsPreservingLines(source.content(), true));
-        for (std::size_t index = 0; index < chunks.size(); ++index) {
-            const auto& chunk = chunks[index];
-            const auto comment = chunk.find("--");
-            const auto limit = comment == std::string::npos ? chunk.size() : comment;
+        // Exact physical-line VHDL lexical scan for A-14-12 (4.14.d.1) and A-14-13 (4.14.d.2):
+        // - Preserves exact 1-based physical line numbers (no 254-byte chunk drift!)
+        // - Recognizes string literals ("...", with "" escape) and VHDL char literals ('x')
+        //   so "--" inside strings does NOT truncate the line and ";" inside strings is ignored
+        // - Tracks parenthesis nesting depth so interface-list separators in
+        //   function/procedure/generic/port(...) are NOT counted as statement terminators!
+        const auto stripped = stripBlockCommentsPreservingLines(source.content(), true);
+        std::size_t lineNo = 1;
+        std::size_t lineStart = 0;
+        int parenDepth = 0;
+        while (lineStart <= stripped.size()) {
+            const auto nl = stripped.find('\n', lineStart);
+            const std::size_t rawEnd = (nl == std::string::npos) ? stripped.size() : nl;
+            std::size_t lineEnd = rawEnd;
+            if (lineEnd > lineStart && stripped[lineEnd - 1] == '\r') --lineEnd;
+            const std::string_view line(stripped.data() + lineStart, lineEnd - lineStart);
+
+            bool inString = false;
             std::size_t nonblank = 0;
             std::size_t overflowColumn = 1;
-            std::size_t semicolons = 0;
-            for (std::size_t position = 0; position < limit; ++position) {
-                const auto value = chunk[position];
-                if (value == ';') ++semicolons;
-                if (value != '\t' && value != '\n' && value != ' ' && ++nonblank == 73)
-                    overflowColumn = position + 1;
+            std::size_t statementSemicolons = 0;
+
+            auto isIdentOrClose = [](char c) {
+                const auto uc = static_cast<unsigned char>(c);
+                return std::isalnum(uc) || c == '_' || c == ')';
+            };
+
+            for (std::size_t pos = 0; pos < line.size(); ++pos) {
+                const char ch = line[pos];
+                if (inString) {
+                    if (ch != '\t' && ch != ' ' && ++nonblank == 73) overflowColumn = pos + 1;
+                    if (ch == '"') {
+                        if (pos + 1 < line.size() && line[pos + 1] == '"') {
+                            ++pos;
+                            if (++nonblank == 73) overflowColumn = pos + 1;
+                        } else {
+                            inString = false;
+                        }
+                    }
+                    continue;
+                }
+                // Check line comment outside string/char literal
+                if (ch == '-' && pos + 1 < line.size() && line[pos + 1] == '-') {
+                    break;
+                }
+                // Check VHDL character literal ('c') — avoid confusing attribute tick (sig'event)
+                if (ch == '\'' && pos + 2 < line.size() && line[pos + 2] == '\'' &&
+                    (pos == 0 || !isIdentOrClose(line[pos - 1]))) {
+                    for (std::size_t k = 0; k < 3; ++k) {
+                        const char cc = line[pos + k];
+                        if (cc != '\t' && cc != ' ' && ++nonblank == 73) overflowColumn = pos + k + 1;
+                    }
+                    pos += 2;
+                    continue;
+                }
+                if (ch == '"') {
+                    inString = true;
+                    if (++nonblank == 73) overflowColumn = pos + 1;
+                    continue;
+                }
+                if (ch != '\t' && ch != ' ' && ++nonblank == 73) overflowColumn = pos + 1;
+                if (ch == '(') {
+                    ++parenDepth;
+                } else if (ch == ')') {
+                    if (parenDepth > 0) --parenDepth;
+                } else if (ch == ';' && parenDepth == 0) {
+                    ++statementSemicolons;
+                }
             }
             if (nonblank > 72)
-                emit(result, "GJB9765.4.14.d.1", source, index + 1, overflowColumn,
-                     "原生文本块在注释前包含超过 72 个非空白字节");
-            if (semicolons > 1)
-                emit(result, "GJB9765.4.14.d.2", source, index + 1, 1,
-                     "原生文本块在注释前包含多个分号");
+                emit(result, "GJB9765.4.14.d.1", source, lineNo, overflowColumn,
+                     "该物理行在注释前包含超过 72 个非空白字节");
+            if (statementSemicolons > 1)
+                emit(result, "GJB9765.4.14.d.2", source, lineNo, 1,
+                     "该物理行包含多条独立语句");
+
+            if (nl == std::string::npos) break;
+            lineStart = nl + 1;
+            ++lineNo;
         }
     }
     for (std::size_t index = 0; index < lines.size(); ++index) {
@@ -5860,36 +6562,122 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                      "一行中不止一个信号赋值语句");
         }
     }
-    std::size_t nativeIncludeFileScans = 0;
-    if (!vhdl) {
-        std::map<std::string, std::size_t> moduleDefinitions;
-        for (const auto& unit : result.structure) {
-            if (unit.kind == parser::DesignUnitKind::VerilogModule)
-                ++moduleDefinitions[unit.name];
-        }
-        const auto sourcePath = source.path().lexically_normal();
-        for (const auto& unit : result.structure) {
-            if (unit.kind == parser::DesignUnitKind::VerilogModule &&
-                moduleDefinitions[unit.name] == 1 &&
-                unit.location.file.lexically_normal() == sourcePath)
-                ++nativeIncludeFileScans;
-        }
-    }
     const auto codeLines = linesOf(codeWithoutComments(source));
-    if (!vhdl) for (std::size_t index = 0; index < codeLines.size(); ++index) {
-        const auto include = codeLines[index].find("`include");
-        if (include == std::string::npos || codeLines[index].find(':') == std::string::npos)
-            continue;
-        for (std::size_t scan = 0; scan < nativeIncludeFileScans; ++scan)
-            emit(result, "GJB10157.5.2.7", source, index + 1, 1,
-                 "文件引用时,必须使用相对路径而不是绝对路径");
+    if (!vhdl) {
+        const auto isAbsoluteIncludePath = [](std::string_view p) -> bool {
+            if (p.empty()) return false;
+            if (p.front() == '/') return true;
+            if (p.size() >= 2 && p[0] == '\\' && p[1] == '\\') return true;
+            if (p.size() >= 3 && std::isalpha(static_cast<unsigned char>(p[0])) &&
+                p[1] == ':' && (p[2] == '/' || p[2] == '\\')) return true;
+            return false;
+        };
+        std::set<std::string> activeDefines{"SYNTHESIS"};
+        if (expandedFrontend) {
+            for (const auto& name : expandedFrontend->initialMacroNames) {
+                if (!name.empty()) activeDefines.insert(name);
+            }
+        }
+        for (const auto& def : options.defines) {
+            const auto eq = def.find('=');
+            const auto name = eq == std::string::npos ? def : def.substr(0, eq);
+            if (!name.empty()) activeDefines.insert(name);
+        }
+        struct CondFrame { bool parentActive; bool anyTaken; bool currentActive; };
+        std::vector<CondFrame> condStack;
+        const auto isBranchActive = [&]() {
+            return condStack.empty() || condStack.back().currentActive;
+        };
+        for (std::size_t index = 0; index < codeLines.size(); ++index) {
+            const auto& line = codeLines[index];
+            bool inStr = false;
+            for (std::size_t pos = 0; pos < line.size(); ++pos) {
+                const char c = line[pos];
+                if (inStr) {
+                    if (c == '\\' && pos + 1 < line.size()) { ++pos; continue; }
+                    if (c == '"') inStr = false;
+                    continue;
+                }
+                if (c == '"') { inStr = true; continue; }
+                if (c != '`') continue;
+                std::size_t wStart = pos + 1;
+                while (wStart < line.size() && (line[wStart] == ' ' || line[wStart] == '\t')) ++wStart;
+                std::size_t wEnd = wStart;
+                while (wEnd < line.size() &&
+                       (std::isalnum(static_cast<unsigned char>(line[wEnd])) || line[wEnd] == '_')) ++wEnd;
+                const std::string_view dir(line.data() + wStart, wEnd - wStart);
+                auto readIdentAfter = [&](std::size_t start) -> std::string {
+                    while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
+                    std::size_t end = start;
+                    while (end < line.size() &&
+                           (std::isalnum(static_cast<unsigned char>(line[end])) || line[end] == '_')) ++end;
+                    return std::string(line.data() + start, end - start);
+                };
+                if (dir == "ifdef" || dir == "ifndef") {
+                    const bool parentAct = isBranchActive();
+                    const std::string macro = readIdentAfter(wEnd);
+                    const bool defined = !macro.empty() && activeDefines.contains(macro);
+                    const bool take = parentAct && (dir == "ifdef" ? defined : !defined);
+                    condStack.push_back({parentAct, take, take});
+                    break;
+                }
+                if (dir == "elsif") {
+                    if (!condStack.empty()) {
+                        auto& top = condStack.back();
+                        const std::string macro = readIdentAfter(wEnd);
+                        const bool defined = !macro.empty() && activeDefines.contains(macro);
+                        const bool take = top.parentActive && !top.anyTaken && defined;
+                        top.currentActive = take;
+                        top.anyTaken = top.anyTaken || take;
+                    }
+                    break;
+                }
+                if (dir == "else") {
+                    if (!condStack.empty()) {
+                        auto& top = condStack.back();
+                        top.currentActive = top.parentActive && !top.anyTaken;
+                        top.anyTaken = true;
+                    }
+                    break;
+                }
+                if (dir == "endif") {
+                    if (!condStack.empty()) condStack.pop_back();
+                    break;
+                }
+                if (!isBranchActive()) break;
+                if (dir == "define") {
+                    const std::string macro = readIdentAfter(wEnd);
+                    if (!macro.empty()) activeDefines.insert(macro);
+                    break;
+                }
+                if (dir == "undef") {
+                    const std::string macro = readIdentAfter(wEnd);
+                    if (!macro.empty()) activeDefines.erase(macro);
+                    break;
+                }
+                if (dir == "include") {
+                    std::size_t p = wEnd;
+                    while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+                    if (p < line.size() && (line[p] == '"' || line[p] == '<')) {
+                        const char closeCh = line[p] == '"' ? '"' : '>';
+                        const std::size_t pathStart = p + 1;
+                        const auto pathEnd = line.find(closeCh, pathStart);
+                        if (pathEnd != std::string::npos) {
+                            const std::string_view incPath(line.data() + pathStart, pathEnd - pathStart);
+                            if (isAbsoluteIncludePath(incPath)) {
+                                // Emit once per active include directive site (not multiplied by module count).
+                                emit(result, "GJB10157.5.2.7", source, index + 1, 1,
+                                     "文件引用时,必须使用相对路径而不是绝对路径");
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
     }
     if (vhdl) {
-        std::vector<const parser::DesignUnitInfo*> localUnits;
-        for (const auto& unit : result.structure) {
-            if (unit.location.file.lexically_normal() == source.path().lexically_normal())
-                localUnits.push_back(&unit);
-        }
+        auto localUnits = sourceUnits(result, source);
         if (localUnits.size() == 1) {
             std::set<std::string> outputPorts;
             for (const auto& port : localUnits.front()->ports) {
@@ -5942,274 +6730,11 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                 }
             }
         }
-        struct VhdlTriStateScope {
-            std::size_t begin{0};
-            std::size_t end{0};
-            std::string entity;
-            std::set<std::string> targets;
-            std::set<std::string> controls;
-            std::set<std::string> inoutPorts;
-            bool selectedBoundary{false};
-        };
-        std::vector<VhdlTriStateScope> triStateScopes;
-        for (std::size_t index = 0; index + 3 < tokens.size(); ++index) {
-            if (lower(tokens[index].text) != "architecture" ||
-                lower(tokens[index + 2].text) != "of" ||
-                tokens[index + 3].kind != parser::HdlTokenKind::Identifier) continue;
-            if (!triStateScopes.empty()) triStateScopes.back().end = index;
-            VhdlTriStateScope scope;
-            scope.begin = index;
-            scope.end = tokens.size();
-            scope.entity = lower(tokens[index + 3].text);
-            const auto unit = std::ranges::find_if(result.structure, [&](const auto& candidate) {
-                return candidate.kind == parser::DesignUnitKind::VhdlEntity &&
-                       candidate.location.file.lexically_normal() == source.path().lexically_normal() &&
-                       lower(candidate.name) == scope.entity;
+        detail::checkVhdlInternalTriState(
+            source, tokens, result.structure, options, vhdlTriStateProjectCtx,
+            [&](std::size_t line, std::size_t column, std::string message) {
+                emit(result, "GJB9765.4.2.c", source, line, column, std::move(message));
             });
-            if (unit != result.structure.end()) {
-                scope.selectedBoundary = selectedTop(*unit, options);
-                for (const auto& port : unit->ports) {
-                    scope.targets.insert(lower(port.name));
-                    scope.controls.insert(lower(port.name));
-                    if (port.direction == parser::PortDirection::Inout)
-                        scope.inoutPorts.insert(lower(port.name));
-                }
-                for (const auto& generic : unit->parameters)
-                    scope.controls.insert(lower(generic.name));
-            }
-            triStateScopes.push_back(std::move(scope));
-        }
-        for (auto& scope : triStateScopes) {
-            for (auto index = scope.begin; index < scope.end; ++index) {
-                if (lower(tokens[index].text) != "signal") continue;
-                auto cursor = index + 1;
-                std::vector<std::string> declared;
-                while (cursor < scope.end &&
-                       tokens[cursor].kind == parser::HdlTokenKind::Identifier) {
-                    declared.push_back(lower(tokens[cursor++].text));
-                    if (cursor >= scope.end || tokens[cursor].text != ",") break;
-                    ++cursor;
-                }
-                if (cursor < scope.end && tokens[cursor].text == ":") {
-                    scope.targets.insert(declared.begin(), declared.end());
-                    scope.controls.insert(declared.begin(), declared.end());
-                }
-            }
-        }
-        for (std::size_t index = 0; index < tokens.size(); ++index) {
-            if (!vhdlMetaValue(tokens[index]) ||
-                lower(tokens[index].text).find('z') == std::string::npos) continue;
-            const auto scope = std::ranges::find_if(triStateScopes, [&](const auto& candidate) {
-                return index >= candidate.begin && index < candidate.end;
-            });
-            if (scope == triStateScopes.end()) continue;
-            std::size_t begin = index;
-            while (begin > 0) {
-                const auto previous = lower(tokens[begin - 1].text);
-                if (previous == ";" || previous == "then" ||
-                    previous == "begin" || previous == "=>") break;
-                --begin;
-            }
-            std::size_t assignment = index;
-            while (assignment > begin && tokens[assignment - 1].text != "<=") --assignment;
-            if (assignment == begin) continue;
-            --assignment;
-            bool inConditionalPredicate = false;
-            for (auto cursor = assignment + 1; cursor < index; ++cursor) {
-                const auto word = lower(tokens[cursor].text);
-                if (word == "when") inConditionalPredicate = true;
-                else if (word == "else") inConditionalPredicate = false;
-            }
-            if (inConditionalPredicate) continue;
-            if (std::ranges::any_of(tokens.begin() + static_cast<std::ptrdiff_t>(begin),
-                    tokens.begin() + static_cast<std::ptrdiff_t>(assignment),
-                    [](const auto& token) {
-                        const auto word = lower(token.text);
-                        return word == "if" || word == "elsif" || word == "while";
-                    })) continue;
-            if (assignment == 0) continue;
-            auto target = assignment - 1;
-            if (tokens[target].text == ")") {
-                int depth = 1;
-                while (target > begin && depth > 0) {
-                    --target;
-                    if (tokens[target].text == ")") ++depth;
-                    else if (tokens[target].text == "(") --depth;
-                }
-                if (depth != 0 || target == begin) continue;
-                --target;
-            }
-            if (tokens[target].kind != parser::HdlTokenKind::Identifier) continue;
-            const auto targetName = lower(tokens[target].text);
-            const auto hasDeclaredComparison = [&](std::size_t first, std::size_t last) {
-                const auto stripEnclosingParentheses = [&](std::size_t& rangeFirst,
-                                                            std::size_t& rangeLast) {
-                    while (rangeFirst < rangeLast && tokens[rangeFirst].text == "(" &&
-                           tokens[rangeLast - 1].text == ")") {
-                        int rangeDepth = 0;
-                        bool enclosesWholeRange = true;
-                        for (auto cursor = rangeFirst; cursor < rangeLast; ++cursor) {
-                            if (tokens[cursor].text == "(") ++rangeDepth;
-                            else if (tokens[cursor].text == ")") --rangeDepth;
-                            if (rangeDepth == 0 && cursor + 1 < rangeLast) {
-                                enclosesWholeRange = false;
-                                break;
-                            }
-                            if (rangeDepth < 0) return false;
-                        }
-                        if (!enclosesWholeRange || rangeDepth != 0) break;
-                        ++rangeFirst;
-                        --rangeLast;
-                    }
-                    return true;
-                };
-                if (!stripEnclosingParentheses(first, last)) return false;
-                std::size_t comparisonCount = 0;
-                std::optional<std::size_t> comparison;
-                int depth = 0;
-                for (auto cursor = first; cursor < last; ++cursor) {
-                    const auto word = lower(tokens[cursor].text);
-                    if (word == "(") { ++depth; continue; }
-                    if (word == ")") { --depth; if (depth < 0) return false; continue; }
-                    if (depth == 0 && (word == "and" || word == "or" || word == "xor" ||
-                        word == "xnor" || word == "nand" || word == "nor" || word == "not"))
-                        return false;
-                    if (depth == 0 && (word == "=" || word == "?=" || word == "<" ||
-                        word == "<=" || word == ">" || word == ">=")) {
-                        ++comparisonCount;
-                        comparison = cursor;
-                    }
-                }
-                if (depth != 0 || comparisonCount != 1 || !comparison) return false;
-                const auto directDeclaredOperand = [&](std::size_t operandFirst,
-                                                       std::size_t operandLast) {
-                    if (!stripEnclosingParentheses(operandFirst, operandLast) ||
-                        operandFirst >= operandLast ||
-                        tokens[operandFirst].kind != parser::HdlTokenKind::Identifier ||
-                        !scope->controls.contains(lower(tokens[operandFirst].text))) return false;
-                    ++operandFirst;
-                    while (operandFirst < operandLast) {
-                        if (tokens[operandFirst].text != "(") return false;
-                        int selectorDepth = 0;
-                        do {
-                            if (tokens[operandFirst].text == "(") ++selectorDepth;
-                            else if (tokens[operandFirst].text == ")") --selectorDepth;
-                            ++operandFirst;
-                            if (selectorDepth < 0) return false;
-                        } while (operandFirst < operandLast && selectorDepth != 0);
-                        if (selectorDepth != 0) return false;
-                    }
-                    return true;
-                };
-                return directDeclaredOperand(first, *comparison) ||
-                       directDeclaredOperand(*comparison + 1, last);
-            };
-            const auto directDataName = [&](std::size_t first, std::size_t last) {
-                if (first >= last || tokens[first].kind != parser::HdlTokenKind::Identifier)
-                    return false;
-                int parentheses = 0;
-                for (auto cursor = first + 1; cursor < last; ++cursor) {
-                    const auto word = lower(tokens[cursor].text);
-                    if (word == "(") ++parentheses;
-                    else if (word == ")") --parentheses;
-                    else if (parentheses == 0) return false;
-                    if (parentheses < 0) return false;
-                }
-                return parentheses == 0;
-            };
-
-            bool nativeCandidate = false;
-            std::optional<std::size_t> whenIndex;
-            std::optional<std::size_t> elseIndex;
-            for (auto cursor = assignment + 1; cursor < index; ++cursor) {
-                const auto word = lower(tokens[cursor].text);
-                if (word == "when" && !whenIndex) whenIndex = cursor;
-                else if (word == "else") elseIndex = cursor;
-            }
-            if (whenIndex && elseIndex && *whenIndex < *elseIndex && *elseIndex < index &&
-                directDataName(assignment + 1, *whenIndex) &&
-                hasDeclaredComparison(*whenIndex + 1, *elseIndex)) {
-                nativeCandidate = true;
-            }
-
-            std::optional<std::size_t> processElse;
-            if (begin < index && lower(tokens[begin].text) == "else") processElse = begin;
-            else if (begin > scope->begin && lower(tokens[begin - 1].text) == "else")
-                processElse = begin - 1;
-            if (!nativeCandidate && processElse) {
-                const auto finalElse = *processElse;
-                std::optional<std::size_t> matchingIf;
-                int nestedIf = 0;
-                for (auto cursor = finalElse; cursor > scope->begin;) {
-                    --cursor;
-                    if (lower(tokens[cursor].text) != "if") continue;
-                    if (cursor > 0 && lower(tokens[cursor - 1].text) == "end") {
-                        ++nestedIf;
-                    } else if (nestedIf > 0) {
-                        --nestedIf;
-                    } else {
-                        matchingIf = cursor;
-                        break;
-                    }
-                }
-                std::optional<std::size_t> thenIndex;
-                if (matchingIf) {
-                    for (auto cursor = *matchingIf + 1; cursor < finalElse; ++cursor) {
-                        if (lower(tokens[cursor].text) == "then") {
-                            thenIndex = cursor;
-                            break;
-                        }
-                    }
-                }
-                bool matchingThenTarget = false;
-                if (matchingIf && thenIndex &&
-                    hasDeclaredComparison(*matchingIf + 1, *thenIndex)) {
-                    int nestedControl = 0;
-                    bool twoArmShape = true;
-                    for (auto cursor = *thenIndex + 1; cursor < finalElse; ++cursor) {
-                        const auto word = lower(tokens[cursor].text);
-                        if (word == "if" || word == "case" || word == "loop") {
-                            if (cursor > *thenIndex + 1 &&
-                                lower(tokens[cursor - 1].text) == "end") {
-                                if (nestedControl > 0) --nestedControl;
-                            } else {
-                                ++nestedControl;
-                            }
-                            continue;
-                        }
-                        if (word == "elsif" && nestedControl == 0) {
-                            twoArmShape = false;
-                            break;
-                        }
-                        if (nestedControl != 0) continue;
-                        if (tokens[cursor].text != "<=" || cursor == 0) continue;
-                        auto thenTarget = cursor - 1;
-                        if (tokens[thenTarget].text == ")") {
-                            int depth = 1;
-                            while (thenTarget > *thenIndex && depth > 0) {
-                                --thenTarget;
-                                if (tokens[thenTarget].text == ")") ++depth;
-                                else if (tokens[thenTarget].text == "(") --depth;
-                            }
-                            if (depth != 0 || thenTarget == *thenIndex) continue;
-                            --thenTarget;
-                        }
-                        if (tokens[thenTarget].kind == parser::HdlTokenKind::Identifier &&
-                            lower(tokens[thenTarget].text) == targetName) {
-                            matchingThenTarget = true;
-                        }
-                    }
-                    if (nestedControl != 0 || !twoArmShape) matchingThenTarget = false;
-                }
-                nativeCandidate = matchingThenTarget;
-            }
-            if (!nativeCandidate) continue;
-            if (!scope->targets.contains(targetName) ||
-                (scope->selectedBoundary && scope->inoutPorts.contains(targetName))) continue;
-            emit(result, "GJB9765.4.2.c", source,
-                 tokens[index].line, tokens[index].column,
-                 "内部层次目标的赋值表达式含三态 Z：" + tokens[target].text);
-        }
         std::set<std::size_t> nativeNameLengthCandidates;
         const auto reportLongName = [&](std::size_t tokenIndex,
                                         std::string_view category,
@@ -6266,8 +6791,8 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
 
     std::vector<std::string> unitsInFile;
     std::size_t firstUnitLine = 0;
-    for (const auto& unit : result.structure) {
-        if (unit.location.file.lexically_normal() != source.path().lexically_normal()) continue;
+    for (const auto* unitPtr : sourceUnits(result, source)) {
+        const auto& unit = *unitPtr;
         if (!vhdl) unitsInFile.push_back(unit.name);
         if (firstUnitLine == 0 ||
             (unit.location.line != 0 && unit.location.line < firstUnitLine)) {
@@ -6405,7 +6930,9 @@ static void evaluateStandardProfile(AnalysisResult& result,
                           const AnalysisOptions& options,
                           std::span<const parser::FrontendPreprocessorResult* const> frontendInputs) {
     if (options.standardId.empty() || options.countOnly) return;
+    parser::ParseCacheScope sharedParseCache;
     StandardEvalCacheScope evalCache;
+    evalCache.indexStructure(result.structure);
     const auto profile = findStandardProfile(options.standardId);
     if (!profile) {
         result.errors.push_back("Unknown GJB standard profile: " + options.standardId);
@@ -6415,6 +6942,64 @@ static void evaluateStandardProfile(AnalysisResult& result,
     FrontendInputMap frontendBySource;
     for(std::size_t i=0;i<sources.size();++i)
         frontendBySource.emplace(&sources[i],i<frontendInputs.size() ? frontendInputs[i] : nullptr);
+
+    bool hasApplicableSource = false;
+    std::vector<std::size_t> applicableIndices;
+    applicableIndices.reserve(sources.size());
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (!applicable(sources[i], profile->id)) continue;
+        hasApplicableSource = true;
+        applicableIndices.push_back(i);
+    }
+
+    const unsigned hwThreads = effectiveEvalWorkerThreads();
+    const std::size_t directWorkers = std::min<std::size_t>(applicableIndices.size(), hwThreads);
+
+    // M2-03: Pre-warm ONE immutable shared ParseCache + StandardEvalCache snapshot
+    // in parallel across worker threads so directChecks, all Verilog rule passes,
+    // and ir::buildDesignIr share one copy of tokens, parsed units, and
+    // FrontendSourceViews with zero lock contention and drastically lower RSS.
+    if (applicableIndices.size() >= 4 && directWorkers >= 2) {
+        std::vector<parser::ParseCacheStatePtr> workerParseStates(directWorkers);
+        std::vector<std::unique_ptr<StandardEvalCacheState>> workerEvalStates(directWorkers);
+        std::atomic<std::size_t> nextPrewarm{0};
+        std::vector<std::thread> prewarmThreads;
+        prewarmThreads.reserve(directWorkers);
+        for (std::size_t w = 0; w < directWorkers; ++w) {
+            prewarmThreads.emplace_back([&, w] {
+                parser::ParseCacheScope wp;
+                StandardEvalCacheScope we;
+                for (;;) {
+                    const auto slot = nextPrewarm.fetch_add(1, std::memory_order_relaxed);
+                    if (slot >= applicableIndices.size()) break;
+                    const auto i = applicableIndices[slot];
+                    (void)standardTokensView(sources[i]);
+                    if (profile->id == "GJB10157-2021") {
+                        const auto* fe = i < frontendInputs.size() ? frontendInputs[i] : nullptr;
+                        if (fe) {
+                            std::optional<parser::FrontendSourceView> dummy;
+                            const auto& view = cachedFrontendSourceView(sources[i], *fe, dummy);
+                            if (fe->issues.empty()) {
+                                (void)parser::parseDesignUnitsView(fe->source);
+                                (void)standardTokensView(fe->source);
+                            }
+                            if (view.admitted()) {
+                                (void)standardTokensView(view.input());
+                                (void)parser::parseDesignUnitsView(view.input());
+                                (void)parser::extractTimingInfoView(view.input());
+                            }
+                        }
+                    }
+                }
+                workerParseStates[w] = wp.extractState();
+                workerEvalStates[w] = we.extractState();
+            });
+        }
+        for (auto& t : prewarmThreads) t.join();
+        for (auto& st : workerParseStates) sharedParseCache.mergeState(std::move(st));
+        for (auto& st : workerEvalStates) evalCache.mergeState(std::move(st));
+    }
+
     // Reuse the analyzer's import session, including its exact source order and
     // clear boundary. Never independently expand the same project twice.
     std::map<std::string,std::size_t> frontendModules;
@@ -6424,9 +7009,11 @@ static void evaluateStandardProfile(AnalysisResult& result,
             if(!applicable(sources[i],profile->id)) continue;
             const auto* input=i<frontendInputs.size() ? frontendInputs[i] : nullptr;
             if(!input || !input->issues.empty()) { frontendModuleIndexKnown=false;continue; }
-            for(const auto& unit:parser::parseDesignUnits(input->source))
+            for(const auto& unit : *parser::parseDesignUnitsView(input->source))
                 if(unit.kind==parser::DesignUnitKind::VerilogModule) ++frontendModules[unit.name];
         }
+        std::optional<ExpandedWidthProject> widthFallback;
+        (void)cachedExpandedWidthProject(sources, frontendBySource, widthFallback);
     }
 
     // Exported native setTopModule() returns failure unless the canonical name
@@ -6458,16 +7045,32 @@ static void evaluateStandardProfile(AnalysisResult& result,
         }
     }
 
-    bool hasApplicableSource = false;
-    std::vector<std::size_t> applicableIndices;
-    applicableIndices.reserve(sources.size());
-    for (std::size_t i = 0; i < sources.size(); ++i) {
-        if (!applicable(sources[i], profile->id)) continue;
-        hasApplicableSource = true;
-        applicableIndices.push_back(i);
+    const auto* readOnlyParseParent = sharedParseCache.state();
+    const auto* readOnlyEvalParent = evalCache.state();
+
+    // C-CL04: Freeze pre-existing generic semantic facts (including RTL-LATCH-INFERRED)
+    // BEFORE any directChecks or parallel rule passes run, so single-threaded and
+    // multi-threaded paths observe the exact same immutable fact set.
+    const std::vector<Violation> frozenGenericFacts = result.violations;
+
+    // C2: Build project-wide VHDL entity/architecture hierarchy context ONCE before directChecks
+    // so split-file entities/architectures, file ordering, and top vs child port boundaries resolve identically.
+    std::optional<detail::VhdlTriStateProjectContext> vhdlTriStateProjectCtx;
+    if (profile->id == "GJB9765-2020" && !applicableIndices.empty()) {
+        std::vector<std::shared_ptr<const std::vector<parser::HdlToken>>> vhdlTokOwners;
+        std::vector<const std::vector<parser::HdlToken>*> vhdlTokPtrs;
+        vhdlTokOwners.reserve(applicableIndices.size());
+        vhdlTokPtrs.reserve(applicableIndices.size());
+        for (const auto i : applicableIndices) {
+            auto tp = standardTokensView(sources[i]);
+            vhdlTokPtrs.push_back(tp.get());
+            vhdlTokOwners.push_back(std::move(tp));
+        }
+        vhdlTriStateProjectCtx = detail::VhdlTriStateProjectContext::build(
+            result.structure, vhdlTokPtrs, options);
     }
-    const unsigned hwThreads = std::max(1u, std::thread::hardware_concurrency());
-    const std::size_t directWorkers = std::min<std::size_t>(applicableIndices.size(), hwThreads);
+    const auto* vhdlTriStateCtxPtr = vhdlTriStateProjectCtx ? &*vhdlTriStateProjectCtx : nullptr;
+
     if (applicableIndices.size() >= 4 && directWorkers >= 2) {
         std::vector<std::vector<Violation>> perFileViolations(applicableIndices.size());
         std::atomic<std::size_t> nextSlot{0};
@@ -6475,10 +7078,11 @@ static void evaluateStandardProfile(AnalysisResult& result,
         threads.reserve(directWorkers);
         for (std::size_t w = 0; w < directWorkers; ++w) {
             threads.emplace_back([&] {
-                parser::ParseCacheScope workerParseCache;
-                StandardEvalCacheScope workerEvalCache;
+                parser::ParseCacheScope workerParseCache(readOnlyParseParent);
+                StandardEvalCacheScope workerEvalCache(readOnlyEvalParent);
                 AnalysisResult localResult;
                 localResult.structure = result.structure;
+                workerEvalCache.bindStructure(&localResult.structure);
                 for (;;) {
                     const auto slot = nextSlot.fetch_add(1, std::memory_order_relaxed);
                     if (slot >= applicableIndices.size()) break;
@@ -6486,7 +7090,8 @@ static void evaluateStandardProfile(AnalysisResult& result,
                     localResult.violations.clear();
                     directChecks(localResult, sources[i], profile->id, options,
                                  i < frontendInputs.size() ? frontendInputs[i] : nullptr,
-                                 frontendModules, frontendModuleIndexKnown);
+                                 frontendModules, frontendModuleIndexKnown, frozenGenericFacts,
+                                 vhdlTriStateCtxPtr);
                     perFileViolations[slot] = std::move(localResult.violations);
                 }
             });
@@ -6501,35 +7106,59 @@ static void evaluateStandardProfile(AnalysisResult& result,
         for (const auto i : applicableIndices) {
             directChecks(result, sources[i], profile->id, options,
                          i < frontendInputs.size() ? frontendInputs[i] : nullptr,
-                         frontendModules, frontendModuleIndexKnown);
+                         frontendModules, frontendModuleIndexKnown, frozenGenericFacts,
+                         vhdlTriStateCtxPtr);
         }
     }
     const bool parallelizeVerilogPasses =
         profile->id == "GJB10157-2021" && hasApplicableSource &&
-        std::thread::hardware_concurrency() >= 2 &&
+        hwThreads >= 2 &&
         (applicableIndices.size() >= 4 ||
          std::ranges::any_of(applicableIndices, [&](std::size_t idx) {
              return sources[idx].content().size() >= 20000;
          }));
 
     if (parallelizeVerilogPasses) {
+        // M2-03 / M3C-P1-04: Overlap the independent Verilog pass groups, the project-level
+        // async-reset pass, and VerilogProjectParamEnvs::build concurrently on read-only cache
+        // snapshots, then fan out checkExpandedControlAndSubprogramRules across all cores with
+        // the prebuilt parameter environment. Exact pre-sort violation order is preserved.
         std::array<std::vector<Violation>, 4> passViolations;
+        std::array<std::map<std::string, RuleIncompleteNote>, 4> passIncompleteNotes;
+        std::vector<Violation> asyncProjViolations;
+        detail::VerilogProjectParamEnvs prebuiltParamEnvs;
+
         auto runGroup = [&](std::size_t slot, bool needsStructure, auto fn) {
-            parser::ParseCacheScope workerParseCache;
-            StandardEvalCacheScope workerEvalCache;
+            parser::ParseCacheScope workerParseCache(readOnlyParseParent);
+            StandardEvalCacheScope workerEvalCache(readOnlyEvalParent);
             AnalysisResult local;
-            if (needsStructure) local.structure = result.structure;
+            if (needsStructure) {
+                local.structure = result.structure;
+                workerEvalCache.bindStructure(&local.structure);
+            }
             fn(local);
             passViolations[slot] = std::move(local.violations);
+            passIncompleteNotes[slot] = std::move(local.incompleteRuleNotes);
         };
         std::thread t0([&] {
             runGroup(0, true, [&](AnalysisResult& r) {
-                checkExpandedClockAndResetRules(r, sources, options, frontendBySource);
+                checkExpandedClockAndResetRules(r, sources, options, frontendBySource, false);
             });
+        });
+        std::thread tAsyncProj([&] {
+            parser::ParseCacheScope workerParseCache(readOnlyParseParent);
+            StandardEvalCacheScope workerEvalCache(readOnlyEvalParent);
+            AnalysisResult local;
+            runExpandedAsyncResetProjectPass(local, sources, frontendBySource);
+            asyncProjViolations = std::move(local.violations);
+        });
+        std::thread tParam([&] {
+            parser::ParseCacheScope workerParseCache(readOnlyParseParent);
+            StandardEvalCacheScope workerEvalCache(readOnlyEvalParent);
+            prebuiltParamEnvs = buildExpandedVerilogParamEnvs(sources, options, frontendBySource);
         });
         std::thread t1([&] {
             runGroup(1, true, [&](AnalysisResult& r) {
-                checkExpandedControlAndSubprogramRules(r, sources, options, frontendBySource);
                 checkExpandedPortAndTopRules(r, sources, options, frontendBySource);
             });
         });
@@ -6551,16 +7180,56 @@ static void evaluateStandardProfile(AnalysisResult& result,
             checkNativeVerilogInoutToUnidirectionalPorts(r, sources, frontendBySource);
         });
         t0.join();
+        tAsyncProj.join();
+        tParam.join();
         t1.join();
         t2.join();
-        for (auto& batch : passViolations) {
+
+        AnalysisResult controlResult;
+        controlResult.structure = result.structure;
+        checkExpandedControlAndSubprogramRules(
+            controlResult, sources, options, frontendBySource,
+            &frozenGenericFacts, readOnlyParseParent, readOnlyEvalParent, &prebuiltParamEnvs);
+
+        // Preserve exact deterministic pre-sort merge order:
+        // Group 0 (ClockAndReset + AsyncResetProj) -> ControlAndSubprogram -> Group 1 -> Group 2 -> Group 3.
+        result.violations.insert(result.violations.end(),
+                                 std::make_move_iterator(passViolations[0].begin()),
+                                 std::make_move_iterator(passViolations[0].end()));
+        result.violations.insert(result.violations.end(),
+                                 std::make_move_iterator(asyncProjViolations.begin()),
+                                 std::make_move_iterator(asyncProjViolations.end()));
+        result.violations.insert(result.violations.end(),
+                                 std::make_move_iterator(controlResult.violations.begin()),
+                                 std::make_move_iterator(controlResult.violations.end()));
+        for (std::size_t slot = 1; slot < passViolations.size(); ++slot) {
             result.violations.insert(result.violations.end(),
-                                     std::make_move_iterator(batch.begin()),
-                                     std::make_move_iterator(batch.end()));
+                                     std::make_move_iterator(passViolations[slot].begin()),
+                                     std::make_move_iterator(passViolations[slot].end()));
+        }
+        auto mergeIncompleteNotes = [&](const std::map<std::string, RuleIncompleteNote>& notes) {
+            for (const auto& [clauseId, inc] : notes) {
+                auto& dst = result.incompleteRuleNotes[clauseId];
+                if (dst.reasonCode.empty() || inc.reasonCode == "node_limit_exceeded") {
+                    dst.reasonCode = inc.reasonCode;
+                } else if (!inc.reasonCode.empty() && dst.reasonCode.find(inc.reasonCode) == std::string::npos) {
+                    dst.reasonCode += "," + inc.reasonCode;
+                }
+                if (dst.detail.empty()) {
+                    dst.detail = inc.detail;
+                } else if (!inc.detail.empty() && dst.detail.find(inc.detail) == std::string::npos) {
+                    dst.detail += "；" + inc.detail;
+                }
+            }
+        };
+        mergeIncompleteNotes(passIncompleteNotes[0]);
+        mergeIncompleteNotes(controlResult.incompleteRuleNotes);
+        for (std::size_t slot = 1; slot < passIncompleteNotes.size(); ++slot) {
+            mergeIncompleteNotes(passIncompleteNotes[slot]);
         }
     } else if (profile->id == "GJB10157-2021") {
         checkExpandedClockAndResetRules(result,sources,options,frontendBySource);
-        checkExpandedControlAndSubprogramRules(result,sources,options,frontendBySource);
+        checkExpandedControlAndSubprogramRules(result,sources,options,frontendBySource,&frozenGenericFacts);
         checkExpandedPortAndTopRules(result,sources,options,frontendBySource);
         checkNativeVerilogParameterReuse(result, sources, options,frontendBySource);
         checkNativeVerilogLineLength(result, sources, options,frontendBySource);
@@ -6620,17 +7289,22 @@ static void evaluateStandardProfile(AnalysisResult& result,
         }
         result.timings.standardRtlIrRulesMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tIrRulesStart).count();
-        if (profile->id == "GJB10157-2021") {
+        if (profile->id == "GJB10157-2021" && firstIrViolation < result.violations.size()) {
+            std::unordered_map<std::string, const parser::FrontendSourceView*> irViewByPath;
+            irViewByPath.reserve(irSources.size() * 2 + 1);
+            for (std::size_t idx = 0; idx < irSources.size(); ++idx) {
+                if (irViews[idx]) {
+                    irViewByPath.try_emplace(core::pathToGenericUtf8(irSources[idx].path()), irViews[idx]);
+                }
+            }
             for (std::size_t v = firstIrViolation; v < result.violations.size(); ++v) {
                 auto& viol = result.violations[v];
-                for (std::size_t idx = 0; idx < irSources.size(); ++idx) {
-                    if (irViews[idx] && irSources[idx].path() == viol.file) {
-                        const auto mapped = irViews[idx]->reportLocation(viol.line, viol.column);
-                        viol.file = mapped.location.file;
-                        viol.line = mapped.location.line;
-                        viol.column = mapped.location.column;
-                        break;
-                    }
+                if (const auto it = irViewByPath.find(core::pathToGenericUtf8(viol.file));
+                    it != irViewByPath.end()) {
+                    const auto mapped = it->second->reportLocation(viol.line, viol.column);
+                    viol.file = mapped.location.file;
+                    viol.line = mapped.location.line;
+                    viol.column = mapped.location.column;
                 }
             }
         }
@@ -6644,61 +7318,75 @@ static void evaluateStandardProfile(AnalysisResult& result,
     result.violations.clear();
     std::vector<Violation> standardized;
     standardized.reserve(original.size());
+    using MappingEntryType = std::remove_cvref_t<decltype(Mappings[0])>;
+    struct IndexedMapping {
+        const MappingEntryType* mapping;
+        const StandardRuleEntry* entry;
+        std::string summary;
+    };
+    std::unordered_map<std::string_view, std::vector<IndexedMapping>> mappingsByRule;
+    mappingsByRule.reserve(64);
+    for (const auto& mapping : Mappings) {
+        if (mapping.standardId != profile->id) continue;
+        if (mapping.clauseId == "GJB10157.6.2.2") continue;
+        const auto* entry = inventoryEntry(mapping.clauseId);
+        const auto detail = findStandardRuleDetail(mapping.clauseId);
+        if (!entry || !detail) continue;
+        mappingsByRule[mapping.analyzerRuleId].push_back({&mapping, entry, std::string(detail->summary)});
+    }
+    const auto topModuleConfigured = options.topModule ? std::optional<std::string>(configuredVerilogTop(*options.topModule)) : std::nullopt;
     for (const auto& violation : original) {
         bool mapped = false;
-        for (const auto& mapping : Mappings) {
-            if (mapping.standardId != profile->id || mapping.analyzerRuleId != violation.ruleId) continue;
-            if (mapping.clauseId == "GJB10157.6.2.2") continue;
-            if (mapping.clauseId == "GJB10157.5.2.10" && options.topModule &&
-                (!violation.module ||
-                 *violation.module != configuredVerilogTop(*options.topModule))) continue;
-            // Native 4.4.b counts any resolved appearance in the architecture,
-            // including an assignment target, as use. The generic diagnostic
-            // is read-oriented, so suppress its translation when another
-            // same-scope occurrence proves native use.
-            if (mapping.clauseId == "GJB9765.4.4.b" &&
-                nativeVhdlSignalHasAnyUse(sources, violation)) continue;
-            const auto* entry = inventoryEntry(mapping.clauseId);
-            const auto detail = findStandardRuleDetail(mapping.clauseId);
-            if (!entry || !detail) continue;
-            auto translated = violation;
-            translated.ruleId = std::string(mapping.clauseId);
-            translated.severity = entry->severity;
-            if (mapping.clauseId == "GJB10157.5.2.10") {
-                translated.message = "禁止顶层的输入管脚" +
-                    violation.signal.value_or(std::string{}) + "悬空";
-                translated.column = 1;
-            }
-            if (mapping.clauseId == "GJB10157.5.2.16") {
-                translated.message = "禁止使用defparam语句";
-                translated.column = 1;
-            }
-            if (mapping.clauseId == "GJB10157.5.2.18") {
-                translated.message = violation.ruleId == "RTL-UNUSED-INPUT-PORT" ?
-                    "冗余的端口" : "冗余的内部信号";
-            }
-            if (mapping.clauseId == "GJB10157.9.4.7") {
-                constexpr std::string_view genericPrefix =
-                    "Combinational dependency cycle: ";
-                translated.message = "检测到组合回路";
-                if (violation.message.starts_with(genericPrefix)) {
-                    auto members = violation.message.substr(genericPrefix.size());
-                    for (std::size_t separator = members.find(", ");
-                         separator != std::string::npos;
-                         separator = members.find(", ", separator + 3)) {
-                        members.replace(separator, 2, "、");
+        if (const auto mit = mappingsByRule.find(violation.ruleId); mit != mappingsByRule.end()) {
+            for (const auto& im : mit->second) {
+                const auto& mapping = *im.mapping;
+                if (mapping.clauseId == "GJB10157.5.2.10" && topModuleConfigured &&
+                    (!violation.module || *violation.module != *topModuleConfigured)) continue;
+                if (mapping.clauseId == "GJB9765.4.4.b" &&
+                    nativeVhdlSignalHasAnyUse(sources, violation)) continue;
+                auto translated = violation;
+                translated.ruleId = std::string(mapping.clauseId);
+                translated.severity = im.entry->severity;
+                if (mapping.clauseId == "GJB10157.5.2.10") {
+                    const std::string sigName = violation.signal.value_or(std::string{});
+                    if (violation.ruleId == "RTL-WRITE-ONLY-SIGNAL") {
+                        translated.message = "内部信号 " + sigName + " 被驱动但无负载（悬空/未使用）";
+                    } else {
+                        translated.message = "禁止顶层的输入管脚" + sigName + "悬空";
                     }
-                    translated.message += members;
+                    translated.column = 1;
                 }
-            } else if (mapping.clauseId == "GJB10157.9.4.8") {
-                translated.message = "信号";
-                translated.message += violation.signal.value_or("<未知>");
-                translated.message += "索引超出指定的数组范围";
+                if (mapping.clauseId == "GJB10157.5.2.16") {
+                    translated.message = "禁止使用defparam语句";
+                    translated.column = 1;
+                }
+                if (mapping.clauseId == "GJB10157.5.2.18") {
+                    translated.message = violation.ruleId == "RTL-UNUSED-INPUT-PORT" ?
+                        "冗余的端口" : "冗余的内部信号";
+                }
+                if (mapping.clauseId == "GJB10157.9.4.7") {
+                    constexpr std::string_view genericPrefix =
+                        "Combinational dependency cycle: ";
+                    translated.message = "检测到组合回路";
+                    if (violation.message.starts_with(genericPrefix)) {
+                        auto members = violation.message.substr(genericPrefix.size());
+                        for (std::size_t separator = members.find(", ");
+                             separator != std::string::npos;
+                             separator = members.find(", ", separator + 3)) {
+                            members.replace(separator, 2, "、");
+                        }
+                        translated.message += members;
+                    }
+                } else if (mapping.clauseId == "GJB10157.9.4.8") {
+                    translated.message = "信号";
+                    translated.message += violation.signal.value_or("<未知>");
+                    translated.message += "索引超出指定的数组范围";
+                }
+                translated.description = im.summary;
+                translated.recommendation = "按照该 GJB 条款及标准中的遵循示例修改代码。";
+                standardized.push_back(std::move(translated));
+                mapped = true;
             }
-            translated.description = std::string(detail->summary);
-            translated.recommendation = "按照该 GJB 条款及标准中的遵循示例修改代码。";
-            standardized.push_back(std::move(translated));
-            mapped = true;
         }
         if (!mapped && (violation.ruleId.starts_with("SYNTAX-") ||
                         violation.ruleId.starts_with("PP-"))) {
@@ -6711,100 +7399,115 @@ static void evaluateStandardProfile(AnalysisResult& result,
         if (violation.ruleId.starts_with("GJB")) standardized.push_back(std::move(violation));
     }
     result.violations = std::move(standardized);
-    const auto displayKey=[](const auto& value) {
-        return std::tie(value.file,value.line,value.column,value.ruleId,value.message);
+
+    // M2-02: Precompute exact std::filesystem::path order ranks once over unique paths,
+    // eliminating O(N log N * path_depth) libc++ PathParser::increment() overhead while
+    // preserving a 100% mathematically isomorphic sort order.
+    {
+        std::unordered_map<std::filesystem::path::string_type, std::uint32_t> pathToRank;
+        std::vector<std::filesystem::path> uniquePaths;
+        uniquePaths.reserve(sources.size() * 2 + 16);
+        auto collectPath = [&](const std::filesystem::path& p) {
+            if (pathToRank.try_emplace(p.native(), 0U).second) {
+                uniquePaths.push_back(p);
+            }
+        };
+        for (const auto& v : result.violations) {
+            collectPath(v.file);
+            if (v.identity) collectPath(v.identity->parsedLocation.file);
+        }
+        std::sort(uniquePaths.begin(), uniquePaths.end());
+        for (std::uint32_t r = 0; r < uniquePaths.size(); ++r) {
+            pathToRank[uniquePaths[r].native()] = r;
+        }
+        struct SortRec {
+            std::uint32_t idx;
+            std::uint32_t fileRank;
+            std::uint32_t idFileRank;
+        };
+        std::vector<SortRec> order;
+        order.reserve(result.violations.size());
+        for (std::uint32_t i = 0; i < result.violations.size(); ++i) {
+            const auto& v = result.violations[i];
+            const std::uint32_t fr = pathToRank.find(v.file.native())->second;
+            const std::uint32_t ifr = v.identity
+                ? pathToRank.find(v.identity->parsedLocation.file.native())->second
+                : 0U;
+            order.push_back({i, fr, ifr});
+        }
+        std::sort(order.begin(), order.end(), [&](const SortRec& a, const SortRec& b) {
+            const auto& left = result.violations[a.idx];
+            const auto& right = result.violations[b.idx];
+            if (a.fileRank != b.fileRank) return a.fileRank < b.fileRank;
+            if (left.line != right.line) return left.line < right.line;
+            if (left.column != right.column) return left.column < right.column;
+            if (left.ruleId != right.ruleId) return left.ruleId < right.ruleId;
+            if (left.message != right.message) return left.message < right.message;
+            if (left.identity.has_value() != right.identity.has_value()) return !left.identity;
+            if (!left.identity) return false;
+            const auto& li = *left.identity;
+            const auto& ri = *right.identity;
+            if (li.inputOrdinal != ri.inputOrdinal) return li.inputOrdinal < ri.inputOrdinal;
+            if (li.producer != ri.producer) return li.producer < ri.producer;
+            if (li.occurrence != ri.occurrence) return li.occurrence < ri.occurrence;
+            if (a.idFileRank != b.idFileRank) return a.idFileRank < b.idFileRank;
+            if (li.parsedLocation.line != ri.parsedLocation.line) return li.parsedLocation.line < ri.parsedLocation.line;
+            if (li.parsedLocation.column != ri.parsedLocation.column) return li.parsedLocation.column < ri.parsedLocation.column;
+            return li.parsedLocation.byteOffset < ri.parsedLocation.byteOffset;
+        });
+        std::vector<Violation> sortedViols;
+        sortedViols.reserve(result.violations.size());
+        for (const auto& rec : order) {
+            sortedViols.push_back(std::move(result.violations[rec.idx]));
+        }
+        result.violations = std::move(sortedViols);
+    }
+
+    static const std::unordered_set<std::string_view> kMultiplicityRetainedRules = {
+        "GJB9765.4.10.h", "GJB9765.4.8.e", "GJB9765.4.6.c",
+        "GJB10157.7.1.3", "GJB10157.7.1.2",
+        "GJB10157.5.1.4", "GJB10157.5.1.7",
+        "GJB10157.5.2.7", "GJB10157.5.2.1", "GJB10157.5.2.2", "GJB10157.5.2.4",
+        "GJB10157.5.2.16", "GJB10157.5.2.15", "GJB10157.5.2.17",
+        "GJB10157.5.3.1", "GJB10157.5.3.2", "GJB10157.5.3.3", "GJB10157.5.3.4", "GJB10157.5.3.5",
+        "GJB10157.6.1.2", "GJB10157.6.1.4", "GJB10157.6.1.6",
+        "GJB10157.6.2.1", "GJB10157.6.2.2", "GJB10157.6.2.3", "GJB10157.6.2.7",
+        "GJB10157.9.2.9"
     };
-    const auto identityKey=[](const DiagnosticIdentity& value) {
-        return std::tie(value.inputOrdinal,value.producer,value.occurrence,
-            value.parsedLocation.file,value.parsedLocation.line,value.parsedLocation.column,
+    const auto identityKey = [](const DiagnosticIdentity& value) {
+        return std::tie(value.inputOrdinal, value.producer, value.occurrence,
+            value.parsedLocation.file, value.parsedLocation.line, value.parsedLocation.column,
             value.parsedLocation.byteOffset);
     };
-    std::ranges::sort(result.violations,[&](const auto& left,const auto& right) {
-        if(displayKey(left)!=displayKey(right))return displayKey(left)<displayKey(right);
-        if(left.identity.has_value()!=right.identity.has_value())return !left.identity;
-        return left.identity&&identityKey(*left.identity)<identityKey(*right.identity);
-    });
     result.violations.erase(std::unique(result.violations.begin(), result.violations.end(),
         [&](const auto& left, const auto& right) {
-            if(displayKey(left)!=displayKey(right))return false;
-            if(left.identity&&right.identity)
-                return identityKey(*left.identity)==identityKey(*right.identity);
-            // An identified occurrence and an untracked legacy report are
-            // not proof of the same event, even at an exact display location.
-            if(left.identity.has_value()!=right.identity.has_value())return false;
-            // Legacy producers without provenance retain their native object/pair
-            // multiplicity contracts. New expanded producers use identity above.
-            // These native rules emit once per admitted AST object/pair. Their
-            // byte-for-byte identical diagnostics therefore carry multiplicity.
-            if ((left.ruleId == "GJB9765.4.10.h" &&
-                 right.ruleId == "GJB9765.4.10.h") ||
-                (left.ruleId == "GJB9765.4.8.e" &&
-                 right.ruleId == "GJB9765.4.8.e") ||
-                (left.ruleId == "GJB10157.7.1.3" &&
-                 right.ruleId == "GJB10157.7.1.3") ||
-                (left.ruleId == "GJB10157.7.1.2" &&
-                 right.ruleId == "GJB10157.7.1.2") ||
-                (left.ruleId == "GJB10157.5.1.4" &&
-                 right.ruleId == "GJB10157.5.1.4") ||
-                (left.ruleId == "GJB10157.5.1.7" &&
-                 right.ruleId == "GJB10157.5.1.7") ||
-                (left.ruleId == "GJB10157.5.2.7" &&
-                 right.ruleId == "GJB10157.5.2.7") ||
-                (left.ruleId == "GJB10157.5.2.1" &&
-                 right.ruleId == "GJB10157.5.2.1") ||
-                (left.ruleId == "GJB10157.5.2.2" &&
-                 right.ruleId == "GJB10157.5.2.2") ||
-                (left.ruleId == "GJB10157.5.2.4" &&
-                 right.ruleId == "GJB10157.5.2.4") ||
-                (left.ruleId == "GJB10157.5.2.16" &&
-                 right.ruleId == "GJB10157.5.2.16") ||
-                (left.ruleId == "GJB10157.5.2.15" &&
-                 right.ruleId == "GJB10157.5.2.15") ||
-                (left.ruleId == "GJB10157.5.2.17" &&
-                 right.ruleId == "GJB10157.5.2.17") ||
-                (left.ruleId == "GJB10157.5.3.1" &&
-                 right.ruleId == "GJB10157.5.3.1") ||
-                (left.ruleId == "GJB10157.5.3.2" &&
-                 right.ruleId == "GJB10157.5.3.2") ||
-                (left.ruleId == "GJB10157.5.3.3" &&
-                 right.ruleId == "GJB10157.5.3.3") ||
-                (left.ruleId == "GJB10157.5.3.4" &&
-                 right.ruleId == "GJB10157.5.3.4") ||
-                (left.ruleId == "GJB10157.5.3.5" &&
-                 right.ruleId == "GJB10157.5.3.5") ||
-                (left.ruleId == "GJB10157.6.1.2" &&
-                 right.ruleId == "GJB10157.6.1.2") ||
-                (left.ruleId == "GJB10157.6.1.4" &&
-                 right.ruleId == "GJB10157.6.1.4") ||
-                (left.ruleId == "GJB10157.6.1.6" &&
-                 right.ruleId == "GJB10157.6.1.6") ||
-                (left.ruleId == "GJB10157.6.2.1" &&
-                 right.ruleId == "GJB10157.6.2.1") ||
-                (left.ruleId == "GJB10157.6.2.2" &&
-                 right.ruleId == "GJB10157.6.2.2") ||
-                (left.ruleId == "GJB10157.6.2.3" &&
-                 right.ruleId == "GJB10157.6.2.3") ||
-                (left.ruleId == "GJB10157.6.2.7" &&
-                 right.ruleId == "GJB10157.6.2.7") ||
-                (left.ruleId == "GJB10157.9.2.9" &&
-                 right.ruleId == "GJB10157.9.2.9") ||
-                (left.ruleId == "GJB9765.4.6.c" &&
-                 right.ruleId == "GJB9765.4.6.c")) return false;
-            return left.ruleId == right.ruleId && left.file == right.file &&
-                   left.line == right.line && left.column == right.column &&
-                   left.message == right.message;
+            if (left.line != right.line || left.column != right.column ||
+                left.ruleId != right.ruleId || left.message != right.message ||
+                left.file.native() != right.file.native()) return false;
+            if (left.identity && right.identity)
+                return identityKey(*left.identity) == identityKey(*right.identity);
+            if (left.identity.has_value() != right.identity.has_value()) return false;
+            if (kMultiplicityRetainedRules.contains(left.ruleId)) return false;
+            return true;
         }), result.violations.end());
 
-    // Standard IDs are first-class rule IDs: command-line/config suppression
-    // and severity overrides must be applied after generic diagnostics have
-    // been translated into GJB clauses.
-    result.violations.erase(std::remove_if(result.violations.begin(), result.violations.end(),
-        [&](const auto& violation) {
-            return std::ranges::any_of(options.disabledRules, [&](const auto& disabled) {
-                return lower(disabled) == "all" || lower(disabled) == lower(violation.ruleId) ||
-                       lower(disabled) == lower(standardRuleDisplayId(violation.ruleId));
+    if (!options.disabledRules.empty()) {
+        std::unordered_set<std::string> disabledLower;
+        bool disableAll = false;
+        for (const auto& disabled : options.disabledRules) {
+            const auto ld = lower(disabled);
+            if (ld == "all") { disableAll = true; break; }
+            disabledLower.insert(ld);
+        }
+        if (disableAll) {
+            result.violations.clear();
+        } else {
+            std::erase_if(result.violations, [&](const auto& violation) {
+                return disabledLower.contains(lower(violation.ruleId)) ||
+                       disabledLower.contains(lower(standardRuleDisplayId(violation.ruleId)));
             });
-        }), result.violations.end());
+        }
+    }
     for (const auto& override : options.severityOverrides) {
         for (auto& violation : result.violations) {
             if (lower(override.ruleId) == lower(violation.ruleId) ||
@@ -6844,7 +7547,20 @@ static void evaluateStandardProfile(AnalysisResult& result,
         } else if (detail && detail->assessmentMode == StandardAssessmentMode::ProjectContext) {
             state = StandardRuleState::ProjectContextRequired;
         }
-        result.standardAssessments.push_back({std::string(entry.clauseId), state});
+        StandardRuleAssessment assessment;
+        assessment.clauseId = std::string(entry.clauseId);
+        assessment.state = state;
+        if (const auto incIt = result.incompleteRuleNotes.find(std::string(entry.clauseId));
+            incIt != result.incompleteRuleNotes.end()) {
+            // Preserve Violated if cycles were already found; otherwise keep ManualReviewRequired (never Passed).
+            if (assessment.state == StandardRuleState::Passed) {
+                assessment.state = StandardRuleState::ManualReviewRequired;
+            }
+            assessment.incomplete = true;
+            assessment.incompleteReasonCode = incIt->second.reasonCode;
+            assessment.incompleteDetail = incIt->second.detail;
+        }
+        result.standardAssessments.push_back(std::move(assessment));
     }
 }
 
@@ -6868,6 +7584,7 @@ void applyStandardProfile(AnalysisResult& result,std::span<const core::SourceFil
     evaluateStandardProfile(evaluation,sources,options,frontendInputs);
     result.violations=std::move(evaluation.violations);
     result.errors=std::move(evaluation.errors);
+    result.incompleteRuleNotes=std::move(evaluation.incompleteRuleNotes);
     result.standardAssessments=std::move(evaluation.standardAssessments);
     result.timings.standardRtlIrBuildMs = evaluation.timings.standardRtlIrBuildMs;
     result.timings.standardRtlIrRulesMs = evaluation.timings.standardRtlIrRulesMs;

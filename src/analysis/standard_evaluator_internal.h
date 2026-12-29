@@ -29,14 +29,22 @@ using FrontendInputMap =
 struct StandardEvalCacheState;
 
 // Thread-local RAII cache active during one evaluateStandardProfile() call.
-// Caches joined standard tokens, FrontendSourceView line maps, and legacy
-// preprocessing projections across all rule passes without leaking state.
+// Caches joined standard tokens, FrontendSourceView line maps, legacy
+// preprocessing projections, and read-only structure path indices across all
+// rule passes without leaking state.
 class StandardEvalCacheScope {
 public:
     StandardEvalCacheScope();
+    explicit StandardEvalCacheScope(const StandardEvalCacheState* readOnlyParent);
     ~StandardEvalCacheScope();
     StandardEvalCacheScope(const StandardEvalCacheScope&) = delete;
     StandardEvalCacheScope& operator=(const StandardEvalCacheScope&) = delete;
+
+    [[nodiscard]] const StandardEvalCacheState* state() const noexcept;
+    [[nodiscard]] std::unique_ptr<StandardEvalCacheState> extractState();
+    void mergeState(std::unique_ptr<StandardEvalCacheState> other);
+    void indexStructure(const std::vector<parser::DesignUnitInfo>& structure);
+    void bindStructure(const std::vector<parser::DesignUnitInfo>* structure) noexcept;
 
 private:
     std::unique_ptr<StandardEvalCacheState> impl_;
@@ -243,8 +251,19 @@ void checkClockUsedAsData(AnalysisResult& result, const core::SourceFile& source
                           const std::vector<parser::HdlToken>& tokens);
 void checkCombinationalOutputUsedAsClock(AnalysisResult& result, const core::SourceFile& source,
                                          const std::vector<parser::HdlToken>& tokens);
+struct ExpandedAsyncResetFile {
+    const core::SourceFile* source{nullptr};
+    const parser::FrontendSourceView* view{nullptr};
+    std::size_t inputOrdinal{0};
+    std::shared_ptr<const std::vector<parser::HdlToken>> tokens;
+    std::vector<parser::DesignUnitInfo> structure;
+};
+
 void checkCombinationalOutputUsedAsAsyncReset(AnalysisResult& result, const core::SourceFile& source,
                                               const std::vector<parser::HdlToken>& tokens);
+void checkCombinationalOutputUsedAsAsyncResetProject(
+    AnalysisResult& result,
+    const std::vector<ExpandedAsyncResetFile>& files);
 void checkMixedClockEdges(AnalysisResult& result, const core::SourceFile& source,
                           const std::vector<parser::HdlToken>& tokens);
 void checkGatedClocks(AnalysisResult& result, const core::SourceFile& source,

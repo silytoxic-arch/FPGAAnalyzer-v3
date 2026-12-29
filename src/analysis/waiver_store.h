@@ -34,7 +34,8 @@ struct WaiverLoadResult {
 };
 
 [[nodiscard]] bool waiverMatchesViolation(
-    const StructuredWaiver& waiver, const Violation& violation);
+    const StructuredWaiver& waiver, const Violation& violation,
+    const std::filesystem::path& projectRoot = {});
 
 [[nodiscard]] WaiverLoadResult parseWaiverJson(std::string_view jsonText);
 [[nodiscard]] WaiverLoadResult loadWaiverFile(const std::filesystem::path& path);
@@ -46,6 +47,7 @@ struct WaiverLoadResult {
 // Partition active violations into active + waived according to structured waivers.
 std::vector<WaivedViolation> applyStructuredWaivers(
     std::vector<Violation>& violations,
-    const std::vector<StructuredWaiver>& waivers);
+    const std::vector<StructuredWaiver>& waivers,
+    const std::filesystem::path& projectRoot = {});
 
 } // namespace fpga::analysis

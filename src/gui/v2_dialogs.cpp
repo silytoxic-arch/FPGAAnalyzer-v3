@@ -6,6 +6,8 @@
 #include "analysis/standard_profiles.h"
 #include "core/application_info.h"
 #include "core/platform_path.h"
+#include "core/safe_file_io.h"
+#include "core/platform_path.h"
 #include "report/report_writer.h"
 
 #include <QButtonGroup>
@@ -569,20 +571,20 @@ DesignInsightsDialog::DesignInsightsDialog(const analysis::AnalysisResult& resul
         const auto path = QFileDialog::getSaveFileName(this, QStringLiteral("导出细化设计层次结构 (XML)"),
             QStringLiteral("hierarchy.xml"), QStringLiteral("XML 层次文件 (*.xml)"));
         if (path.isEmpty()) return;
-        QSaveFile f(path);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            f.write(hierarchyXml.data(), static_cast<qint64>(hierarchyXml.size()));
-            f.commit();
+        std::string writeErr;
+        if (!core::atomicWriteFile(core::pathFromUtf8(path.toUtf8().toStdString()), hierarchyXml, writeErr)) {
+            QMessageBox::warning(this, QStringLiteral("导出失败"),
+                QString::fromUtf8(writeErr.data(), static_cast<int>(writeErr.size())));
         }
     });
     connect(exportHierBtn, &QPushButton::clicked, this, [this, hierarchySvg] {
         const auto path = QFileDialog::getSaveFileName(this, QStringLiteral("导出设计层次拓扑图 (SVG)"),
             QStringLiteral("design_hierarchy.svg"), QStringLiteral("SVG 矢量图 (*.svg)"));
         if (path.isEmpty()) return;
-        QSaveFile f(path);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            f.write(hierarchySvg.data(), static_cast<qint64>(hierarchySvg.size()));
-            f.commit();
+        std::string writeErr;
+        if (!core::atomicWriteFile(core::pathFromUtf8(path.toUtf8().toStdString()), hierarchySvg, writeErr)) {
+            QMessageBox::warning(this, QStringLiteral("导出失败"),
+                QString::fromUtf8(writeErr.data(), static_cast<int>(writeErr.size())));
         }
     });
     metricsLayout->addWidget(metricsTable, 1);

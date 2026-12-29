@@ -1,4 +1,5 @@
 #include "analysis/standard_evaluator_internal.h"
+#include "analysis/verilog_reset_loop_coverage.h"
 #include "analysis/comment_filter.h"
 
 #include "analysis/verilog_hierarchy_lines.h"
@@ -13,6 +14,7 @@
 #include "analysis/default_assignment_unknown.h"
 #include "analysis/verilog_tristate_mux.h"
 #include "analysis/verilog_continuous_assignments.h"
+#include "analysis/verilog_power_initialization.h"
 #include "analysis/verilog_tristate_enable_graph.h"
 #include "analysis/verilog_case_labels.h"
 #include "analysis/native_comparison_bits.h"
@@ -223,6 +225,14 @@ void checkNonTopVerilogHierarchyLogic(AnalysisResult& result,
         detail::VerilogHierarchyLines nativeLines(source,tokens,module+2,moduleEnd,
             [&](std::size_t line){return view.report(line,1).line;});
         bool hasLogic = nativeLines.hasLogic;
+        if (!hasLogic &&
+            !detail::verilogContinuousAssignments(tokens, module + 2, moduleEnd, source.content()).empty()) {
+            hasLogic = true;
+        }
+        static const std::set<std::string> gatePrimitives{
+            "and", "nand", "or", "nor", "xor", "xnor", "not", "buf",
+            "bufif0", "bufif1", "notif0", "notif1"
+        };
         unsigned subprogramDepth = 0;
         for (auto index = module + 2; index < moduleEnd && !hasLogic; ++index) {
             if (tokens[index].text == "task" || tokens[index].text == "function")
@@ -230,8 +240,11 @@ void checkNonTopVerilogHierarchyLogic(AnalysisResult& result,
             else if ((tokens[index].text == "endtask" ||
                       tokens[index].text == "endfunction") && subprogramDepth != 0)
                 --subprogramDepth;
-            if (tokens[index].text == "initial" &&
-                subprogramDepth == 0)
+            if (subprogramDepth == 0 && tokens[index].text == "initial")
+                hasLogic = true;
+            if (subprogramDepth == 0 &&
+                tokens[index].kind == parser::HdlTokenKind::Identifier &&
+                gatePrimitives.contains(tokens[index].text))
                 hasLogic = true;
         }
         auto segment = module + 2;
@@ -1184,10 +1197,10 @@ void checkFlipFlopAsyncResetCoverage(
         auto text = lower(token.text);
         text.erase(std::remove(text.begin(), text.end(), '_'), text.end());
         static const std::set<std::string> zeros{
-            "0", "1'b0", "1'd0", "1'h0", "1'o0"
+            "0", "'0", "1'b0", "1'd0", "1'h0", "1'o0"
         };
         static const std::set<std::string> ones{
-            "1", "1'b1", "1'd1", "1'h1", "1'o1"
+            "1", "'1", "1'b1", "1'd1", "1'h1", "1'o1"
         };
         if (zeros.contains(text)) return false;
         if (ones.contains(text)) return true;
@@ -1209,86 +1222,281 @@ void checkFlipFlopAsyncResetCoverage(
             (tokens[first].text == "!" || tokens[first].text == "~") &&
             tokens[first + 1].kind == parser::HdlTokenKind::Identifier)
             return std::pair{tokens[first + 1].text, false};
-        if (last == first + 3 && tokens[first + 1].text == "==") {
+        if (last == first + 3 &&
+            (tokens[first + 1].text == "==" || tokens[first + 1].text == "===" ||
+             tokens[first + 1].text == "!=" || tokens[first + 1].text == "!==")) {
+            const bool negate = (tokens[first + 1].text == "!=" || tokens[first + 1].text == "!==");
             if (tokens[first].kind == parser::HdlTokenKind::Identifier) {
                 if (const auto bit = constantBit(tokens[first + 2]))
-                    return std::pair{tokens[first].text, *bit};
+                    return std::pair{tokens[first].text, negate ? !*bit : *bit};
             } else if (tokens[first + 2].kind == parser::HdlTokenKind::Identifier) {
                 if (const auto bit = constantBit(tokens[first]))
-                    return std::pair{tokens[first + 2].text, *bit};
+                    return std::pair{tokens[first + 2].text, negate ? !*bit : *bit};
             }
         }
         return std::nullopt;
     };
-    const auto targets = [&](std::size_t begin, std::size_t end) {
-        std::map<std::string, std::size_t> found;
-        auto segment = begin;
+    const auto collectConcatTargetsBackward = [&](std::size_t boundStart, std::size_t op,
+                                                  std::vector<std::size_t>& outTargets) -> bool {
+        if (op <= boundStart || tokens[op - 1].text != "}") return false;
+        auto cursor = op;
+        std::function<bool(unsigned)> collect = [&](unsigned depth) -> bool {
+            if (cursor <= boundStart || depth > 64) return false;
+            --cursor;
+            if (tokens[cursor].text == "]") {
+                int bDepth = 1;
+                while (cursor > boundStart && bDepth > 0) {
+                    --cursor;
+                    if (tokens[cursor].text == "]") ++bDepth;
+                    else if (tokens[cursor].text == "[") --bDepth;
+                }
+                if (bDepth != 0 || cursor <= boundStart) return false;
+                --cursor;
+                while (cursor > boundStart && tokens[cursor].text == "]") {
+                    int b2 = 1;
+                    while (cursor > boundStart && b2 > 0) {
+                        --cursor;
+                        if (tokens[cursor].text == "]") ++b2;
+                        else if (tokens[cursor].text == "[") --b2;
+                    }
+                    if (b2 != 0 || cursor <= boundStart) return false;
+                    --cursor;
+                }
+                if (tokens[cursor].kind == parser::HdlTokenKind::Identifier) {
+                    outTargets.push_back(cursor);
+                    return true;
+                }
+                return false;
+            }
+            if (tokens[cursor].kind == parser::HdlTokenKind::Identifier) {
+                outTargets.push_back(cursor);
+                return true;
+            }
+            if (tokens[cursor].text != "}") return false;
+            if (!collect(depth + 1)) return false;
+            while (cursor > boundStart && tokens[cursor - 1].text == ",") {
+                --cursor;
+                if (!collect(depth + 1)) return false;
+            }
+            if (cursor <= boundStart || tokens[cursor - 1].text != "{") return false;
+            --cursor;
+            return true;
+        };
+        if (!collect(0)) {
+            outTargets.clear();
+            return false;
+        }
+        return !outTargets.empty();
+    };
+    struct AssignmentSite {
+        std::size_t segmentBegin{};
+        std::size_t op{};
+        bool isBlocking{false};
+    };
+    // Shared nesting-aware statement/assignment scanner used by both `targets()` and
+    // `collectBitCoverage()` so statement boundaries are judged strictly at top-level
+    // nesting (`parenDepth == 0 && bracketDepth == 0 && braceDepth == 0`) and never split
+    // bit-selects (`q[11:0]`), indexed part-selects (`q[(i+1)*4 +: 4]`), parenthesized
+    // indices (`q[(i+1)]`), nested subscripts (`mem[arr[i]][3:0]`), concatenations
+    // (`{ok, q[11:0]}`), or ternary RHS expressions.
+    const auto scanAssignments = [&](std::size_t begin, std::size_t end,
+                                     std::set<std::string>& loopInductionVars,
+                                     const std::function<void(const AssignmentSite&)>& onAssign) {
         static const std::set<std::string> declarations{
             "reg", "wire", "logic", "bit", "byte", "shortint", "int",
             "longint", "integer", "time", "realtime"
         };
+        // Identify all `for (...)` header ranges and their induction variables so
+        // loop indices (e.g. `for (step=0; step<4; step=step+1)`) are never
+        // mistaken for unreset flip-flop storage targets.
+        std::set<std::size_t> forHeaderTokens;
+        for (auto k = begin; k + 1 < end; ++k) {
+            if (tokens[k].text == "for" && tokens[k + 1].text == "(") {
+                const auto hClose = closeParen(tokens, k + 1);
+                if (hClose >= end) continue;
+                for (auto h = k; h <= hClose; ++h) forHeaderTokens.insert(h);
+                // First assignment target before first ';' in `for (init; cond; step)` is induction var
+                for (auto h = k + 2; h < hClose && tokens[h].text != ";"; ++h) {
+                    if (tokens[h].kind == parser::HdlTokenKind::Identifier &&
+                        h + 1 < hClose && tokens[h + 1].text == "=") {
+                        loopInductionVars.insert(tokens[h].text);
+                        break;
+                    }
+                }
+                k = hClose;
+            }
+        }
+        auto isCaseLabelExpr = [&](std::size_t from) -> bool {
+            int p = 0, b = 0, c = 0, tern = 0;
+            for (auto k = from; k < end; ++k) {
+                const auto& tok = tokens[k].text;
+                if (tok == "(") ++p;
+                else if (tok == ")") { if (p > 0) --p; }
+                else if (tok == "[") ++b;
+                else if (tok == "]") { if (b > 0) --b; }
+                else if (tok == "{") ++c;
+                else if (tok == "}") { if (c > 0) --c; }
+                else if (p == 0 && b == 0 && c == 0) {
+                    if (tok == "?") ++tern;
+                    else if (tok == ":") {
+                        if (tern > 0) --tern;
+                        else return true;
+                    } else if (tok == ";" || tok == "begin" || tok == "end" ||
+                               tok == "else" || tok == "endcase") {
+                        return false;
+                    }
+                }
+            }
+            return false;
+        };
+        auto segment = begin;
+        int parenDepth = 0;
+        int bracketDepth = 0;
+        int braceDepth = 0;
+        int ternaryDepth = 0;
+        bool inRhs = false;
+        const auto atTopLevel = [&]() {
+            return parenDepth == 0 && bracketDepth == 0 && braceDepth == 0;
+        };
         for (auto at = begin; at < end; ++at) {
-            if (tokens[at].text == ";") {
+            if (forHeaderTokens.contains(at)) {
                 segment = at + 1;
+                parenDepth = 0;
+                bracketDepth = 0;
+                braceDepth = 0;
+                ternaryDepth = 0;
+                inRhs = false;
                 continue;
             }
-            if (tokens[at].text != "=" && tokens[at].text != "<=") continue;
+            const auto& text = tokens[at].text;
+            if (text == "(") {
+                ++parenDepth;
+                continue;
+            }
+            if (text == ")") {
+                if (parenDepth > 0) --parenDepth;
+                if (atTopLevel() && !inRhs) segment = at + 1;
+                continue;
+            }
+            if (text == "[") {
+                ++bracketDepth;
+                continue;
+            }
+            if (text == "]") {
+                if (bracketDepth > 0) --bracketDepth;
+                continue;
+            }
+            if (text == "{") {
+                ++braceDepth;
+                continue;
+            }
+            if (text == "}") {
+                if (braceDepth > 0) --braceDepth;
+                continue;
+            }
+            if (!atTopLevel()) continue;
+
+            if (text == ";") {
+                segment = at + 1;
+                ternaryDepth = 0;
+                inRhs = false;
+                continue;
+            }
+            if (text == "begin") {
+                if (at + 2 < end && tokens[at + 1].text == ":" &&
+                    tokens[at + 2].kind == parser::HdlTokenKind::Identifier) {
+                    at += 2;
+                }
+                segment = at + 1;
+                ternaryDepth = 0;
+                inRhs = false;
+                continue;
+            }
+            if (text == "end" || text == "else" || text == "endcase" || text == "do") {
+                segment = at + 1;
+                ternaryDepth = 0;
+                inRhs = false;
+                continue;
+            }
+            if (inRhs && text == "?") {
+                ++ternaryDepth;
+                continue;
+            }
+            if (text == ":") {
+                if (inRhs && ternaryDepth > 0) {
+                    --ternaryDepth;
+                    continue;
+                }
+                segment = at + 1;
+                ternaryDepth = 0;
+                inRhs = false;
+                continue;
+            }
+            if (inRhs) continue;
+            if (text != "=" && text != "<=") continue;
+            if (isCaseLabelExpr(at + 1)) continue;
             bool declaration = false;
             for (auto cursor = segment; cursor < at; ++cursor)
                 declaration |= declarations.contains(tokens[cursor].text);
-            if (declaration) continue;
-            if (const auto target = simpleAssignmentTarget(tokens, segment, at))
-                found.try_emplace(tokens[*target].text, *target);
+            if (declaration) {
+                inRhs = true;
+                continue;
+            }
+            onAssign(AssignmentSite{segment, at, text == "="});
+            inRhs = true;
         }
+    };
+    const auto targets = [&](std::size_t begin, std::size_t end) {
+        std::map<std::string, std::size_t> found;
+        std::set<std::string> loopInductionVars;
+        scanAssignments(begin, end, loopInductionVars, [&](const AssignmentSite& site) {
+            if (const auto target = simpleAssignmentTarget(tokens, site.segmentBegin, site.op)) {
+                const auto& tname = tokens[*target].text;
+                if (!loopInductionVars.contains(tname) || !site.isBlocking) {
+                    found.try_emplace(tname, *target);
+                }
+            } else {
+                std::vector<std::size_t> concatTargets;
+                if (collectConcatTargetsBackward(site.segmentBegin, site.op, concatTargets)) {
+                    for (const auto t : concatTargets) {
+                        const auto& tname = tokens[t].text;
+                        if (!loopInductionVars.contains(tname) || !site.isBlocking) {
+                            found.try_emplace(tname, t);
+                        }
+                    }
+                }
+            }
+        });
         return found;
     };
 
-    // Precompute module boundaries and parameter/localparam names once per module (O(N) instead of O(P * N))!
-    struct CachedModuleParams {
-        std::size_t begin{0};
-        std::size_t end{0};
-        std::set<std::string> parameterNames;
-    };
-    std::vector<CachedModuleParams> moduleParams;
+    // Precompute module boundaries, lexical-scoped parameter/localparam symbols, and packed/unpacked
+    // register dimensions once per module (O(N)) for sound symbolic bounded-loop reset coverage.
+    std::vector<detail::ResetModuleScopeInfo> moduleParams;
     for (std::size_t m = 0; m < tokens.size(); ++m) {
         if (tokens[m].text != "module") continue;
         std::size_t mEnd = m + 1;
         while (mEnd < tokens.size() && tokens[mEnd].text != "endmodule") ++mEnd;
-        CachedModuleParams entry{m, mEnd, {}};
-        for (auto declaration = m; declaration < mEnd; ++declaration) {
-            if (tokens[declaration].text != "parameter" &&
-                tokens[declaration].text != "localparam") continue;
-            auto segment = declaration + 1;
-            int depth = 0;
-            for (auto cursor = segment; cursor < mEnd; ++cursor) {
-                const auto& text = tokens[cursor].text;
-                if (depth == 0 && text == "=") {
-                    if (cursor > segment &&
-                        tokens[cursor - 1].kind == parser::HdlTokenKind::Identifier)
-                        entry.parameterNames.insert(tokens[cursor - 1].text);
-                }
-                if (depth == 0 && (text == ";" || text == ")")) break;
-                if (depth == 0 && text == ",") segment = cursor + 1;
-                if (text == "(" || text == "[" || text == "{") ++depth;
-                else if (text == ")" || text == "]" || text == "}") --depth;
-            }
-        }
-        moduleParams.push_back(std::move(entry));
+        moduleParams.push_back(detail::buildResetModuleScopeInfo(tokens, m, mEnd));
         m = mEnd;
     }
-    static const std::set<std::string> emptyParameterNames;
-    const auto paramsForToken = [&](std::size_t pos) -> const std::set<std::string>& {
+    static const detail::ResetModuleScopeInfo emptyModuleParams{};
+    const auto moduleInfoForToken = [&](std::size_t pos) -> const detail::ResetModuleScopeInfo& {
         auto it = std::upper_bound(moduleParams.begin(), moduleParams.end(), pos,
-            [](std::size_t p, const CachedModuleParams& entry) { return p < entry.begin; });
+            [](std::size_t p, const detail::ResetModuleScopeInfo& entry) { return p < entry.begin; });
         if (it != moduleParams.begin()) {
             --it;
-            if (pos >= it->begin && pos <= it->end) return it->parameterNames;
+            if (pos >= it->begin && pos <= it->end) return *it;
         }
-        return emptyParameterNames;
+        return emptyModuleParams;
+    };
+    const auto paramsForToken = [&](std::size_t pos) -> const std::set<std::string>& {
+        return moduleInfoForToken(pos).parameterNames;
     };
 
     for (std::size_t index = 0; index + 3 < tokens.size(); ++index) {
-        if (tokens[index].text != "always" || tokens[index + 1].text != "@" ||
+        if ((tokens[index].text != "always" && tokens[index].text != "always_ff") ||
+            tokens[index + 1].text != "@" ||
             tokens[index + 2].text != "(") continue;
         const auto sensitivityEnd = closeParen(tokens, index + 2);
         if (sensitivityEnd == tokens.size() || sensitivityEnd + 1 >= tokens.size()) continue;
@@ -1331,28 +1539,7 @@ void checkFlipFlopAsyncResetCoverage(
                 std::vector<std::size_t> assignmentTargets;
                 if (const auto target = simpleAssignmentTarget(tokens, bodyStart, op)) {
                     if (processTargets.contains(tokens[*target].text)) assignmentTargets.push_back(*target);
-                } else if (op > bodyStart && tokens[op - 1].text == "}") {
-                    // Native recursive collection visits reverse-ordered
-                    // AST_CONCAT children, including nested concat roots.
-                    auto cursor = op;
-                    std::function<bool(unsigned)> collectLvalue = [&](unsigned depth) {
-                        if (cursor <= bodyStart || depth > 64) return false;
-                        --cursor;
-                        if (tokens[cursor].kind == parser::HdlTokenKind::Identifier) {
-                            assignmentTargets.push_back(cursor);
-                            return true;
-                        }
-                        if (tokens[cursor].text != "}") return false;
-                        if (!collectLvalue(depth + 1)) return false;
-                        while (cursor > bodyStart && tokens[cursor - 1].text == ",") {
-                            --cursor;
-                            if (!collectLvalue(depth + 1)) return false;
-                        }
-                        if (cursor <= bodyStart || tokens[cursor - 1].text != "{") return false;
-                        --cursor;
-                        return true;
-                    };
-                    if (!collectLvalue(0)) assignmentTargets.clear();
+                } else if (collectConcatTargetsBackward(bodyStart, op, assignmentTargets)) {
                     for (const auto target : assignmentTargets)
                         processTargets.try_emplace(tokens[target].text, target);
                 }
@@ -1448,11 +1635,36 @@ void checkFlipFlopAsyncResetCoverage(
         checkCandidates(bodyStart, bodyEnd, 0, 2);
         checkCandidates(bodyStart, bodyEnd, 0, 1);
 
-        std::map<std::string, std::size_t> earlierTargets;
+        std::map<std::string, std::size_t> asyncResetTargets;
+        std::vector<std::pair<std::size_t, std::size_t>> asyncResetBranches;
+        std::set<std::string> usedAsyncControls;
+        usedAsyncControls.insert(resetCondition->first);
         auto chainIf = resetIf;
-        bool hasFinalDefault = false;
-        std::size_t finalDefaultLine = 0;
-        std::map<std::string, std::size_t> defaultTargets;
+        bool hasSyncData = false;
+        std::size_t syncBegin = bodyEnd;
+        std::size_t syncEnd = bodyEnd;
+        std::map<std::string, std::size_t> syncDataTargets;
+        auto unwrapSingleBlockIf = [&](std::size_t stmtBegin, std::size_t limit) -> std::size_t {
+            auto cur = stmtBegin;
+            while (cur < limit && tokens[cur].text == "begin") {
+                const auto blockEnd = statementEnd(tokens, cur);
+                if (blockEnd > limit || blockEnd <= cur + 1) break;
+                auto inner = cur + 1;
+                if (inner + 1 < blockEnd && tokens[inner].text == ":" &&
+                    tokens[inner + 1].kind == parser::HdlTokenKind::Identifier) {
+                    inner += 2;
+                }
+                if (inner >= blockEnd || tokens[inner].text == "end") break;
+                const auto innerEnd = statementEnd(tokens, inner);
+                if (innerEnd < blockEnd && tokens[innerEnd].text == "end" &&
+                    innerEnd + 1 == blockEnd) {
+                    cur = inner;
+                    continue;
+                }
+                break;
+            }
+            return cur;
+        };
         while (chainIf + 2 < bodyEnd && tokens[chainIf].text == "if" &&
                tokens[chainIf + 1].text == "(") {
             const auto chainConditionEnd = closeParen(tokens, chainIf + 1);
@@ -1460,33 +1672,619 @@ void checkFlipFlopAsyncResetCoverage(
             const auto branchBegin = chainConditionEnd + 1;
             const auto branchEnd = statementEnd(tokens, branchBegin);
             if (branchEnd > bodyEnd) break;
+            asyncResetBranches.emplace_back(branchBegin, branchEnd);
             for (const auto& [name, token] : targets(branchBegin, branchEnd))
-                earlierTargets.try_emplace(name, token);
+                asyncResetTargets.try_emplace(name, token);
             if (branchEnd >= bodyEnd || tokens[branchEnd].text != "else" ||
                 branchEnd + 1 >= bodyEnd) break;
             const auto next = branchEnd + 1;
-            if (tokens[next].text == "if") {
-                chainIf = next;
-                continue;
+            const auto candidateIf = unwrapSingleBlockIf(next, bodyEnd);
+            if (candidateIf + 1 < bodyEnd && tokens[candidateIf].text == "if" &&
+                tokens[candidateIf + 1].text == "(") {
+                const auto nextCondEnd = closeParen(tokens, candidateIf + 1);
+                const auto nextCond = (nextCondEnd < bodyEnd)
+                    ? condition(candidateIf + 1, nextCondEnd)
+                    : std::nullopt;
+                // Only treat an `else if (...)` (or single-block `else begin if (...) end`)
+                // arm as another asynchronous reset/set branch when its condition matches a
+                // distinct unused asynchronous edge in `@(...)` (leaving at least one edge
+                // in `edges` for the clock). Otherwise it is an ordinary synchronous
+                // enable/data branch and the entire remainder of the statement belongs to
+                // synchronous data logic.
+                const bool isRealAsyncBranch =
+                    nextCond.has_value() &&
+                    edges.contains(nextCond->first) &&
+                    edges.at(nextCond->first) == nextCond->second &&
+                    !usedAsyncControls.contains(nextCond->first) &&
+                    (usedAsyncControls.size() + 1 < edges.size());
+                if (isRealAsyncBranch) {
+                    usedAsyncControls.insert(nextCond->first);
+                    chainIf = candidateIf;
+                    continue;
+                }
             }
             const auto finalEnd = statementEnd(tokens, next);
             if (finalEnd > bodyEnd) break;
-            defaultTargets = targets(next, finalEnd);
-            finalDefaultLine = tokens[branchEnd].line;
-            for (const auto& [name, token] : defaultTargets) {
-                if (tokens[token].line <= finalDefaultLine)
-                    earlierTargets.try_emplace(name, token);
-            }
-            hasFinalDefault = true;
+            syncBegin = next;
+            syncEnd = finalEnd;
+            syncDataTargets = targets(syncBegin, syncEnd);
+            hasSyncData = true;
             break;
         }
-        if (hasFinalDefault) {
-            for (const auto& [name, token] : defaultTargets) {
-                if (earlierTargets.contains(name)) continue;
+        if (hasSyncData) {
+            for (const auto& [name, token] : syncDataTargets) {
+                if (asyncResetTargets.contains(name)) continue;
                 emit(result, "GJB10157.7.1.1", source,
                      tokens[token].line, 1,
                      "always语句中混合使用有复位和无复位的触发器：触发器“" +
                          name + "”未进行复位");
+            }
+            // Bit/element-level async reset coverage check (I05 / R-6-2 / M3C-P1-05):
+            // Verify that partial-bit, unpacked-array, or bounded-loop resets in the reset branch
+            // provably and unconditionally cover every bit/element written in the data branch.
+            struct BitTargetCov {
+                std::size_t token{};
+                bool whole{false};
+                bool hasDynamic{false};
+                bool hasPartialPackedOnUnpacked{false};
+                std::set<long long> bits;
+                std::vector<detail::ResetSymInterval> packedIntervals;
+                std::vector<detail::ResetSymInterval> unpacked1dWholeIntervals;
+                std::vector<detail::ResetSymInterval> unpackedFullPackedIntervals;
+            };
+            const auto& modInfo = moduleInfoForToken(index);
+
+            struct SubscriptClause {
+                std::size_t open{};
+                std::size_t close{};
+                std::size_t sepPos{}; // == close when plain single index
+                std::string sepKind;  // "", ":", "+:", "-:"
+            };
+            auto parseSubscriptChain = [&](std::size_t identTok, std::size_t atomEnd,
+                                           std::vector<SubscriptClause>& subsOut) -> bool {
+                subsOut.clear();
+                std::size_t pos = identTok + 1;
+                while (pos < atomEnd) {
+                    if (tokens[pos].text != "[") return false;
+                    int bDepth = 0, pDepth = 0;
+                    std::size_t bClose = atomEnd, sepPos = atomEnd;
+                    std::string sepKind;
+                    for (std::size_t k = pos; k < atomEnd; ++k) {
+                        const auto& tk = tokens[k].text;
+                        if (tk == "[") ++bDepth;
+                        else if (tk == "]") {
+                            if (--bDepth == 0) { bClose = k; break; }
+                        } else if (tk == "(") ++pDepth;
+                        else if (tk == ")") { if (pDepth > 0) --pDepth; }
+                        else if (bDepth == 1 && pDepth == 0 && sepPos == atomEnd &&
+                                 (tk == ":" || tk == "+:" || tk == "-:")) {
+                            sepPos = k;
+                            sepKind = tk;
+                        }
+                    }
+                    if (bClose == atomEnd) return false;
+                    subsOut.push_back(SubscriptClause{pos, bClose, sepPos == atomEnd ? bClose : sepPos, std::move(sepKind)});
+                    pos = bClose + 1;
+                }
+                return true;
+            };
+
+            auto evalConcreteSubscriptRange = [&](const SubscriptClause& sc,
+                                                  std::map<std::string, detail::ResetSymExpr>& symEnv,
+                                                  std::map<std::string, long long>& defEnv,
+                                                  long long& loOut, long long& hiOut) -> bool {
+                std::map<std::string, long long> localAtomDefs = modInfo.atomDefaultValues;
+                detail::ResetModuleScopeInfo evalCtx = modInfo;
+                for (const auto& [dn, dv] : defEnv) evalCtx.defaultParamValues[dn] = dv;
+                if (sc.sepKind.empty()) {
+                    const auto v = detail::evalResetSymExpr(tokens, sc.open + 1, sc.close, symEnv, defEnv, &localAtomDefs);
+                    if (!v) return false;
+                    evalCtx.atomDefaultValues = localAtomDefs;
+                    const auto dv = evalCtx.evalAtDefaults(*v);
+                    if (!dv) return false;
+                    loOut = hiOut = *dv;
+                    return true;
+                }
+                const auto l = detail::evalResetSymExpr(tokens, sc.open + 1, sc.sepPos, symEnv, defEnv, &localAtomDefs);
+                const auto r = detail::evalResetSymExpr(tokens, sc.sepPos + 1, sc.close, symEnv, defEnv, &localAtomDefs);
+                if (!l || !r) return false;
+                evalCtx.atomDefaultValues = localAtomDefs;
+                const auto dl = evalCtx.evalAtDefaults(*l);
+                const auto dr = evalCtx.evalAtDefaults(*r);
+                if (!dl || !dr) return false;
+                if (sc.sepKind == ":") {
+                    loOut = std::min(*dl, *dr);
+                    hiOut = std::max(*dl, *dr);
+                    return (hiOut - loOut) <= 4096;
+                }
+                if (sc.sepKind == "+:" && *dr > 0 && *dr <= 4096) {
+                    loOut = *dl;
+                    hiOut = *dl + *dr - 1;
+                    return true;
+                }
+                if (sc.sepKind == "-:" && *dr > 0 && *dr <= 4096) {
+                    loOut = *dl - *dr + 1;
+                    hiOut = *dl;
+                    return true;
+                }
+                return false;
+            };
+
+            // Prebuild visible symbolic & default param environment for this always block
+            std::map<std::string, detail::ResetSymExpr> alwaysSymEnv;
+            std::map<std::string, long long> alwaysDefEnv;
+            {
+                std::vector<const detail::ResetScopedParam*> visible;
+                for (const auto& sp : modInfo.scopedParams) {
+                    if (sp.declPos <= index && index >= sp.scopeBegin && index <= sp.scopeEnd) {
+                        visible.push_back(&sp);
+                    }
+                }
+                std::stable_sort(visible.begin(), visible.end(),
+                    [](const detail::ResetScopedParam* a, const detail::ResetScopedParam* b) {
+                        const auto sA = a->scopeEnd - a->scopeBegin;
+                        const auto sB = b->scopeEnd - b->scopeBegin;
+                        if (sA != sB) return sA > sB;
+                        return a->declPos < b->declPos;
+                    });
+                for (const auto* sp : visible) {
+                    if (sp->symExpr) alwaysSymEnv[sp->name] = *sp->symExpr;
+                    if (sp->defaultValue) alwaysDefEnv[sp->name] = *sp->defaultValue;
+                }
+            }
+
+            const auto collectBitCoverage = [&](std::size_t segBegin, std::size_t segEnd, bool isResetBranch) {
+                std::map<std::string, BitTargetCov> out;
+                auto recordAtom = [&](std::size_t identTok, std::size_t atomEnd,
+                                      const std::vector<detail::ActiveResetLoop>& activeLoops,
+                                      bool isUnconditional) {
+                    const std::string& name = tokens[identTok].text;
+                    auto& cov = out[name];
+                    if (cov.token == 0) cov.token = identTok;
+                    if (identTok + 1 >= atomEnd || tokens[identTok + 1].text != "[") {
+                        cov.whole = true;
+                        return;
+                    }
+                    std::vector<SubscriptClause> subs;
+                    if (!parseSubscriptChain(identTok, atomEnd, subs) || subs.empty()) {
+                        cov.hasDynamic = true;
+                        return;
+                    }
+
+                    const detail::ResetRegDecl* decl = modInfo.lookupRegDecl(name, index);
+
+                    // Data branch: keep exact legacy bit/dynamic tracking (distinguishing unpacked vs packed)
+                    if (!isResetBranch) {
+                        if (decl && !decl->unpackedDims.empty()) {
+                            cov.hasDynamic = true;
+                            return;
+                        }
+                        if (subs.size() != 1) {
+                            cov.hasDynamic = true;
+                            return;
+                        }
+                        long long lo = 0, hi = 0;
+                        if (evalConcreteSubscriptRange(subs[0], alwaysSymEnv, alwaysDefEnv, lo, hi)) {
+                            for (long long b = lo; b <= hi; ++b) cov.bits.insert(b);
+                        } else {
+                            cov.hasDynamic = true;
+                        }
+                        return;
+                    }
+
+                    // Reset branch: distinguish unpacked array dimensions from packed vector dimensions!
+                    if (decl && !decl->unpackedDims.empty()) {
+                        if (!isUnconditional || decl->hasUnknownUnpackedDim) {
+                            cov.hasDynamic = true;
+                            return;
+                        }
+                        const std::size_t U = decl->unpackedDims.size();
+                        if (subs.size() == U) {
+                            // Whole unpacked element assignment (all packed bits of each element written)
+                            std::set<int> usedLoopIds;
+                            if (U == 1) {
+                                const auto& sc = subs[0];
+                                std::optional<detail::MatchedLoopIndex> matched;
+                                if (sc.sepKind.empty()) {
+                                    matched = detail::matchResetLoopIndexExpr(
+                                        tokens, sc.open + 1, sc.close, activeLoops, modInfo, index);
+                                } else {
+                                    matched = detail::matchResetLoopPartSelect(
+                                        tokens, sc.open + 1, sc.sepPos, sc.sepKind, sc.sepPos + 1, sc.close,
+                                        activeLoops, modInfo, index);
+                                }
+                                if (matched) {
+                                    cov.unpacked1dWholeIntervals.push_back({matched->lo, matched->hi});
+                                } else {
+                                    cov.hasDynamic = true;
+                                }
+                                return;
+                            }
+                            // Multi-dimensional unpacked array (U >= 2): every dimension must be
+                            // covered in full by a distinct active loop (or single-element constant).
+                            bool allDimsCovered = true;
+                            for (std::size_t d = 0; d < U; ++d) {
+                                const auto& sc = subs[d];
+                                std::optional<detail::MatchedLoopIndex> matched;
+                                if (sc.sepKind.empty()) {
+                                    matched = detail::matchResetLoopIndexExpr(
+                                        tokens, sc.open + 1, sc.close, activeLoops, modInfo, index);
+                                } else {
+                                    matched = detail::matchResetLoopPartSelect(
+                                        tokens, sc.open + 1, sc.sepPos, sc.sepKind, sc.sepPos + 1, sc.close,
+                                        activeLoops, modInfo, index);
+                                }
+                                if (!matched) { allDimsCovered = false; break; }
+                                if (matched->loopIdx >= 0) {
+                                    if (!usedLoopIds.insert(matched->loopIdx).second) {
+                                        // Same loop induction var reused across 2 dimensions (diagonal only!)
+                                        allDimsCovered = false;
+                                        break;
+                                    }
+                                }
+                                if (!detail::resetSymIntervalCoversRange(matched->lo, matched->hi, decl->unpackedDims[d])) {
+                                    allDimsCovered = false;
+                                    break;
+                                }
+                            }
+                            if (allDimsCovered) {
+                                cov.whole = true;
+                            } else {
+                                cov.hasDynamic = true;
+                            }
+                            return;
+                        }
+                        if (subs.size() == U + 1 && decl->packedDims.size() == 1 && !decl->hasUnknownPackedDim) {
+                            // Packed bit/slice write on an unpacked element (e.g. `ram[i][15:0] <= 0;` or `ram[i][j] <= 0;`)
+                            std::set<int> usedLoopIds;
+                            bool allUnpackedCovered = true;
+                            for (std::size_t d = 0; d < U; ++d) {
+                                const auto& sc = subs[d];
+                                std::optional<detail::MatchedLoopIndex> matched;
+                                if (sc.sepKind.empty()) {
+                                    matched = detail::matchResetLoopIndexExpr(
+                                        tokens, sc.open + 1, sc.close, activeLoops, modInfo, index);
+                                } else {
+                                    matched = detail::matchResetLoopPartSelect(
+                                        tokens, sc.open + 1, sc.sepPos, sc.sepKind, sc.sepPos + 1, sc.close,
+                                        activeLoops, modInfo, index);
+                                }
+                                if (!matched) { allUnpackedCovered = false; break; }
+                                if (matched->loopIdx >= 0 && !usedLoopIds.insert(matched->loopIdx).second) {
+                                    allUnpackedCovered = false;
+                                    break;
+                                }
+                                if (!detail::resetSymIntervalCoversRange(matched->lo, matched->hi, decl->unpackedDims[d])) {
+                                    allUnpackedCovered = false;
+                                    break;
+                                }
+                            }
+                            if (!allUnpackedCovered) {
+                                cov.hasDynamic = true;
+                                return;
+                            }
+                            const auto& psc = subs[U];
+                            std::optional<detail::MatchedLoopIndex> pMatched;
+                            if (psc.sepKind.empty()) {
+                                pMatched = detail::matchResetLoopIndexExpr(
+                                    tokens, psc.open + 1, psc.close, activeLoops, modInfo, index);
+                            } else {
+                                pMatched = detail::matchResetLoopPartSelect(
+                                    tokens, psc.open + 1, psc.sepPos, psc.sepKind, psc.sepPos + 1, psc.close,
+                                    activeLoops, modInfo, index);
+                            }
+                            if (!pMatched || (pMatched->loopIdx >= 0 && !usedLoopIds.insert(pMatched->loopIdx).second)) {
+                                cov.hasDynamic = true;
+                                return;
+                            }
+                            cov.unpackedFullPackedIntervals.push_back({pMatched->lo, pMatched->hi});
+                            cov.hasPartialPackedOnUnpacked = true;
+                            return;
+                        }
+                        cov.hasDynamic = true;
+                        return;
+                    }
+
+                    // Packed vector (no unpacked dimensions) or undeclared signal
+                    if (subs.size() != 1) {
+                        cov.hasDynamic = true;
+                        return;
+                    }
+                    const auto& sc = subs[0];
+                    if (isUnconditional && !activeLoops.empty() && decl &&
+                        decl->packedDims.size() == 1 && !decl->hasUnknownPackedDim) {
+                        std::optional<detail::MatchedLoopIndex> matched;
+                        if (sc.sepKind.empty()) {
+                            matched = detail::matchResetLoopIndexExpr(
+                                tokens, sc.open + 1, sc.close, activeLoops, modInfo, index);
+                        } else {
+                            matched = detail::matchResetLoopPartSelect(
+                                tokens, sc.open + 1, sc.sepPos, sc.sepKind, sc.sepPos + 1, sc.close,
+                                activeLoops, modInfo, index);
+                        }
+                        if (matched) {
+                            cov.packedIntervals.push_back({matched->lo, matched->hi});
+                            if (matched->lo.isConcrete() && matched->hi.isConcrete() &&
+                                matched->hi.constant >= matched->lo.constant &&
+                                matched->hi.constant - matched->lo.constant <= 4096) {
+                                for (long long b = matched->lo.constant; b <= matched->hi.constant; ++b) {
+                                    cov.bits.insert(b);
+                                }
+                            } else {
+                                // Symbolic loop interval: will be proven whole in finalization if complete;
+                                // otherwise must remain flagged as non-complete!
+                                cov.hasDynamic = true;
+                            }
+                            return;
+                        }
+                        cov.hasDynamic = true;
+                        return;
+                    }
+                    // Plain non-loop (or conditional) packed subscript: concrete literal/param bit or slice
+                    if (activeLoops.empty() || !isUnconditional) {
+                        // Inside a conditional branch of a loop (e.g. `if (en) v[i] <= 0;`), `evalConcrete`
+                        // fails on `i` and marks `cov.hasDynamic = true`.
+                        long long lo = 0, hi = 0;
+                        if (evalConcreteSubscriptRange(sc, alwaysSymEnv, alwaysDefEnv, lo, hi)) {
+                            if (isUnconditional) {
+                                cov.packedIntervals.push_back({
+                                    detail::ResetSymExpr::fromConst(lo),
+                                    detail::ResetSymExpr::fromConst(hi)
+                                });
+                            }
+                            for (long long b = lo; b <= hi; ++b) cov.bits.insert(b);
+                        } else {
+                            cov.hasDynamic = true;
+                        }
+                        return;
+                    }
+                    cov.hasDynamic = true;
+                };
+
+                std::function<void(std::size_t, std::size_t, unsigned,
+                                   const std::vector<detail::ActiveResetLoop>&, bool)> parseLhsRange =
+                    [&](std::size_t a, std::size_t b, unsigned depth,
+                        const std::vector<detail::ActiveResetLoop>& activeLoops, bool isUnconditional) {
+                    if (a >= b || depth > 32) return;
+                    if (tokens[a].text == "{" && tokens[b - 1].text == "}") {
+                        auto itemStart = a + 1;
+                        int d = 0;
+                        for (auto k = a + 1; k < b - 1; ++k) {
+                            if (tokens[k].text == "{" || tokens[k].text == "[" || tokens[k].text == "(") ++d;
+                            else if (tokens[k].text == "}" || tokens[k].text == "]" || tokens[k].text == ")") --d;
+                            else if (d == 0 && tokens[k].text == ",") {
+                                parseLhsRange(itemStart, k, depth + 1, activeLoops, isUnconditional);
+                                itemStart = k + 1;
+                            }
+                        }
+                        parseLhsRange(itemStart, b - 1, depth + 1, activeLoops, isUnconditional);
+                        return;
+                    }
+                    if (tokens[a].kind == parser::HdlTokenKind::Identifier) {
+                        recordAtom(a, b, activeLoops, isUnconditional);
+                    }
+                };
+
+                auto handleFlatSegment = [&](std::size_t sBegin, std::size_t sEnd,
+                                             const std::vector<detail::ActiveResetLoop>& activeLoops,
+                                             bool isUnconditional,
+                                             std::set<std::string>& loopVars) {
+                    scanAssignments(sBegin, sEnd, loopVars, [&](const AssignmentSite& site) {
+                        const auto seg = site.segmentBegin;
+                        const auto at = site.op;
+                        auto lhsStart = at;
+                        if (lhsStart > seg && tokens[lhsStart - 1].text == "}") {
+                            int cDepth = 1;
+                            --lhsStart;
+                            while (lhsStart > seg && cDepth > 0) {
+                                --lhsStart;
+                                if (tokens[lhsStart].text == "}") ++cDepth;
+                                else if (tokens[lhsStart].text == "{") --cDepth;
+                            }
+                            if (cDepth == 0) parseLhsRange(lhsStart, at, 0, activeLoops, isUnconditional);
+                        } else if (const auto tgt = simpleAssignmentTarget(tokens, seg, at)) {
+                            const auto& tname = tokens[*tgt].text;
+                            if (!loopVars.contains(tname) || !site.isBlocking) {
+                                parseLhsRange(*tgt, at, 0, activeLoops, isUnconditional);
+                            }
+                        }
+                    });
+                };
+
+                if (!isResetBranch) {
+                    std::set<std::string> dataLoopVars;
+                    handleFlatSegment(segBegin, segEnd, {}, false, dataLoopVars);
+                    return out;
+                }
+
+                // Structured statement walker for reset branch: tracks exact unconditional context & active static loops.
+                std::set<std::string> resetLoopVars;
+                std::vector<detail::ActiveResetLoop> activeLoops;
+                std::function<void(std::size_t, std::size_t, bool, unsigned)> walkResetStmt =
+                    [&](std::size_t cur, std::size_t limit, bool isUnconditional, unsigned depth) {
+                    if (cur >= limit || depth > 48) return;
+                    const auto& kw = tokens[cur].text;
+                    if (kw == "begin") {
+                        std::size_t child = cur + 1;
+                        if (child + 1 < limit && tokens[child].text == ":" &&
+                            tokens[child + 1].kind == parser::HdlTokenKind::Identifier) {
+                            child += 2;
+                        }
+                        while (child < limit && tokens[child].text != "end") {
+                            const auto next = statementEnd(tokens, child);
+                            if (next <= child || next > limit) break;
+                            walkResetStmt(child, next, isUnconditional, depth + 1);
+                            child = next;
+                        }
+                        return;
+                    }
+                    if (kw == "for" && cur + 1 < limit && tokens[cur + 1].text == "(") {
+                        const auto hClose = closeParen(tokens, cur + 1);
+                        if (hClose >= limit) return;
+                        // Record loop induction variable name so blocking updates to it are never treated as FF targets
+                        for (auto h = cur + 2; h < hClose && tokens[h].text != ";"; ++h) {
+                            if (tokens[h].kind == parser::HdlTokenKind::Identifier &&
+                                h + 1 < hClose && tokens[h + 1].text == "=") {
+                                resetLoopVars.insert(tokens[h].text);
+                                break;
+                            }
+                        }
+                        const auto bodyBegin = hClose + 1;
+                        const auto bodyEnd = std::min(limit, statementEnd(tokens, bodyBegin));
+                        if (bodyBegin >= bodyEnd) return;
+                        if (isUnconditional) {
+                            if (auto parsed = detail::parseStaticBoundedResetForHeader(
+                                    tokens, cur, hClose, modInfo, index, activeLoops)) {
+                                if (detail::resetForBodyIsHazardFree(tokens, bodyBegin, bodyEnd, parsed->varName)) {
+                                    activeLoops.push_back(std::move(*parsed));
+                                    walkResetStmt(bodyBegin, bodyEnd, true, depth + 1);
+                                    activeLoops.pop_back();
+                                    return;
+                                }
+                            }
+                        }
+                        walkResetStmt(bodyBegin, bodyEnd, false, depth + 1);
+                        return;
+                    }
+                    if (kw == "if" && cur + 1 < limit && tokens[cur + 1].text == "(") {
+                        const auto cClose = closeParen(tokens, cur + 1);
+                        if (cClose >= limit) return;
+                        const auto tBegin = cClose + 1;
+                        const auto tEnd = std::min(limit, statementEnd(tokens, tBegin));
+                        walkResetStmt(tBegin, tEnd, false, depth + 1);
+                        if (tEnd < limit && tokens[tEnd].text == "else" && tEnd + 1 < limit) {
+                            const auto eBegin = tEnd + 1;
+                            const auto eEnd = std::min(limit, statementEnd(tokens, eBegin));
+                            walkResetStmt(eBegin, eEnd, false, depth + 1);
+                        }
+                        return;
+                    }
+                    if (kw == "case" || kw == "casex" || kw == "casez" ||
+                        kw == "while" || kw == "repeat" || kw == "forever") {
+                        handleFlatSegment(cur, limit, activeLoops, false, resetLoopVars);
+                        return;
+                    }
+                    handleFlatSegment(cur, limit, activeLoops, isUnconditional, resetLoopVars);
+                };
+
+                walkResetStmt(segBegin, segEnd, true, 0);
+                return out;
+            };
+
+            std::map<std::string, BitTargetCov> resetCov;
+            for (const auto& [rb, re] : asyncResetBranches) {
+                for (auto& [rname, rcov] : collectBitCoverage(rb, re, /*isResetBranch=*/true)) {
+                    auto& dst = resetCov[rname];
+                    if (dst.token == 0) dst.token = rcov.token;
+                    dst.whole = dst.whole || rcov.whole;
+                    dst.hasDynamic = dst.hasDynamic || rcov.hasDynamic;
+                    dst.hasPartialPackedOnUnpacked = dst.hasPartialPackedOnUnpacked || rcov.hasPartialPackedOnUnpacked;
+                    dst.bits.insert(rcov.bits.begin(), rcov.bits.end());
+                    dst.packedIntervals.insert(dst.packedIntervals.end(),
+                        rcov.packedIntervals.begin(), rcov.packedIntervals.end());
+                    dst.unpacked1dWholeIntervals.insert(dst.unpacked1dWholeIntervals.end(),
+                        rcov.unpacked1dWholeIntervals.begin(), rcov.unpacked1dWholeIntervals.end());
+                    dst.unpackedFullPackedIntervals.insert(dst.unpackedFullPackedIntervals.end(),
+                        rcov.unpackedFullPackedIntervals.begin(), rcov.unpackedFullPackedIntervals.end());
+                }
+            }
+            const auto dataCov = collectBitCoverage(syncBegin, syncEnd, /*isResetBranch=*/false);
+            for (const auto& [name, dcov] : dataCov) {
+                const auto rit = resetCov.find(name);
+                if (rit == resetCov.end()) continue; // whole-unreset handled by native / R-6-1
+                auto& rcov = rit->second;
+                const detail::ResetRegDecl* decl = modInfo.lookupRegDecl(name, index);
+
+                // Finalize symbolic interval union proofs for packed & unpacked declarations
+                if (!rcov.whole && decl) {
+                    if (decl->unpackedDims.size() == 1 && !decl->hasUnknownUnpackedDim &&
+                        !rcov.unpacked1dWholeIntervals.empty()) {
+                        if (detail::resetSymIntervalSetCoversRange(
+                                rcov.unpacked1dWholeIntervals, decl->unpackedDims[0], modInfo)) {
+                            rcov.whole = true;
+                        }
+                    }
+                    if (!rcov.whole && !decl->unpackedDims.empty() && !decl->hasUnknownUnpackedDim &&
+                        decl->packedDims.size() == 1 && !decl->hasUnknownPackedDim &&
+                        !rcov.unpackedFullPackedIntervals.empty()) {
+                        if (detail::resetSymIntervalSetCoversRange(
+                                rcov.unpackedFullPackedIntervals, decl->packedDims[0], modInfo)) {
+                            rcov.whole = true;
+                        }
+                    }
+                    if (!rcov.whole && decl->unpackedDims.empty() && !decl->hasUnknownUnpackedDim &&
+                        decl->packedDims.size() == 1 && !decl->hasUnknownPackedDim &&
+                        !rcov.packedIntervals.empty()) {
+                        if (detail::resetSymIntervalSetCoversRange(
+                                rcov.packedIntervals, decl->packedDims[0], modInfo)) {
+                            rcov.whole = true;
+                        }
+                    }
+                }
+                if (rcov.whole) continue;
+
+                // Unpacked array not proven unconditionally completely covered
+                if (decl && !decl->unpackedDims.empty()) {
+                    if (rcov.hasPartialPackedOnUnpacked && decl->packedDims.size() == 1 &&
+                        decl->packedDims[0].hasDefaultBounds &&
+                        decl->packedDims[0].defaultHi - decl->packedDims[0].defaultLo <= 4096) {
+                        std::set<long long> coveredPacked;
+                        for (const auto& iv : rcov.unpackedFullPackedIntervals) {
+                            if (iv.lo.isConcrete() && iv.hi.isConcrete() &&
+                                iv.hi.constant >= iv.lo.constant &&
+                                iv.hi.constant - iv.lo.constant <= 4096) {
+                                for (long long b = iv.lo.constant; b <= iv.hi.constant; ++b) coveredPacked.insert(b);
+                            }
+                        }
+                        std::vector<long long> missingPacked;
+                        for (long long b = decl->packedDims[0].defaultLo; b <= decl->packedDims[0].defaultHi; ++b) {
+                            if (!coveredPacked.contains(b)) missingPacked.push_back(b);
+                        }
+                        if (!missingPacked.empty() && !coveredPacked.empty()) {
+                            std::string bitsText;
+                            for (std::size_t mi = 0; mi < missingPacked.size(); ++mi) {
+                                if (mi != 0) bitsText += ",";
+                                bitsText += std::to_string(missingPacked[mi]);
+                            }
+                            emit(result, "GJB10157.7.1.2", source,
+                                 tokens[dcov.token].line, 1,
+                                 "触发器" + name + "部分位缺少异步复位(缺失位:" + bitsText + ")");
+                            continue;
+                        }
+                    }
+                    emit(result, "GJB10157.7.1.2", source,
+                         tokens[dcov.token].line, 1,
+                         "触发器" + name + "仅含动态索引复位，无法保证全位宽初值覆盖");
+                    continue;
+                }
+
+                // Packed vector / scalar coverage verdict
+                std::set<long long> requiredBits = dcov.bits;
+                if (dcov.whole || dcov.hasDynamic) {
+                    if (const auto regIt = modInfo.packedConcreteRanges.find(name);
+                        regIt != modInfo.packedConcreteRanges.end()) {
+                        for (long long b = regIt->second.first; b <= regIt->second.second; ++b)
+                            requiredBits.insert(b);
+                    }
+                }
+                std::vector<long long> missingBits;
+                for (long long b : requiredBits) {
+                    if (!rcov.bits.contains(b)) missingBits.push_back(b);
+                }
+                if (!missingBits.empty()) {
+                    std::string bitsText;
+                    for (std::size_t mi = 0; mi < missingBits.size(); ++mi) {
+                        if (mi != 0) bitsText += ",";
+                        bitsText += std::to_string(missingBits[mi]);
+                    }
+                    emit(result, "GJB10157.7.1.2", source,
+                         tokens[dcov.token].line, 1,
+                         "触发器" + name + "部分位缺少异步复位(缺失位:" + bitsText + ")");
+                } else if (rcov.hasDynamic && rcov.bits.empty()) {
+                    emit(result, "GJB10157.7.1.2", source,
+                         tokens[dcov.token].line, 1,
+                         "触发器" + name + "仅含动态索引复位，无法保证全位宽初值覆盖");
+                }
             }
         }
         index = bodyEnd - 1;
@@ -1972,43 +2770,48 @@ void checkClockUsedAsData(AnalysisResult& result,
         auto moduleEnd = module + 2;
         while (moduleEnd < tokens.size() && tokens[moduleEnd].text != "endmodule") ++moduleEnd;
 
-        const auto directRhsIdentifier = [&](std::size_t begin, std::size_t end)
-            -> std::optional<std::size_t> {
-            while (begin < end && tokens[begin].text == "(" &&
-                   closeParen(tokens, begin) + 1 == end) {
-                ++begin;
-                --end;
+        std::set<std::pair<std::size_t, std::string>> reported;
+        const auto scanRhsForClock = [&](std::size_t lhsToken, std::size_t rhsBegin, std::size_t rhsEnd) {
+            if (lhsToken < tokens.size() && clocks.contains(tokens[lhsToken].text)) return;
+            for (auto cur = rhsBegin; cur < rhsEnd; ++cur) {
+                if (tokens[cur].kind != parser::HdlTokenKind::Identifier) continue;
+                if (cur > rhsBegin && tokens[cur - 1].text == ".") continue;
+                if (cur + 1 < rhsEnd && tokens[cur + 1].text == "(") continue;
+                if (!clocks.contains(tokens[cur].text)) continue;
+                if (!reported.emplace(tokens[cur].line, tokens[cur].text).second) continue;
+                emit(result, "GJB10157.6.1.2", source,
+                     tokens[cur].line, 1,
+                     "时钟" + tokens[cur].text + "驱动非时钟引脚.");
             }
-            if (begin >= end || tokens[begin].kind != parser::HdlTokenKind::Identifier)
-                return std::nullopt;
-            auto cursor = begin + 1;
-            while (cursor < end && tokens[cursor].text == "[") {
-                int depth = 1;
-                for (++cursor; cursor < end && depth != 0; ++cursor) {
-                    if (tokens[cursor].text == "[") ++depth;
-                    else if (tokens[cursor].text == "]") --depth;
-                }
-                if (depth != 0) return std::nullopt;
-            }
-            return cursor == end ? std::optional<std::size_t>{begin} : std::nullopt;
         };
 
+        // 1. Check continuous assignments (both `assign` and net declaration `wire x = ...`)
+        for (const auto& assignment : detail::verilogContinuousAssignments(
+                 tokens, module + 2, moduleEnd, source.content())) {
+            const auto target = simpleAssignmentTarget(tokens, assignment.begin, assignment.equal);
+            const std::size_t lhsTok = target.value_or(tokens.size());
+            scanRhsForClock(lhsTok, assignment.equal + 1, assignment.end);
+        }
+
+        // 2. Check procedural assignments (both sequential and combinational always/always_ff/always_comb)
         for (auto index = module + 2; index < moduleEnd; ++index) {
-            if (tokens[index].text != "always" || index + 2 >= moduleEnd ||
-                tokens[index + 1].text != "@") continue;
-            auto firstEvent = index + 2;
-            auto body = moduleEnd;
-            if (tokens[firstEvent].text == "(") {
-                const auto close = closeParen(tokens, firstEvent);
-                if (close >= moduleEnd) continue;
-                ++firstEvent;
-                body = close + 1;
-            } else if (firstEvent + 1 < moduleEnd) {
-                body = firstEvent + 2;
+            const auto& word = tokens[index].text;
+            if (word != "always" && word != "always_ff" && word != "always_comb" && word != "always_latch")
+                continue;
+            auto body = index + 1;
+            if (body < moduleEnd && tokens[body].text == "@") {
+                ++body;
+                if (body < moduleEnd && tokens[body].text == "(") {
+                    const auto close = closeParen(tokens, body);
+                    if (close >= moduleEnd) continue;
+                    body = close + 1;
+                } else if (body < moduleEnd && tokens[body].text == "*") {
+                    ++body;
+                } else if (body + 1 < moduleEnd) {
+                    body += 2;
+                }
             }
-            if (firstEvent >= moduleEnd ||
-                (tokens[firstEvent].text != "posedge" &&
-                 tokens[firstEvent].text != "negedge")) continue;
+            if (body >= moduleEnd) continue;
             const auto end = statementEnd(tokens, body);
             if (end > moduleEnd) continue;
 
@@ -2018,7 +2821,8 @@ void checkClockUsedAsData(AnalysisResult& result,
                 if (tokens[op].text == ")") { --round; continue; }
                 if (round != 0 ||
                     (tokens[op].text != "=" && tokens[op].text != "<=")) continue;
-                if (!simpleAssignmentTarget(tokens, body, op)) continue;
+                const auto target = simpleAssignmentTarget(tokens, body, op);
+                if (!target) continue;
                 auto rhsEnd = op + 1;
                 int rhsRound = 0, square = 0, brace = 0;
                 for (; rhsEnd < end; ++rhsEnd) {
@@ -2032,11 +2836,7 @@ void checkClockUsedAsData(AnalysisResult& result,
                     else if (text == ";" && rhsRound == 0 && square == 0 && brace == 0)
                         break;
                 }
-                const auto identifier = directRhsIdentifier(op + 1, rhsEnd);
-                if (identifier && clocks.contains(tokens[*identifier].text))
-                    emit(result, "GJB10157.6.1.2", source,
-                         tokens[*identifier].line, 1,
-                         "时钟" + tokens[*identifier].text + "驱动非时钟引脚.");
+                scanRhsForClock(*target, op + 1, rhsEnd);
                 op = rhsEnd == end ? op : rhsEnd;
             }
             index = end == 0 ? index : end - 1;
@@ -2076,43 +2876,16 @@ void checkCombinationalOutputUsedAsClock(
                  "禁止将组合逻辑的输出" + token.text + "作为时钟信号");
         };
 
-        for (auto index = module + 2; index < moduleEnd; ++index) {
-            if (tokens[index].text == "assign") {
-                auto end = index + 1;
-                int round = 0, square = 0, brace = 0;
-                for (; end < moduleEnd; ++end) {
-                    const auto& text = tokens[end].text;
-                    if (text == "(") ++round;
-                    else if (text == ")") --round;
-                    else if (text == "[") ++square;
-                    else if (text == "]") --square;
-                    else if (text == "{") ++brace;
-                    else if (text == "}") --brace;
-                    if (round == 0 && square == 0 && brace == 0 && text == ";") break;
-                }
-                std::size_t equal = end;
-                round = square = brace = 0;
-                for (auto cursor = index + 1; cursor < end; ++cursor) {
-                    const auto& text = tokens[cursor].text;
-                    if (text == "(") ++round;
-                    else if (text == ")") --round;
-                    else if (text == "[") ++square;
-                    else if (text == "]") --square;
-                    else if (text == "{") ++brace;
-                    else if (text == "}") --brace;
-                    else if (round == 0 && square == 0 && brace == 0 && text == "=") {
-                        equal = cursor;
-                        break;
-                    }
-                }
-                const auto target = simpleAssignmentTarget(tokens, index + 1, equal);
-                if (target && equal < end &&
-                    !nativeDirectIdentifierRhs(tokens, equal + 1, end))
-                    report(*target, "输出");
-                index = end == moduleEnd ? index : end;
-                continue;
+        for (const auto& assignment : detail::verilogContinuousAssignments(
+                 tokens, module + 2, moduleEnd, source.content())) {
+            const auto target = simpleAssignmentTarget(tokens, assignment.begin, assignment.equal);
+            if (target && assignment.equal < assignment.end &&
+                !nativeDirectIdentifierRhs(tokens, assignment.equal + 1, assignment.end)) {
+                report(*target, "输出");
             }
+        }
 
+        for (auto index = module + 2; index < moduleEnd; ++index) {
             const auto& word = tokens[index].text;
             if (word != "always" && word != "always_comb" && word != "always_latch") continue;
             auto body = index + 1;
@@ -2150,140 +2923,1989 @@ void checkCombinationalOutputUsedAsClock(
     }
 }
 
-void checkCombinationalOutputUsedAsAsyncReset(
-    AnalysisResult& result, const core::SourceFile& source,
-    const std::vector<parser::HdlToken>& tokens) {
-    for (const auto& unit : result.structure) {
-        if (unit.kind != parser::DesignUnitKind::VerilogModule ||
-            unit.location.file.lexically_normal() != source.path().lexically_normal()) continue;
-        std::set<std::string> asynchronousResets;
-        for (const auto& reset : unit.resets)
-            if (reset.asynchronousObserved) asynchronousResets.insert(reset.signal);
-        if (asynchronousResets.empty()) continue;
+namespace {
 
-        std::size_t module = tokens.size();
-        for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {
-            if (tokens[i].text == "module" && tokens[i + 1].text == unit.name &&
-                tokens[i + 1].line == unit.location.line) {
-                module = i;
-                break;
+struct AsyncResetConstVal {
+    std::uint64_t val{0};
+    int width{32};
+    bool isSigned{false};
+    bool isFillAllOnes{false};
+    bool isUnsizedDecimal{false};
+    int msb{31};
+    int lsb{0};
+    bool descending{true};
+    bool hasXZ{false};
+};
+
+std::uint64_t asyncResetMask(int w) {
+    if (w <= 0 || w >= 64) return ~std::uint64_t{0};
+    return (std::uint64_t{1} << w) - 1ULL;
+}
+
+std::int64_t asyncResetSignExtend(std::uint64_t v, int w) {
+    if (w <= 0 || w >= 64) return static_cast<std::int64_t>(v);
+    const std::uint64_t m = asyncResetMask(w);
+    v &= m;
+    const std::uint64_t sb = std::uint64_t{1} << (w - 1);
+    if (v & sb) v |= ~m;
+    return static_cast<std::int64_t>(v);
+}
+
+std::uint64_t asyncResetExtend(std::uint64_t v, int fromW, bool signExt, int toW) {
+    const std::uint64_t masked = v & asyncResetMask(fromW);
+    if (toW <= fromW) return masked & asyncResetMask(toW);
+    if (signExt) return static_cast<std::uint64_t>(asyncResetSignExtend(masked, fromW)) & asyncResetMask(toW);
+    return masked & asyncResetMask(toW);
+}
+
+struct AsyncResetRange {
+    int msb{0};
+    int lsb{0};
+    bool descending{true};
+    int width() const { return std::abs(msb - lsb) + 1; }
+    int toPhysical(int logical) const { return descending ? (logical - lsb) : (lsb - logical); }
+};
+
+class AsyncResetConstEval {
+public:
+    AsyncResetConstEval(const std::vector<parser::HdlToken>& tokens,
+                        const std::map<std::string, AsyncResetConstVal>& params)
+        : tokens_(tokens), params_(params) {}
+
+    [[nodiscard]] std::optional<AsyncResetConstVal> eval(std::size_t begin, std::size_t end, int depth = 0) const {
+        if (begin >= end || depth > 32) return std::nullopt;
+        std::size_t pos = begin;
+        auto v = parseTernary(pos, end, depth + 1);
+        if (!v || pos != end) return std::nullopt;
+        return v;
+    }
+
+    static std::optional<AsyncResetConstVal> parseLiteral(const std::string& raw) {
+        if (raw.empty()) return std::nullopt;
+        std::string s;
+        s.reserve(raw.size());
+        for (char c : raw) {
+            if (c != '_') s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        const auto tick = s.find('\'');
+        if (tick == std::string::npos) {
+            try {
+                std::size_t idx = 0;
+                const auto v = std::stoll(s, &idx, 10);
+                if (idx == s.size()) {
+                    return AsyncResetConstVal{static_cast<std::uint64_t>(v), 32, true, false, true, 31, 0, true, false};
+                }
+            } catch (...) {}
+            return std::nullopt;
+        }
+        int width = 32;
+        bool sized = false;
+        if (tick > 0) {
+            try {
+                std::size_t idx = 0;
+                const auto w = std::stoull(s.substr(0, tick), &idx, 10);
+                if (idx != tick || w == 0 || w > 64) return std::nullopt;
+                width = static_cast<int>(w);
+                sized = true;
+            } catch (...) { return std::nullopt; }
+        }
+        std::size_t p = tick + 1;
+        if (p >= s.size()) return std::nullopt;
+        if (tick == 0 && s.size() == 2) {
+            if (s[1] == '0') return AsyncResetConstVal{0ULL, 1, false, false, false, 0, 0, true, false};
+            if (s[1] == '1') return AsyncResetConstVal{~0ULL, 1, false, true, false, 0, 0, true, false};
+            if (s[1] == 'x' || s[1] == 'z') {
+                return AsyncResetConstVal{0ULL, 1, false, false, false, 0, 0, true, true};
+            }
+            return std::nullopt;
+        }
+        bool isSigned = false;
+        if (s[p] == 's') { isSigned = true; ++p; }
+        if (p >= s.size()) return std::nullopt;
+        int base = 10;
+        if (s[p] == 'b') base = 2;
+        else if (s[p] == 'o') base = 8;
+        else if (s[p] == 'd') base = 10;
+        else if (s[p] == 'h') base = 16;
+        else return std::nullopt;
+        const auto digits = s.substr(p + 1);
+        if (digits.empty()) return std::nullopt;
+        for (char c : digits) {
+            if (c == 'x' || c == 'z' || c == '?') {
+                return AsyncResetConstVal{0ULL, width, isSigned, false, false, width - 1, 0, true, true};
             }
         }
-        if (module == tokens.size()) continue;
-        auto moduleEnd = module + 2;
-        while (moduleEnd < tokens.size() && tokens[moduleEnd].text != "endmodule") ++moduleEnd;
+        try {
+            std::size_t idx = 0;
+            const auto uv = std::stoull(digits, &idx, base);
+            if (idx != digits.size()) return std::nullopt;
+            const std::uint64_t masked = sized ? (uv & asyncResetMask(width)) : uv;
+            return AsyncResetConstVal{masked, width, isSigned, false, false, width - 1, 0, true, false};
+        } catch (...) {}
+        return std::nullopt;
+    }
 
-        struct ResetDriver {
-            std::size_t targetToken{};
-            std::optional<std::string> aliasSource;
-        };
-        std::map<std::string, std::vector<ResetDriver>> drivers;
-        // The native visited tree deduplicates relation names, not driver AST
-        // nodes. Every distinct non-alias assignment matched for a visited
-        // name reaches diagnostic construction, even when two assignments
-        // share one physical line. Deduplicate only the source assignment
-        // token in case multiple alias paths converge on it.
-        std::set<std::size_t> reported;
-        const auto report = [&](std::size_t target) {
-            const auto& token = tokens[target];
-            if (!reported.insert(target).second) return;
-            const auto message = "异步复位" + token.text + "用组合逻辑驱动";
-            emit(result, "GJB10157.6.2.3", source, token.line, 1, message);
-            emit(result, "GJB10157.6.2.7", source, token.line, 1, message);
-        };
+private:
+    const std::vector<parser::HdlToken>& tokens_;
+    const std::map<std::string, AsyncResetConstVal>& params_;
 
-        for (auto index = module + 2; index < moduleEnd; ++index) {
-            if (tokens[index].text == "assign") {
-                auto end = index + 1;
-                int round = 0, square = 0, brace = 0;
-                for (; end < moduleEnd; ++end) {
-                    const auto& text = tokens[end].text;
-                    if (text == "(") ++round;
-                    else if (text == ")") --round;
-                    else if (text == "[") ++square;
-                    else if (text == "]") --square;
-                    else if (text == "{") ++brace;
-                    else if (text == "}") --brace;
-                    if (round == 0 && square == 0 && brace == 0 && text == ";") break;
+    static AsyncResetConstVal makeXZ() {
+        AsyncResetConstVal v;
+        v.hasXZ = true;
+        return v;
+    }
+
+    std::optional<AsyncResetConstVal> parseTernary(std::size_t& pos, std::size_t end, int depth) const {
+        if (depth > 48) return std::nullopt;
+        auto cond = parseLogOr(pos, end, depth + 1);
+        if (!cond) return std::nullopt;
+        if (pos < end && tokens_[pos].text == "?") {
+            ++pos;
+            auto tv = parseTernary(pos, end, depth + 1);
+            if (!tv || pos >= end || tokens_[pos].text != ":") return std::nullopt;
+            ++pos;
+            auto fv = parseTernary(pos, end, depth + 1);
+            if (!fv) return std::nullopt;
+            if (cond->hasXZ) return makeXZ();
+            return (cond->val != 0) ? tv : fv;
+        }
+        return cond;
+    }
+
+    std::optional<AsyncResetConstVal> parseLogOr(std::size_t& pos, std::size_t end, int depth) const {
+        auto lhs = parseLogAnd(pos, end, depth + 1);
+        if (!lhs) return std::nullopt;
+        while (pos < end && tokens_[pos].text == "||") {
+            ++pos;
+            auto rhs = parseLogAnd(pos, end, depth + 1);
+            if (!rhs) return std::nullopt;
+            if (lhs->hasXZ || rhs->hasXZ) lhs = makeXZ();
+            else lhs = AsyncResetConstVal{(lhs->val != 0 || rhs->val != 0) ? 1ULL : 0ULL, 1, false, false, false, 0, 0, true, false};
+        }
+        return lhs;
+    }
+
+    std::optional<AsyncResetConstVal> parseLogAnd(std::size_t& pos, std::size_t end, int depth) const {
+        auto lhs = parseBitOr(pos, end, depth + 1);
+        if (!lhs) return std::nullopt;
+        while (pos < end && tokens_[pos].text == "&&") {
+            ++pos;
+            auto rhs = parseBitOr(pos, end, depth + 1);
+            if (!rhs) return std::nullopt;
+            if (lhs->hasXZ || rhs->hasXZ) lhs = makeXZ();
+            else lhs = AsyncResetConstVal{(lhs->val != 0 && rhs->val != 0) ? 1ULL : 0ULL, 1, false, false, false, 0, 0, true, false};
+        }
+        return lhs;
+    }
+
+    std::optional<AsyncResetConstVal> parseBitOr(std::size_t& pos, std::size_t end, int depth) const {
+        auto lhs = parseBitXor(pos, end, depth + 1);
+        if (!lhs) return std::nullopt;
+        while (pos < end && tokens_[pos].text == "|") {
+            ++pos;
+            auto rhs = parseBitXor(pos, end, depth + 1);
+            if (!rhs) return std::nullopt;
+            if (lhs->hasXZ || rhs->hasXZ) { lhs = makeXZ(); continue; }
+            const int w = std::max(lhs->width, rhs->width);
+            const bool sg = lhs->isSigned && rhs->isSigned;
+            const std::uint64_t lv = lhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(lhs->val, lhs->width, sg, w);
+            const std::uint64_t rv = rhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(rhs->val, rhs->width, sg, w);
+            lhs = AsyncResetConstVal{(lv | rv) & asyncResetMask(w), w, sg, false, false, w - 1, 0, true, false};
+        }
+        return lhs;
+    }
+
+    std::optional<AsyncResetConstVal> parseBitXor(std::size_t& pos, std::size_t end, int depth) const {
+        auto lhs = parseBitAnd(pos, end, depth + 1);
+        if (!lhs) return std::nullopt;
+        while (pos < end && (tokens_[pos].text == "^" || tokens_[pos].text == "^~" || tokens_[pos].text == "~^")) {
+            const bool xnor = (tokens_[pos].text != "^");
+            ++pos;
+            auto rhs = parseBitAnd(pos, end, depth + 1);
+            if (!rhs) return std::nullopt;
+            if (lhs->hasXZ || rhs->hasXZ) { lhs = makeXZ(); continue; }
+            const int w = std::max(lhs->width, rhs->width);
+            const bool sg = lhs->isSigned && rhs->isSigned;
+            const std::uint64_t lv = lhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(lhs->val, lhs->width, sg, w);
+            const std::uint64_t rv = rhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(rhs->val, rhs->width, sg, w);
+            const std::uint64_t res = xnor ? ~(lv ^ rv) : (lv ^ rv);
+            lhs = AsyncResetConstVal{res & asyncResetMask(w), w, sg, false, false, w - 1, 0, true, false};
+        }
+        return lhs;
+    }
+
+    std::optional<AsyncResetConstVal> parseBitAnd(std::size_t& pos, std::size_t end, int depth) const {
+        auto lhs = parseEq(pos, end, depth + 1);
+        if (!lhs) return std::nullopt;
+        while (pos < end && tokens_[pos].text == "&") {
+            ++pos;
+            auto rhs = parseEq(pos, end, depth + 1);
+            if (!rhs) return std::nullopt;
+            if (lhs->hasXZ || rhs->hasXZ) { lhs = makeXZ(); continue; }
+            const int w = std::max(lhs->width, rhs->width);
+            const bool sg = lhs->isSigned && rhs->isSigned;
+            const std::uint64_t lv = lhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(lhs->val, lhs->width, sg, w);
+            const std::uint64_t rv = rhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(rhs->val, rhs->width, sg, w);
+            lhs = AsyncResetConstVal{(lv & rv) & asyncResetMask(w), w, sg, false, false, w - 1, 0, true, false};
+        }
+        return lhs;
+    }
+
+    std::optional<AsyncResetConstVal> parseEq(std::size_t& pos, std::size_t end, int depth) const {
+        auto lhs = parseRel(pos, end, depth + 1);
+        if (!lhs) return std::nullopt;
+        while (pos < end && (tokens_[pos].text == "==" || tokens_[pos].text == "!=" ||
+                             tokens_[pos].text == "===" || tokens_[pos].text == "!==")) {
+            const bool isEq = (tokens_[pos].text == "==" || tokens_[pos].text == "===");
+            ++pos;
+            auto rhs = parseRel(pos, end, depth + 1);
+            if (!rhs) return std::nullopt;
+            if (lhs->hasXZ || rhs->hasXZ) { lhs = makeXZ(); continue; }
+            const int w = std::max(lhs->width, rhs->width);
+            const bool sg = lhs->isSigned && rhs->isSigned;
+            const std::uint64_t lv = lhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(lhs->val, lhs->width, sg, w);
+            const std::uint64_t rv = rhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(rhs->val, rhs->width, sg, w);
+            const bool eq = (lv == rv);
+            lhs = AsyncResetConstVal{(isEq ? eq : !eq) ? 1ULL : 0ULL, 1, false, false, false, 0, 0, true, false};
+        }
+        return lhs;
+    }
+
+    std::optional<AsyncResetConstVal> parseRel(std::size_t& pos, std::size_t end, int depth) const {
+        auto lhs = parseShift(pos, end, depth + 1);
+        if (!lhs) return std::nullopt;
+        while (pos < end && (tokens_[pos].text == "<" || tokens_[pos].text == "<=" ||
+                             tokens_[pos].text == ">" || tokens_[pos].text == ">=")) {
+            const auto op = tokens_[pos].text;
+            ++pos;
+            auto rhs = parseShift(pos, end, depth + 1);
+            if (!rhs) return std::nullopt;
+            if (lhs->hasXZ || rhs->hasXZ) { lhs = makeXZ(); continue; }
+            const int w = std::max(lhs->width, rhs->width);
+            const bool sg = lhs->isSigned && rhs->isSigned;
+            const std::uint64_t lv = lhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(lhs->val, lhs->width, sg, w);
+            const std::uint64_t rv = rhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(rhs->val, rhs->width, sg, w);
+            bool res = false;
+            if (sg) {
+                const auto sl = asyncResetSignExtend(lv, w), sr = asyncResetSignExtend(rv, w);
+                if (op == "<") res = sl < sr; else if (op == "<=") res = sl <= sr;
+                else if (op == ">") res = sl > sr; else res = sl >= sr;
+            } else {
+                if (op == "<") res = lv < rv; else if (op == "<=") res = lv <= rv;
+                else if (op == ">") res = lv > rv; else res = lv >= rv;
+            }
+            lhs = AsyncResetConstVal{res ? 1ULL : 0ULL, 1, false, false, false, 0, 0, true, false};
+        }
+        return lhs;
+    }
+
+    std::optional<AsyncResetConstVal> parseShift(std::size_t& pos, std::size_t end, int depth) const {
+        auto lhs = parseAdd(pos, end, depth + 1);
+        if (!lhs) return std::nullopt;
+        while (pos < end && (tokens_[pos].text == "<<" || tokens_[pos].text == ">>" ||
+                             tokens_[pos].text == "<<<" || tokens_[pos].text == ">>>")) {
+            const auto op = tokens_[pos].text;
+            ++pos;
+            auto rhs = parseAdd(pos, end, depth + 1);
+            if (!rhs) return std::nullopt;
+            if (lhs->hasXZ || rhs->hasXZ) { lhs = makeXZ(); continue; }
+            const int w = lhs->width;
+            const std::uint64_t sh = rhs->val & asyncResetMask(rhs->width);
+            std::uint64_t out = 0;
+            if (op == "<<" || op == "<<<") {
+                out = (sh >= static_cast<std::uint64_t>(w)) ? 0ULL : ((lhs->val << sh) & asyncResetMask(w));
+            } else if (op == ">>" || !lhs->isSigned) {
+                out = (sh >= static_cast<std::uint64_t>(w)) ? 0ULL : ((lhs->val & asyncResetMask(w)) >> sh);
+            } else {
+                const std::int64_t sv = asyncResetSignExtend(lhs->val, w);
+                out = (sh >= static_cast<std::uint64_t>(w))
+                    ? (sv < 0 ? asyncResetMask(w) : 0ULL)
+                    : (static_cast<std::uint64_t>(sv >> sh) & asyncResetMask(w));
+            }
+            lhs = AsyncResetConstVal{out, w, lhs->isSigned, false, false, w - 1, 0, true, false};
+        }
+        return lhs;
+    }
+
+    std::optional<AsyncResetConstVal> parseAdd(std::size_t& pos, std::size_t end, int depth) const {
+        auto lhs = parseMul(pos, end, depth + 1);
+        if (!lhs) return std::nullopt;
+        while (pos < end && (tokens_[pos].text == "+" || tokens_[pos].text == "-")) {
+            const bool add = tokens_[pos].text == "+";
+            ++pos;
+            auto rhs = parseMul(pos, end, depth + 1);
+            if (!rhs) return std::nullopt;
+            if (lhs->hasXZ || rhs->hasXZ) { lhs = makeXZ(); continue; }
+            const int w = std::max(lhs->width, rhs->width);
+            const bool sg = lhs->isSigned && rhs->isSigned;
+            const std::uint64_t lv = lhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(lhs->val, lhs->width, sg, w);
+            const std::uint64_t rv = rhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(rhs->val, rhs->width, sg, w);
+            const std::uint64_t res = add ? (lv + rv) : (lv - rv);
+            lhs = AsyncResetConstVal{res & asyncResetMask(w), w, sg, false, false, w - 1, 0, true, false};
+        }
+        return lhs;
+    }
+
+    std::optional<AsyncResetConstVal> parseMul(std::size_t& pos, std::size_t end, int depth) const {
+        auto lhs = parseUnary(pos, end, depth + 1);
+        if (!lhs) return std::nullopt;
+        while (pos < end && (tokens_[pos].text == "*" || tokens_[pos].text == "/" || tokens_[pos].text == "%")) {
+            const auto op = tokens_[pos].text;
+            ++pos;
+            auto rhs = parseUnary(pos, end, depth + 1);
+            if (!rhs) return std::nullopt;
+            if (lhs->hasXZ || rhs->hasXZ) { lhs = makeXZ(); continue; }
+            const int w = std::max(lhs->width, rhs->width);
+            const bool sg = lhs->isSigned && rhs->isSigned;
+            const std::uint64_t lv = lhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(lhs->val, lhs->width, sg, w);
+            const std::uint64_t rv = rhs->isFillAllOnes ? asyncResetMask(w) : asyncResetExtend(rhs->val, rhs->width, sg, w);
+            if ((op == "/" || op == "%") && rv == 0) return std::nullopt;
+            std::uint64_t res = 0;
+            if (op == "*") res = lv * rv;
+            else if (sg) {
+                const auto sl = asyncResetSignExtend(lv, w), sr = asyncResetSignExtend(rv, w);
+                res = static_cast<std::uint64_t>(op == "/" ? (sl / sr) : (sl % sr));
+            } else {
+                res = (op == "/") ? (lv / rv) : (lv % rv);
+            }
+            lhs = AsyncResetConstVal{res & asyncResetMask(w), w, sg, false, false, w - 1, 0, true, false};
+        }
+        return lhs;
+    }
+
+    std::optional<AsyncResetConstVal> parseUnary(std::size_t& pos, std::size_t end, int depth) const {
+        if (pos >= end) return std::nullopt;
+        const auto& t = tokens_[pos].text;
+        if (t == "+" || t == "-" || t == "~" || t == "!" ||
+            t == "&" || t == "~&" || t == "|" || t == "~|" ||
+            t == "^" || t == "~^" || t == "^~") {
+            ++pos;
+            auto v = parseUnary(pos, end, depth + 1);
+            if (!v) return std::nullopt;
+            if (v->hasXZ) return makeXZ();
+            const std::uint64_t m = asyncResetMask(v->width);
+            const std::uint64_t bits = v->isFillAllOnes ? m : (v->val & m);
+            if (t == "+") return v;
+            if (t == "-") return AsyncResetConstVal{(0ULL - bits) & m, v->width, v->isSigned, false, v->isUnsizedDecimal, v->width - 1, 0, true, false};
+            if (t == "~") return AsyncResetConstVal{(~bits) & m, v->width, v->isSigned, false, false, v->width - 1, 0, true, false};
+            if (t == "!") return AsyncResetConstVal{bits == 0 ? 1ULL : 0ULL, 1, false, false, false, 0, 0, true, false};
+            std::uint64_t bit = 0;
+            if (t == "&") bit = (bits == m) ? 1ULL : 0ULL;
+            else if (t == "~&") bit = (bits != m) ? 1ULL : 0ULL;
+            else if (t == "|") bit = (bits != 0) ? 1ULL : 0ULL;
+            else if (t == "~|") bit = (bits == 0) ? 1ULL : 0ULL;
+            else {
+                std::uint64_t par = 0;
+                for (std::uint64_t x = bits; x != 0; x &= (x - 1)) par ^= 1ULL;
+                bit = (t == "^") ? par : (par ^ 1ULL);
+            }
+            return AsyncResetConstVal{bit, 1, false, false, false, 0, 0, true, false};
+        }
+        return parsePrimary(pos, end, depth + 1);
+    }
+
+    std::optional<AsyncResetConstVal> applyPostfixSlices(AsyncResetConstVal resolved,
+                                                         std::size_t& pos, std::size_t end, int depth) const {
+        while (pos < end && tokens_[pos].text == "[") {
+            ++pos;
+            auto first = parseTernary(pos, end, depth + 1);
+            if (!first || first->hasXZ) return std::nullopt;
+            const std::int64_t fVal = asyncResetSignExtend(first->val, first->width);
+            if (pos < end && tokens_[pos].text == "]") {
+                ++pos;
+                if (resolved.hasXZ) return makeXZ();
+                const std::int64_t phys = resolved.descending ? (fVal - resolved.lsb) : (resolved.lsb - fVal);
+                if (phys < 0 || phys >= 64) return std::nullopt;
+                const std::uint64_t src = resolved.isFillAllOnes ? asyncResetMask(resolved.width) : resolved.val;
+                const std::uint64_t bit = (src >> static_cast<unsigned>(phys)) & 1ULL;
+                resolved = AsyncResetConstVal{bit, 1, false, false, false, 0, 0, true, false};
+                continue;
+            }
+            int partMode = 0; // 1 = ':', 2 = '+:', 3 = '-:'
+            if (pos < end && tokens_[pos].text == ":") { partMode = 1; ++pos; }
+            else if (pos < end && tokens_[pos].text == "+:") { partMode = 2; ++pos; }
+            else if (pos < end && tokens_[pos].text == "-:") { partMode = 3; ++pos; }
+            else if (pos + 1 < end && tokens_[pos].text == "+" && tokens_[pos + 1].text == ":") { partMode = 2; pos += 2; }
+            else if (pos + 1 < end && tokens_[pos].text == "-" && tokens_[pos + 1].text == ":") { partMode = 3; pos += 2; }
+            else return std::nullopt;
+            auto second = parseTernary(pos, end, depth + 1);
+            if (!second || second->hasXZ || pos >= end || tokens_[pos].text != "]") return std::nullopt;
+            ++pos;
+            if (resolved.hasXZ) return makeXZ();
+            const std::int64_t sVal = asyncResetSignExtend(second->val, second->width);
+            std::int64_t loLog = 0, hiLog = 0;
+            if (partMode == 1) {
+                loLog = std::min(fVal, sVal);
+                hiLog = std::max(fVal, sVal);
+            } else if (partMode == 2) {
+                if (sVal <= 0 || sVal > 64) return std::nullopt;
+                loLog = fVal;
+                hiLog = fVal + sVal - 1;
+            } else {
+                if (sVal <= 0 || sVal > 64) return std::nullopt;
+                hiLog = fVal;
+                loLog = fVal - sVal + 1;
+            }
+            const std::int64_t p0 = resolved.descending ? (loLog - resolved.lsb) : (resolved.lsb - hiLog);
+            const std::int64_t w = hiLog - loLog + 1;
+            if (p0 < 0 || w <= 0 || p0 + w > 64) return std::nullopt;
+            const std::uint64_t src = resolved.isFillAllOnes ? asyncResetMask(resolved.width) : resolved.val;
+            const std::uint64_t sub = (src >> static_cast<unsigned>(p0)) & asyncResetMask(static_cast<int>(w));
+            resolved = AsyncResetConstVal{sub, static_cast<int>(w), false, false, false, static_cast<int>(w) - 1, 0, true, false};
+        }
+        return resolved;
+    }
+
+    std::optional<AsyncResetConstVal> parsePrimary(std::size_t& pos, std::size_t end, int depth) const {
+        if (pos >= end || depth > 48) return std::nullopt;
+        const auto& tok = tokens_[pos];
+        if (tok.text == "(") {
+            ++pos;
+            auto v = parseTernary(pos, end, depth + 1);
+            if (!v || pos >= end || tokens_[pos].text != ")") return std::nullopt;
+            ++pos;
+            return applyPostfixSlices(*v, pos, end, depth + 1);
+        }
+        if (tok.text == "{") {
+            ++pos;
+            auto first = parseTernary(pos, end, depth + 1);
+            if (!first) return std::nullopt;
+            if (pos < end && tokens_[pos].text == "{") {
+                if (first->hasXZ) return std::nullopt;
+                const auto rep = asyncResetSignExtend(first->val, first->width);
+                if (rep <= 0 || rep > 64) return std::nullopt;
+                ++pos;
+                std::vector<AsyncResetConstVal> items;
+                while (pos < end) {
+                    auto it = parseTernary(pos, end, depth + 1);
+                    if (!it) return std::nullopt;
+                    items.push_back(*it);
+                    if (pos < end && tokens_[pos].text == ",") { ++pos; continue; }
+                    break;
                 }
-                std::size_t equal = end;
-                round = square = brace = 0;
-                for (auto cursor = index + 1; cursor < end; ++cursor) {
-                    const auto& text = tokens[cursor].text;
-                    if (text == "(") ++round;
-                    else if (text == ")") --round;
-                    else if (text == "[") ++square;
-                    else if (text == "]") --square;
-                    else if (text == "{") ++brace;
-                    else if (text == "}") --brace;
-                    else if (round == 0 && square == 0 && brace == 0 && text == "=") {
-                        equal = cursor;
+                if (pos >= end || tokens_[pos].text != "}") return std::nullopt;
+                ++pos;
+                if (pos >= end || tokens_[pos].text != "}") return std::nullopt;
+                ++pos;
+                std::uint64_t chunk = 0;
+                int chunkW = 0;
+                bool anyXZ = false;
+                for (const auto& iv : items) {
+                    if (iv.hasXZ) anyXZ = true;
+                    if (chunkW + iv.width > 64) return std::nullopt;
+                    const std::uint64_t m = asyncResetMask(iv.width);
+                    const std::uint64_t b = iv.isFillAllOnes ? m : (iv.val & m);
+                    chunk = (iv.width < 64) ? ((chunk << iv.width) | b) : b;
+                    chunkW += iv.width;
+                }
+                if (anyXZ) return applyPostfixSlices(makeXZ(), pos, end, depth + 1);
+                if (chunkW * rep > 64) return std::nullopt;
+                std::uint64_t acc = 0;
+                for (std::int64_t r = 0; r < rep; ++r) {
+                    acc = (chunkW < 64) ? ((acc << chunkW) | chunk) : chunk;
+                }
+                const int totW = static_cast<int>(chunkW * rep);
+                return applyPostfixSlices(AsyncResetConstVal{acc, totW, false, false, false, totW - 1, 0, true, false},
+                                          pos, end, depth + 1);
+            }
+            std::vector<AsyncResetConstVal> items{*first};
+            while (pos < end && tokens_[pos].text == ",") {
+                ++pos;
+                auto it = parseTernary(pos, end, depth + 1);
+                if (!it) return std::nullopt;
+                items.push_back(*it);
+            }
+            if (pos >= end || tokens_[pos].text != "}") return std::nullopt;
+            ++pos;
+            std::uint64_t acc = 0;
+            int totW = 0;
+            bool anyXZ = false;
+            for (const auto& iv : items) {
+                if (iv.hasXZ) anyXZ = true;
+                if (totW + iv.width > 64) return std::nullopt;
+                const std::uint64_t m = asyncResetMask(iv.width);
+                const std::uint64_t b = iv.isFillAllOnes ? m : (iv.val & m);
+                acc = (iv.width < 64) ? ((acc << iv.width) | b) : b;
+                totW += iv.width;
+            }
+            if (anyXZ) return applyPostfixSlices(makeXZ(), pos, end, depth + 1);
+            return applyPostfixSlices(AsyncResetConstVal{acc, totW, false, false, false, totW - 1, 0, true, false},
+                                      pos, end, depth + 1);
+        }
+        if (tok.kind == parser::HdlTokenKind::Number) {
+            ++pos;
+            auto lit = parseLiteral(tok.text);
+            if (!lit) return std::nullopt;
+            return applyPostfixSlices(*lit, pos, end, depth + 1);
+        }
+        if (tok.kind == parser::HdlTokenKind::Identifier) {
+            const std::string name = tok.text;
+            ++pos;
+            if ((name == "$signed" || name == "$unsigned" || name == "$clog2") &&
+                pos < end && tokens_[pos].text == "(") {
+                ++pos;
+                auto arg = parseTernary(pos, end, depth + 1);
+                if (!arg || pos >= end || tokens_[pos].text != ")") return std::nullopt;
+                ++pos;
+                if (arg->hasXZ) return applyPostfixSlices(makeXZ(), pos, end, depth + 1);
+                if (name == "$signed") { arg->isSigned = true; return applyPostfixSlices(*arg, pos, end, depth + 1); }
+                if (name == "$unsigned") { arg->isSigned = false; return applyPostfixSlices(*arg, pos, end, depth + 1); }
+                const std::int64_t n = asyncResetSignExtend(arg->val, arg->width);
+                if (n <= 0) return std::nullopt;
+                std::uint64_t v = static_cast<std::uint64_t>(n - 1);
+                std::uint64_t bits = 0;
+                while (v > 0) { ++bits; v >>= 1; }
+                return applyPostfixSlices(AsyncResetConstVal{bits, 32, true, false, false, 31, 0, true, false},
+                                          pos, end, depth + 1);
+            }
+            const auto pit = params_.find(name);
+            if (pit == params_.end()) return std::nullopt;
+            return applyPostfixSlices(pit->second, pos, end, depth + 1);
+        }
+        return std::nullopt;
+    }
+};
+
+struct AsyncSignalRef {
+    std::string baseName;
+    std::string key; // "sig" or "sig[k]" or "sig[hi:lo]"
+    std::optional<std::int64_t> bitIndex;
+    std::size_t identToken{0};
+};
+
+std::optional<AsyncSignalRef> parseAsyncSignalRef(
+    const std::vector<parser::HdlToken>& tokens,
+    std::size_t begin, std::size_t end,
+    const AsyncResetConstEval& constEval) {
+    while (begin < end && tokens[begin].text == "(" && closeParen(tokens, begin) + 1 == end) {
+        ++begin;
+        --end;
+    }
+    if (begin >= end || tokens[begin].kind != parser::HdlTokenKind::Identifier) return std::nullopt;
+    const std::string base = tokens[begin].text;
+    if (begin + 1 == end) return AsyncSignalRef{base, base, std::nullopt, begin};
+    if (tokens[begin + 1].text != "[") return std::nullopt;
+    int bDepth = 0;
+    std::size_t bClose = end;
+    for (auto k = begin + 1; k < end; ++k) {
+        if (tokens[k].text == "[") ++bDepth;
+        else if (tokens[k].text == "]") { if (--bDepth == 0) { bClose = k; break; } }
+    }
+    if (bClose + 1 != end || bClose <= begin + 2) return std::nullopt;
+    const std::size_t inA = begin + 2, inB = bClose;
+    int nest = 0;
+    std::optional<std::size_t> sepPos;
+    std::string sepKind;
+    for (auto k = inA; k < inB; ++k) {
+        const auto& t = tokens[k].text;
+        if (t == "(" || t == "[" || t == "{") { ++nest; continue; }
+        if (t == ")" || t == "]" || t == "}") { --nest; continue; }
+        if (nest != 0) continue;
+        if (t == "+:" || t == "-:" || t == ":") { sepPos = k; sepKind = t; break; }
+    }
+    if (!sepPos) {
+        const auto idx = constEval.eval(inA, inB);
+        if (!idx || idx->hasXZ) return std::nullopt;
+        const std::int64_t iv = asyncResetSignExtend(idx->val, idx->width);
+        return AsyncSignalRef{base, base + "[" + std::to_string(iv) + "]", iv, begin};
+    }
+    std::size_t lhsEnd = *sepPos;
+    if (sepKind == ":" && *sepPos > inA &&
+        (tokens[*sepPos - 1].text == "+" || tokens[*sepPos - 1].text == "-")) {
+        sepKind = tokens[*sepPos - 1].text + ":";
+        lhsEnd = *sepPos - 1;
+    }
+    const auto lv = constEval.eval(inA, lhsEnd);
+    const auto rv = constEval.eval(*sepPos + 1, inB);
+    if (!lv || !rv || lv->hasXZ || rv->hasXZ) return std::nullopt;
+    const std::int64_t l = asyncResetSignExtend(lv->val, lv->width);
+    const std::int64_t r = asyncResetSignExtend(rv->val, rv->width);
+    std::int64_t lo = 0, hi = 0;
+    if (sepKind == ":") { lo = std::min(l, r); hi = std::max(l, r); }
+    else if (sepKind == "+:" && r > 0) { lo = l; hi = l + r - 1; }
+    else if (sepKind == "-:" && r > 0) { hi = l; lo = l - r + 1; }
+    else return std::nullopt;
+    if (lo == hi) return AsyncSignalRef{base, base + "[" + std::to_string(lo) + "]", lo, begin};
+    return AsyncSignalRef{base, base + "[" + std::to_string(hi) + ":" + std::to_string(lo) + "]", std::nullopt, begin};
+}
+
+std::optional<std::pair<AsyncSignalRef, bool>> parseAsyncAliasExpr(
+    const std::vector<parser::HdlToken>& tokens,
+    std::size_t begin, std::size_t end,
+    const AsyncResetConstEval& constEval) {
+    while (begin < end && tokens[begin].text == "(" && closeParen(tokens, begin) + 1 == end) {
+        ++begin;
+        --end;
+    }
+    if (begin >= end) return std::nullopt;
+    bool inverted = false;
+    if (tokens[begin].text == "!" || tokens[begin].text == "~") {
+        inverted = true;
+        ++begin;
+        while (begin < end && tokens[begin].text == "(" && closeParen(tokens, begin) + 1 == end) {
+            ++begin;
+            --end;
+        }
+        // Reject nested unary negation `!!x` / `~~x` as alias (matches native R-5-3/A-5-2 alias rule).
+        if (begin < end && (tokens[begin].text == "!" || tokens[begin].text == "~")) return std::nullopt;
+    }
+    const auto ref = parseAsyncSignalRef(tokens, begin, end, constEval);
+    if (!ref) return std::nullopt;
+    return std::pair{*ref, inverted};
+}
+
+} // namespace
+
+void checkCombinationalOutputUsedAsAsyncResetProject(
+    AnalysisResult& result,
+    const std::vector<ExpandedAsyncResetFile>& files) {
+    if (files.empty()) return;
+
+    struct ResetDriver {
+        std::size_t targetToken{};
+        std::string targetKey;
+        std::string targetBase;
+        std::optional<AsyncSignalRef> aliasSource;
+        std::size_t rhsBegin{0};
+        std::size_t rhsEnd{0};
+        bool proceduralComb{false};
+        std::size_t procId{0};
+        std::size_t procBodyBegin{0};
+        std::size_t procBodyEnd{0};
+        bool gatePrimitive{false};
+        std::string gateOp;
+        std::vector<std::pair<std::size_t, std::size_t>> gateInputs;
+    };
+
+    struct PortConnInfo {
+        std::string formal;
+        std::size_t actualBegin{0};
+        std::size_t actualEnd{0};
+        std::size_t reportToken{0};
+    };
+
+    struct InstConnInfo {
+        std::string targetModule;
+        std::size_t instIndex{0};
+        std::vector<PortConnInfo> conns;
+    };
+
+    struct ModuleModel {
+        std::size_t fileIdx{0};
+        std::string name;
+        std::size_t moduleBegin{0};
+        std::size_t moduleEnd{0};
+        std::vector<parser::PortInfo> ports;
+        std::map<std::string, parser::PortDirection> portDirs;
+        std::map<std::string, AsyncResetConstVal> params;
+        std::map<std::string, AsyncResetRange> signalRanges;
+        std::set<std::string> asynchronousResets;
+        std::set<std::string> sequentialTargets;
+        std::map<std::string, std::vector<ResetDriver>> drivers;
+        std::vector<InstConnInfo> instances;
+    };
+
+    std::vector<ModuleModel> modules;
+    std::map<std::string, std::vector<std::size_t>> modulesByName;
+
+    // Pass 1: Build per-module models (params, ranges, async resets, drivers, sequential targets).
+    for (std::size_t fi = 0; fi < files.size(); ++fi) {
+        const auto& f = files[fi];
+        if (!f.source || !f.tokens) continue;
+        const auto& tokens = *f.tokens;
+        const auto& source = *f.source;
+
+        for (const auto& unit : f.structure) {
+            if (unit.kind != parser::DesignUnitKind::VerilogModule ||
+                unit.location.file.lexically_normal() != source.path().lexically_normal()) continue;
+
+            std::size_t module = tokens.size();
+            for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {
+                if (tokens[i].text == "module" && tokens[i + 1].text == unit.name &&
+                    tokens[i + 1].line == unit.location.line) {
+                    module = i;
+                    break;
+                }
+            }
+            if (module == tokens.size()) continue;
+            auto moduleEnd = module + 2;
+            while (moduleEnd < tokens.size() && tokens[moduleEnd].text != "endmodule") ++moduleEnd;
+
+            ModuleModel mod;
+            mod.fileIdx = fi;
+            mod.name = unit.name;
+            mod.moduleBegin = module;
+            mod.moduleEnd = moduleEnd;
+            mod.ports = unit.ports;
+            for (const auto& p : unit.ports) mod.portDirs[p.name] = p.direction;
+
+            // 1A. Collect module parameter / localparam constant values AND declared [msb:lsb] ranges.
+            for (auto i = module + 2; i < moduleEnd; ++i) {
+                if (tokens[i].text != "parameter" && tokens[i].text != "localparam") continue;
+                int depth = 0;
+                bool hasDeclRange = false;
+                AsyncResetRange declRange{31, 0, true};
+                bool declSigned = false;
+                bool declOneBit = false;
+                for (auto c = i + 1; c < moduleEnd; ++c) {
+                    const auto& t = tokens[c].text;
+                    if (depth == 0 && (t == ";" || t == ")")) break;
+                    if (depth == 0 && t == "signed") { declSigned = true; continue; }
+                    if (depth == 0 && t == "unsigned") { declSigned = false; continue; }
+                    if (depth == 0 && (t == "bit" || t == "logic")) { declOneBit = true; continue; }
+                    if (depth == 0 && (t == "integer" || t == "int")) {
+                        declSigned = true; declRange = {31, 0, true}; hasDeclRange = true; continue;
+                    }
+                    if (depth == 0 && t == "[") {
+                        int bd = 0;
+                        std::size_t bClose = moduleEnd, colonPos = moduleEnd;
+                        for (auto k = c; k < moduleEnd; ++k) {
+                            if (tokens[k].text == "[") ++bd;
+                            else if (tokens[k].text == "]") { if (--bd == 0) { bClose = k; break; } }
+                            else if (bd == 1 && tokens[k].text == ":" && colonPos == moduleEnd) colonPos = k;
+                        }
+                        if (bClose < moduleEnd && colonPos < bClose) {
+                            AsyncResetConstEval ev(tokens, mod.params);
+                            const auto lv = ev.eval(c + 1, colonPos);
+                            const auto rv = ev.eval(colonPos + 1, bClose);
+                            if (lv && rv && !lv->hasXZ && !rv->hasXZ) {
+                                const int msb = static_cast<int>(asyncResetSignExtend(lv->val, lv->width));
+                                const int lsb = static_cast<int>(asyncResetSignExtend(rv->val, rv->width));
+                                const int w = std::abs(msb - lsb) + 1;
+                                if (w > 0 && w <= 64) {
+                                    declRange = {msb, lsb, msb >= lsb};
+                                    hasDeclRange = true;
+                                }
+                            }
+                            c = bClose;
+                            continue;
+                        }
+                    }
+                    if (t == "(" || t == "[" || t == "{") { ++depth; continue; }
+                    if (t == ")" || t == "]" || t == "}") { --depth; continue; }
+                    if (depth == 0 && t == "=" && c > i + 1 &&
+                        tokens[c - 1].kind == parser::HdlTokenKind::Identifier) {
+                        const std::string pName = tokens[c - 1].text;
+                        auto vEnd = c + 1;
+                        int vd = 0;
+                        while (vEnd < moduleEnd) {
+                            const auto& vt = tokens[vEnd].text;
+                            if (vd == 0 && (vt == "," || vt == ";" || vt == ")")) break;
+                            if (vt == "(" || vt == "[" || vt == "{") ++vd;
+                            else if (vt == ")" || vt == "]" || vt == "}") --vd;
+                            ++vEnd;
+                        }
+                        AsyncResetConstEval ev(tokens, mod.params);
+                        if (auto v = ev.eval(c + 1, vEnd)) {
+                            if (hasDeclRange) {
+                                const int w = declRange.width();
+                                v->width = w;
+                                v->msb = declRange.msb;
+                                v->lsb = declRange.lsb;
+                                v->descending = declRange.descending;
+                                v->isSigned = declSigned;
+                                v->isUnsizedDecimal = false;
+                                v->val &= asyncResetMask(w);
+                            } else if (declOneBit) {
+                                v->width = 1; v->msb = 0; v->lsb = 0; v->descending = true;
+                                v->isSigned = declSigned; v->isUnsizedDecimal = false;
+                                v->val &= 1ULL;
+                            }
+                            mod.params[pName] = *v;
+                        }
+                        c = vEnd > c ? vEnd - 1 : c;
+                    }
+                }
+            }
+
+            AsyncResetConstEval constEval(tokens, mod.params);
+
+            // 1B. Collect vector signal ranges `[msb:lsb]` for bit-select / concatenation resolution.
+            {
+                static const std::set<std::string_view> sigDeclKws{
+                    "input", "output", "inout", "wire", "reg", "logic", "bit", "tri"
+                };
+                static const std::set<std::string_view> sigSkipKws{
+                    "input", "output", "inout", "wire", "reg", "logic", "bit", "tri",
+                    "signed", "unsigned", "var"
+                };
+                for (auto i = module + 2; i < moduleEnd; ++i) {
+                    if (!sigDeclKws.contains(tokens[i].text)) continue;
+                    auto k = i + 1;
+                    AsyncResetRange rng{0, 0, true};
+                    bool hasRng = false;
+                    while (k < moduleEnd) {
+                        const auto& tk = tokens[k].text;
+                        if (tk == "wire" || tk == "reg" || tk == "logic" || tk == "bit" ||
+                            tk == "signed" || tk == "unsigned" || tk == "var") { ++k; continue; }
+                        if (tk == "[") {
+                            int bd = 0;
+                            std::size_t bClose = moduleEnd, colonPos = moduleEnd;
+                            for (auto j = k; j < moduleEnd; ++j) {
+                                if (tokens[j].text == "[") ++bd;
+                                else if (tokens[j].text == "]") { if (--bd == 0) { bClose = j; break; } }
+                                else if (bd == 1 && tokens[j].text == ":" && colonPos == moduleEnd) colonPos = j;
+                            }
+                            if (bClose < moduleEnd && colonPos < bClose) {
+                                const auto lv = constEval.eval(k + 1, colonPos);
+                                const auto rv = constEval.eval(colonPos + 1, bClose);
+                                if (lv && rv && !lv->hasXZ && !rv->hasXZ) {
+                                    const int msb = static_cast<int>(asyncResetSignExtend(lv->val, lv->width));
+                                    const int lsb = static_cast<int>(asyncResetSignExtend(rv->val, rv->width));
+                                    if (std::abs(msb - lsb) + 1 <= 64) {
+                                        rng = {msb, lsb, msb >= lsb};
+                                        hasRng = true;
+                                    }
+                                }
+                                k = bClose + 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    int d = 0;
+                    bool inInit = false;
+                    for (; k < moduleEnd; ++k) {
+                        const auto& tk = tokens[k].text;
+                        if (d == 0 && (tk == ";" || tk == ")")) break;
+                        if (d == 0 && (tk == "input" || tk == "output" || tk == "inout")) { --k; break; }
+                        if (tk == "(" || tk == "[" || tk == "{") { ++d; continue; }
+                        if (tk == ")" || tk == "]" || tk == "}") { --d; continue; }
+                        if (d != 0) continue;
+                        if (tk == "=") { inInit = true; continue; }
+                        if (tk == ",") { inInit = false; continue; }
+                        if (!inInit && tokens[k].kind == parser::HdlTokenKind::Identifier && !sigSkipKws.contains(tk)) {
+                            if (hasRng) mod.signalRanges[tk] = rng;
+                            else mod.signalRanges.try_emplace(tk, AsyncResetRange{0, 0, true});
+                        }
+                    }
+                    i = k;
+                }
+            }
+
+            // Helper: evaluate whether a single condition atom tests a 1-bit signal ref `sig` for activeHigh/Low.
+            // Uses exact IEEE 1800 2-state truth evaluation over sig in {0, 1} and rejects 4-state x/z literals!
+            auto parseConditionAtom = [&](std::size_t a, std::size_t b)
+                -> std::optional<std::pair<AsyncSignalRef, bool>> {
+                while (a < b && tokens[a].text == "(" && closeParen(tokens, a) + 1 == b) { ++a; --b; }
+                if (a >= b) return std::nullopt;
+                if (const auto ref = parseAsyncSignalRef(tokens, a, b, constEval)) {
+                    if (!mod.params.contains(ref->baseName)) return std::pair{*ref, true};
+                }
+                if (tokens[a].text == "!" || tokens[a].text == "~") {
+                    if (const auto ref = parseAsyncSignalRef(tokens, a + 1, b, constEval)) {
+                        if (!mod.params.contains(ref->baseName)) return std::pair{*ref, false};
+                    }
+                }
+                // Locate top-level comparison operator: ==, !=, ===, !==, ==?, !=?
+                int d = 0;
+                std::optional<std::size_t> cmpPos;
+                std::size_t rhsStart = b;
+                bool isEq = true;
+                for (auto k = a; k < b; ++k) {
+                    const auto& tk = tokens[k].text;
+                    if (tk == "(" || tk == "[" || tk == "{") { ++d; continue; }
+                    if (tk == ")" || tk == "]" || tk == "}") { --d; continue; }
+                    if (d != 0) continue;
+                    if (tk == "===" || tk == "!==" || tk == "==" || tk == "!=" || tk == "==?" || tk == "!=?") {
+                        cmpPos = k; rhsStart = k + 1;
+                        isEq = (tk == "==" || tk == "===" || tk == "==?");
+                        break;
+                    }
+                    if (tk == "=" && k + 2 < b && tokens[k + 1].text == "=" && (tokens[k + 2].text == "=" || tokens[k + 2].text == "?")) {
+                        cmpPos = k; rhsStart = k + 3; isEq = true; break;
+                    }
+                    if (tk == "!" && k + 2 < b && tokens[k + 1].text == "=" && (tokens[k + 2].text == "=" || tokens[k + 2].text == "?")) {
+                        cmpPos = k; rhsStart = k + 3; isEq = false; break;
+                    }
+                    if (tk == "=" && k + 1 < b && tokens[k + 1].text == "=") {
+                        cmpPos = k; rhsStart = k + 2; isEq = true; break;
+                    }
+                    if (tk == "!" && k + 1 < b && tokens[k + 1].text == "=") {
+                        cmpPos = k; rhsStart = k + 2; isEq = false; break;
+                    }
+                }
+                if (!cmpPos || rhsStart >= b) return std::nullopt;
+                auto la = a, lb = *cmpPos;
+                while (la < lb && tokens[la].text == "(" && closeParen(tokens, la) + 1 == lb) { ++la; --lb; }
+                auto ra = rhsStart, rb = b;
+                while (ra < rb && tokens[ra].text == "(" && closeParen(tokens, ra) + 1 == rb) { ++ra; --rb; }
+
+                enum class UnaryWrap { None, LogNot, BitNot };
+                auto tryParseSigSide = [&](std::size_t sa, std::size_t sb)
+                    -> std::optional<std::pair<AsyncSignalRef, UnaryWrap>> {
+                    while (sa < sb && tokens[sa].text == "(" && closeParen(tokens, sa) + 1 == sb) { ++sa; --sb; }
+                    if (sa >= sb) return std::nullopt;
+                    if (const auto r = parseAsyncSignalRef(tokens, sa, sb, constEval)) {
+                        if (!mod.params.contains(r->baseName)) return std::pair{*r, UnaryWrap::None};
+                    }
+                    if (tokens[sa].text == "!" || tokens[sa].text == "~") {
+                        const UnaryWrap uw = (tokens[sa].text == "!") ? UnaryWrap::LogNot : UnaryWrap::BitNot;
+                        if (const auto r = parseAsyncSignalRef(tokens, sa + 1, sb, constEval)) {
+                            if (!mod.params.contains(r->baseName)) return std::pair{*r, uw};
+                        }
+                    }
+                    return std::nullopt;
+                };
+
+                auto matchSide = [&](std::size_t sigA, std::size_t sigB, std::size_t cA, std::size_t cB)
+                    -> std::optional<std::pair<AsyncSignalRef, bool>> {
+                    const auto sigSide = tryParseSigSide(sigA, sigB);
+                    if (!sigSide) return std::nullopt;
+                    const auto cVal = constEval.eval(cA, cB);
+                    if (!cVal || cVal->hasXZ) return std::nullopt;
+                    const int opW = cVal->isFillAllOnes ? 1 : std::max(1, cVal->width);
+                    const std::uint64_t mask = asyncResetMask(opW);
+                    const std::uint64_t cBits = cVal->isFillAllOnes ? mask : (cVal->val & mask);
+
+                    auto evalForBit = [&](std::uint64_t sBit) -> bool {
+                        std::uint64_t lhsBits = sBit;
+                        if (sigSide->second == UnaryWrap::LogNot) lhsBits = (sBit == 0 ? 1ULL : 0ULL);
+                        else if (sigSide->second == UnaryWrap::BitNot) lhsBits = (~sBit) & mask;
+                        const bool eq = ((lhsBits & mask) == cBits);
+                        return isEq ? eq : !eq;
+                    };
+                    const bool t0 = evalForBit(0ULL);
+                    const bool t1 = evalForBit(1ULL);
+                    if (t0 == t1) return std::nullopt; // always true or always false -> not a valid reset polarity check!
+                    return std::pair{sigSide->first, t1};
+                };
+
+                if (auto res = matchSide(la, lb, ra, rb)) return res;
+                return matchSide(ra, rb, la, lb);
+            };
+
+            // Helper: classify whether a statement block assigns ONLY constants (reset branch) vs runtime data.
+            auto analyzeBranchAssignKind = [&](std::size_t sBegin, std::size_t sEnd) -> std::pair<bool, bool> {
+                // Returns {hasAnyAssign, allConstRhs}
+                bool hasAssign = false;
+                bool allConst = true;
+                int par = 0;
+                for (auto k = sBegin; k < sEnd; ++k) {
+                    const auto& tk = tokens[k].text;
+                    if (tk == "(") { ++par; continue; }
+                    if (tk == ")") { if (par > 0) --par; continue; }
+                    if (par != 0) continue;
+                    if (tk == "=" || tk == "<=") {
+                        auto rEnd = k + 1;
+                        int rd = 0;
+                        while (rEnd < sEnd) {
+                            const auto& rt = tokens[rEnd].text;
+                            if (rd == 0 && rt == ";") break;
+                            if (rt == "(" || rt == "[" || rt == "{") ++rd;
+                            else if (rt == ")" || rt == "]" || rt == "}") --rd;
+                            ++rEnd;
+                        }
+                        if (k + 1 < rEnd) {
+                            hasAssign = true;
+                            const auto cv = constEval.eval(k + 1, rEnd);
+                            if (!cv) allConst = false;
+                        }
+                        k = rEnd;
+                    }
+                }
+                return {hasAssign, allConst};
+            };
+
+            // 1C. Structurally collect asynchronous control signals & sequential write targets
+            // directly from `always` / `always_ff` processes (ZERO signal-name bias!).
+            for (auto p = module + 2; p + 3 < moduleEnd; ++p) {
+                if ((tokens[p].text != "always" && tokens[p].text != "always_ff") ||
+                    tokens[p + 1].text != "@" || tokens[p + 2].text != "(") continue;
+                const auto evEnd = closeParen(tokens, p + 2);
+                if (evEnd >= moduleEnd) continue;
+
+                std::map<std::string, bool> edges;
+                for (auto k = p + 3; k + 1 < evEnd; ++k) {
+                    if (tokens[k].text != "posedge" && tokens[k].text != "negedge") continue;
+                    const bool isPos = (tokens[k].text == "posedge");
+                    auto evStop = k + 1;
+                    int d = 0;
+                    for (; evStop < evEnd; ++evStop) {
+                        const auto& tk = tokens[evStop].text;
+                        if (d == 0 && (tk == "or" || tk == ",")) break;
+                        if (tk == "(" || tk == "[" || tk == "{") ++d;
+                        else if (tk == ")" || tk == "]" || tk == "}") --d;
+                    }
+                    if (const auto ref = parseAsyncSignalRef(tokens, k + 1, evStop, constEval)) {
+                        edges[ref->key] = isPos;
+                    }
+                    k = evStop;
+                }
+                if (edges.empty()) continue;
+                const auto pEnd = statementEnd(tokens, evEnd + 1);
+                if (pEnd <= evEnd + 1 || pEnd > moduleEnd) continue;
+
+                // Record sequential targets written in edge-triggered blocks (registered reset generators).
+                {
+                    auto seg = evEnd + 1;
+                    int par = 0;
+                    for (auto k = evEnd + 1; k < pEnd; ++k) {
+                        const auto& tk = tokens[k].text;
+                        if (tk == "(") { ++par; continue; }
+                        if (tk == ")") { if (par > 0) --par; continue; }
+                        if (tk == ";") { seg = k + 1; continue; }
+                        if (par == 0 && (tk == "=" || tk == "<=")) {
+                            if (const auto tgt = simpleAssignmentTarget(tokens, seg, k)) {
+                                mod.sequentialTargets.insert(tokens[*tgt].text);
+                                if (const auto ref = parseAsyncSignalRef(tokens, *tgt, k, constEval)) {
+                                    mod.sequentialTargets.insert(ref->key);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Single-edge process (`always @(posedge clk)`) has NO asynchronous reset (all conditions are sync!).
+                if (edges.size() < 2) {
+                    p = pEnd - 1;
+                    continue;
+                }
+
+                auto cur = evEnd + 1;
+                if (cur < pEnd && tokens[cur].text == "begin") {
+                    ++cur;
+                    if (cur + 1 < pEnd && tokens[cur].text == ":" &&
+                        tokens[cur + 1].kind == parser::HdlTokenKind::Identifier) cur += 2;
+                }
+                while (cur < pEnd && (tokens[cur].text == "unique" || tokens[cur].text == "unique0" ||
+                                      tokens[cur].text == "priority")) ++cur;
+
+                while (cur + 2 < pEnd && tokens[cur].text == "if" && tokens[cur + 1].text == "(") {
+                    const auto cClose = closeParen(tokens, cur + 1);
+                    if (cClose >= pEnd) break;
+                    const auto tEnd = statementEnd(tokens, cClose + 1);
+                    if (tEnd > pEnd) break;
+
+                    // Split condition on top-level `||` to handle compound async controls `if (!rst_a || !rst_b)`.
+                    std::vector<std::pair<std::size_t, std::size_t>> orTerms;
+                    {
+                        auto ca = cur + 2, cb = cClose;
+                        while (ca < cb && tokens[ca].text == "(" && closeParen(tokens, ca) + 1 == cb) { ++ca; --cb; }
+                        int d = 0;
+                        std::size_t start = ca;
+                        for (auto k = ca; k < cb; ++k) {
+                            const auto& tk = tokens[k].text;
+                            if (tk == "(" || tk == "[" || tk == "{") { ++d; continue; }
+                            if (tk == ")" || tk == "]" || tk == "}") { --d; continue; }
+                            if (d == 0 && tk == "||") {
+                                orTerms.emplace_back(start, k);
+                                start = k + 1;
+                            }
+                        }
+                        orTerms.emplace_back(start, cb);
+                    }
+
+                    bool matchedAnyEdgeInThisIf = false;
+                    for (const auto& [ta, tb] : orTerms) {
+                        // Also allow top-level `&&` term when one operand is a constant `1` or edge-listed signal,
+                        // while rejecting dead `&& 1'b0`.
+                        std::vector<std::pair<std::size_t, std::size_t>> andTerms;
+                        {
+                            auto aa = ta, ab = tb;
+                            while (aa < ab && tokens[aa].text == "(" && closeParen(tokens, aa) + 1 == ab) { ++aa; --ab; }
+                            int d = 0;
+                            std::size_t start = aa;
+                            for (auto k = aa; k < ab; ++k) {
+                                const auto& tk = tokens[k].text;
+                                if (tk == "(" || tk == "[" || tk == "{") { ++d; continue; }
+                                if (tk == ")" || tk == "]" || tk == "}") { --d; continue; }
+                                if (d == 0 && tk == "&&") {
+                                    andTerms.emplace_back(start, k);
+                                    start = k + 1;
+                                }
+                            }
+                            andTerms.emplace_back(start, ab);
+                        }
+                        bool deadZero = false;
+                        for (const auto& [fa, fb] : andTerms) {
+                            if (const auto cv = constEval.eval(fa, fb)) {
+                                if (!cv->hasXZ && !cv->isFillAllOnes && cv->val == 0) deadZero = true;
+                            }
+                        }
+                        if (deadZero) continue;
+
+                        for (const auto& [fa, fb] : andTerms) {
+                            const auto cond = parseConditionAtom(fa, fb);
+                            if (!cond) continue;
+                            const auto eit = edges.find(cond->first.key);
+                            if (eit == edges.end()) continue;
+                            if (eit->second == cond->second) {
+                                mod.asynchronousResets.insert(cond->first.key);
+                                matchedAnyEdgeInThisIf = true;
+                            } else if (orTerms.size() == 1 && andTerms.size() == 1 &&
+                                       tEnd < pEnd && tokens[tEnd].text == "else" &&
+                                       tEnd + 1 < pEnd && tokens[tEnd + 1].text != "if") {
+                                // Reversed if/else form: `always @(posedge c or negedge wake) if (wake) q <= d; else q <= 1'b0;`
+                                const auto eEnd = statementEnd(tokens, tEnd + 1);
+                                if (eEnd <= pEnd) {
+                                    const auto [tHas, tAllConst] = analyzeBranchAssignKind(cClose + 1, tEnd);
+                                    const auto [eHas, eAllConst] = analyzeBranchAssignKind(tEnd + 1, eEnd);
+                                    if (eHas && eAllConst && tHas && !tAllConst) {
+                                        mod.asynchronousResets.insert(cond->first.key);
+                                        matchedAnyEdgeInThisIf = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Once an `if` branch does not match any edge in the sensitivity list,
+                    // we have entered the clocked synchronous region -> STOP!
+                    if (!matchedAnyEdgeInThisIf) break;
+
+                    if (tEnd < pEnd && tokens[tEnd].text == "else") {
+                        auto nxt = tEnd + 1;
+                        while (nxt < pEnd && (tokens[nxt].text == "unique" || tokens[nxt].text == "unique0" ||
+                                              tokens[nxt].text == "priority")) ++nxt;
+                        if (nxt < pEnd && tokens[nxt].text == "if") {
+                            cur = nxt;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                p = pEnd - 1;
+            }
+
+            // 1D. Collect continuous assignments (`assign` and `wire x = ...`) keyed by canonical SignalRef!
+            for (const auto& assignment : detail::verilogContinuousAssignments(
+                     tokens, module + 2, moduleEnd, source.content())) {
+                if (assignment.equal >= assignment.end) continue;
+                const auto lhsRef = parseAsyncSignalRef(tokens, assignment.begin, assignment.equal, constEval);
+                if (!lhsRef) continue;
+                std::optional<AsyncSignalRef> aliasSrc;
+                if (const auto al = parseAsyncAliasExpr(tokens, assignment.equal + 1, assignment.end, constEval)) {
+                    if (!mod.params.contains(al->first.baseName)) aliasSrc = al->first;
+                }
+                mod.drivers[lhsRef->key].push_back(
+                    {lhsRef->identToken, lhsRef->key, lhsRef->baseName, aliasSrc,
+                     assignment.equal + 1, assignment.end, false, 0, 0, 0, false, {}, {}});
+            }
+
+            // 1E. Collect Verilog gate primitives (`buf`, `not`, `and`, `nand`, `or`, `nor`, `xor`, `xnor`).
+            {
+                static const std::set<std::string_view> gateWords{
+                    "buf", "not", "and", "nand", "or", "nor", "xor", "xnor"
+                };
+                for (auto idx = module + 2; idx + 4 < moduleEnd; ++idx) {
+                    const auto& gw = tokens[idx].text;
+                    if (!gateWords.contains(gw)) continue;
+                    // Skip `or` inside sensitivity list `@(posedge a or negedge b)` by requiring `(` or `ident (`
+                    auto cur = idx + 1;
+                    if (cur < moduleEnd && tokens[cur].text == "#") {
+                        ++cur;
+                        if (cur < moduleEnd && tokens[cur].text == "(") cur = closeParen(tokens, cur) + 1;
+                        else ++cur;
+                    }
+                    if (cur < moduleEnd && tokens[cur].kind == parser::HdlTokenKind::Identifier &&
+                        cur + 1 < moduleEnd && tokens[cur + 1].text == "(") {
+                        ++cur; // optional gate instance name
+                    }
+                    if (cur >= moduleEnd || tokens[cur].text != "(") continue;
+                    const auto gClose = closeParen(tokens, cur);
+                    if (gClose >= moduleEnd || gClose + 1 >= moduleEnd || tokens[gClose + 1].text != ";") continue;
+                    std::vector<std::pair<std::size_t, std::size_t>> args;
+                    int d = 0;
+                    std::size_t aStart = cur + 1;
+                    for (auto k = cur + 1; k < gClose; ++k) {
+                        const auto& tk = tokens[k].text;
+                        if (tk == "(" || tk == "[" || tk == "{") ++d;
+                        else if (tk == ")" || tk == "]" || tk == "}") --d;
+                        else if (d == 0 && tk == ",") { args.emplace_back(aStart, k); aStart = k + 1; }
+                    }
+                    args.emplace_back(aStart, gClose);
+                    if (args.size() < 2) continue;
+                    const auto outRef = parseAsyncSignalRef(tokens, args[0].first, args[0].second, constEval);
+                    if (!outRef) continue;
+                    if ((gw == "buf" || gw == "not") && args.size() == 2) {
+                        std::optional<AsyncSignalRef> aliasSrc;
+                        if (const auto inRef = parseAsyncSignalRef(tokens, args[1].first, args[1].second, constEval)) {
+                            if (!mod.params.contains(inRef->baseName)) aliasSrc = *inRef;
+                        }
+                        if (aliasSrc) {
+                            mod.drivers[outRef->key].push_back(
+                                {outRef->identToken, outRef->key, outRef->baseName, aliasSrc,
+                                 args[1].first, args[1].second, false, 0, 0, 0, true, std::string(gw), {args[1]}});
+                            idx = gClose + 1;
+                            continue;
+                        }
+                    }
+                    std::vector<std::pair<std::size_t, std::size_t>> inArgs(args.begin() + 1, args.end());
+                    mod.drivers[outRef->key].push_back(
+                        {outRef->identToken, outRef->key, outRef->baseName, std::nullopt,
+                         cur + 1, gClose, false, 0, 0, 0, true, std::string(gw), std::move(inArgs)});
+                    idx = gClose + 1;
+                }
+            }
+
+            // 1F. Collect combinational procedural drivers (`always @*`, `always_comb`, `always_latch`).
+            for (auto index = module + 2; index < moduleEnd; ++index) {
+                const auto& word = tokens[index].text;
+                if (word != "always" && word != "always_comb" && word != "always_latch") continue;
+                auto body = index + 1;
+                bool sequential = false;
+                if (word == "always") {
+                    if (body >= moduleEnd || tokens[body].text != "@") continue;
+                    ++body;
+                    if (body < moduleEnd && tokens[body].text == "*") {
+                        ++body;
+                    } else if (body < moduleEnd && tokens[body].text == "(") {
+                        const auto close = closeParen(tokens, body);
+                        if (close >= moduleEnd) continue;
+                        for (auto event = body + 1; event < close; ++event)
+                            sequential |= tokens[event].text == "posedge" || tokens[event].text == "negedge";
+                        body = close + 1;
+                    } else continue;
+                }
+                const auto end = statementEnd(tokens, body);
+                if (end > moduleEnd) continue;
+                if (!sequential) {
+                    auto segment = body;
+                    int par = 0;
+                    for (auto cursor = body; cursor < end; ++cursor) {
+                        if (tokens[cursor].text == "(") { ++par; continue; }
+                        if (tokens[cursor].text == ")") { if (par > 0) --par; continue; }
+                        if (tokens[cursor].text == ";" || tokens[cursor].text == "begin" ||
+                            tokens[cursor].text == "end" || tokens[cursor].text == "else") {
+                            segment = cursor + 1;
+                            continue;
+                        }
+                        if (par != 0 || (tokens[cursor].text != "=" && tokens[cursor].text != "<=")) continue;
+                        if (const auto target = simpleAssignmentTarget(tokens, segment, cursor)) {
+                            const auto lhsRef = parseAsyncSignalRef(tokens, *target, cursor, constEval)
+                                .value_or(AsyncSignalRef{tokens[*target].text, tokens[*target].text, std::nullopt, *target});
+                            auto rhsEnd = cursor + 1;
+                            while (rhsEnd < end && tokens[rhsEnd].text != ";") ++rhsEnd;
+                            mod.drivers[lhsRef.key].push_back(
+                                {lhsRef.identToken, lhsRef.key, lhsRef.baseName, std::nullopt,
+                                 cursor + 1, rhsEnd, true, index + 1, body, end, false, {}, {}});
+                            cursor = rhsEnd;
+                            segment = cursor + 1;
+                        }
+                    }
+                }
+                index = end == 0 ? index : end - 1;
+            }
+
+            // 1G. Parse module instantiations' port connections (named & positional) with exact actual token ranges.
+            for (const auto& inst : unit.instances) {
+                std::size_t instTok = moduleEnd;
+                for (auto k = module + 2; k < moduleEnd; ++k) {
+                    if (tokens[k].line == inst.location.line && tokens[k].text == inst.name) {
+                        instTok = k;
                         break;
                     }
                 }
-                const auto target = simpleAssignmentTarget(tokens, index + 1, equal);
-                if (target && equal < end) {
-                    drivers[tokens[*target].text].push_back(
-                        {*target, nativeResetAliasSource(tokens, equal + 1, end)});
+                if (instTok >= moduleEnd) {
+                    for (auto k = module + 2; k < moduleEnd; ++k) {
+                        if (tokens[k].line == inst.location.line && tokens[k].text == inst.target) {
+                            // Advance past optional #(...) and instance name
+                            auto scan = k + 1;
+                            if (scan < moduleEnd && tokens[scan].text == "#") {
+                                ++scan;
+                                if (scan < moduleEnd && tokens[scan].text == "(") scan = closeParen(tokens, scan) + 1;
+                            }
+                            if (scan < moduleEnd && tokens[scan].text == inst.name) instTok = scan;
+                            break;
+                        }
+                    }
                 }
-                index = end == moduleEnd ? index : end;
-                continue;
+                if (instTok >= moduleEnd) continue;
+                auto pOpen = instTok + 1;
+                if (pOpen < moduleEnd && tokens[pOpen].text == "[") {
+                    int bd = 0;
+                    for (; pOpen < moduleEnd; ++pOpen) {
+                        if (tokens[pOpen].text == "[") ++bd;
+                        else if (tokens[pOpen].text == "]" && --bd == 0) { ++pOpen; break; }
+                    }
+                }
+                if (pOpen >= moduleEnd || tokens[pOpen].text != "(") continue;
+                const auto pClose = closeParen(tokens, pOpen);
+                if (pClose >= moduleEnd) continue;
+
+                InstConnInfo ic;
+                ic.targetModule = inst.target;
+                ic.instIndex = mod.instances.size();
+
+                int d = 0;
+                std::size_t itemStart = pOpen + 1;
+                std::size_t posIdx = 0;
+                for (auto k = pOpen + 1; k <= pClose; ++k) {
+                    const bool atEnd = (k == pClose);
+                    if (!atEnd) {
+                        const auto& tk = tokens[k].text;
+                        if (tk == "(" || tk == "[" || tk == "{") { ++d; continue; }
+                        if (tk == ")" || tk == "]" || tk == "}") { --d; continue; }
+                        if (d != 0 || tk != ",") continue;
+                    }
+                    if (itemStart < k) {
+                        if (tokens[itemStart].text == "." && itemStart + 1 < k &&
+                            tokens[itemStart + 1].kind == parser::HdlTokenKind::Identifier) {
+                            const std::string formal = tokens[itemStart + 1].text;
+                            if (itemStart + 2 < k && tokens[itemStart + 2].text == "(") {
+                                const auto aClose = closeParen(tokens, itemStart + 2);
+                                if (aClose < k && itemStart + 3 < aClose) {
+                                    ic.conns.push_back({formal, itemStart + 3, aClose, itemStart + 3});
+                                }
+                            } else if (itemStart + 2 == k) {
+                                // SystemVerilog implicit named port `.formal`
+                                ic.conns.push_back({formal, itemStart + 1, itemStart + 2, itemStart + 1});
+                            }
+                        } else {
+                            // Positional connection: encode position as "#N", resolved after Pass 1
+                            ic.conns.push_back({"#" + std::to_string(posIdx), itemStart, k, itemStart});
+                        }
+                        ++posIdx;
+                    }
+                    itemStart = k + 1;
+                }
+                mod.instances.push_back(std::move(ic));
             }
 
-            const auto& word = tokens[index].text;
-            if (word != "always" && word != "always_comb" && word != "always_latch") continue;
-            auto body = index + 1;
-            bool sequential = false;
-            if (word == "always") {
-                if (body >= moduleEnd || tokens[body].text != "@") continue;
-                ++body;
-                if (body < moduleEnd && tokens[body].text == "*") {
-                    ++body;
-                } else if (body < moduleEnd && tokens[body].text == "(") {
-                    const auto close = closeParen(tokens, body);
-                    if (close >= moduleEnd) continue;
-                    for (auto event = body + 1; event < close; ++event)
-                        sequential |= tokens[event].text == "posedge" ||
-                                      tokens[event].text == "negedge";
-                    body = close + 1;
-                } else continue;
-            }
-            const auto end = statementEnd(tokens, body);
-            if (end > moduleEnd) continue;
-            if (!sequential) {
-                auto segment = body;
-                for (auto cursor = body; cursor < end; ++cursor) {
-                    if (tokens[cursor].text == ";") {
-                        segment = cursor + 1;
-                        continue;
-                    }
-                    if (tokens[cursor].text != "=" && tokens[cursor].text != "<=") continue;
-                    if (const auto target = simpleAssignmentTarget(tokens, segment, cursor)) {
-                        // The native alias exemption is confined to AST_ASSIGN
-                        // continuous assignments.  AST_ASSIGN_EQ/LE collected
-                        // below an edge-free AST_ALWAYS remains reportable.
-                        drivers[tokens[*target].text].push_back(
-                            {*target, std::nullopt});
-                    }
-                }
-            }
-            index = end == 0 ? index : end - 1;
+            const std::size_t mIdx = modules.size();
+            modulesByName[mod.name].push_back(mIdx);
+            modules.push_back(std::move(mod));
         }
+    }
 
-        std::vector<std::string> pending(asynchronousResets.begin(), asynchronousResets.end());
-        std::set<std::string> visited;
-        while (!pending.empty()) {
-            auto signal = std::move(pending.back());
-            pending.pop_back();
-            if (!visited.insert(signal).second) continue;
-            const auto found = drivers.find(signal);
-            if (found == drivers.end()) continue;
-            for (const auto& driver : found->second) {
-                if (driver.aliasSource) pending.push_back(*driver.aliasSource);
-                else report(driver.targetToken);
+    if (modules.empty()) return;
+
+    // Pass 2: Resolve positional connection formal names & build parent->child lookup indices.
+    struct InstRef {
+        std::size_t parentMod{0};
+        std::size_t instIdx{0};
+        std::size_t connIdx{0};
+    };
+    // childMod -> formalPortName -> list of parent instance connections
+    std::map<std::pair<std::size_t, std::string>, std::vector<InstRef>> childInputCallers;
+    // (parentMod, parentSignalKeyOrBase) -> list of {childMod, formalPortName, parentInstIdx}
+    struct ChildOutputSource {
+        std::size_t childMod{0};
+        std::string formalPort;
+        std::size_t parentInstIdx{0};
+    };
+    std::map<std::pair<std::size_t, std::string>, std::vector<ChildOutputSource>> parentNetFromChildOut;
+
+    for (std::size_t pm = 0; pm < modules.size(); ++pm) {
+        auto& pMod = modules[pm];
+        const auto& pTokens = *files[pMod.fileIdx].tokens;
+        AsyncResetConstEval pConstEval(pTokens, pMod.params);
+        for (std::size_t ii = 0; ii < pMod.instances.size(); ++ii) {
+            auto& ic = pMod.instances[ii];
+            const auto cit = modulesByName.find(ic.targetModule);
+            if (cit == modulesByName.end() || cit->second.size() != 1) continue;
+            const std::size_t cm = cit->second.front();
+            const auto& cMod = modules[cm];
+            for (std::size_t ci = 0; ci < ic.conns.size(); ++ci) {
+                auto& conn = ic.conns[ci];
+                if (!conn.formal.empty() && conn.formal[0] == '#') {
+                    const std::size_t posNum = std::stoull(conn.formal.substr(1));
+                    if (posNum < cMod.ports.size()) conn.formal = cMod.ports[posNum].name;
+                    else continue;
+                }
+                const auto dirIt = cMod.portDirs.find(conn.formal);
+                if (dirIt == cMod.portDirs.end()) continue;
+                if (dirIt->second == parser::PortDirection::Input ||
+                    dirIt->second == parser::PortDirection::Inout) {
+                    childInputCallers[{cm, conn.formal}].push_back({pm, ii, ci});
+                }
+                if (dirIt->second == parser::PortDirection::Output ||
+                    dirIt->second == parser::PortDirection::Inout) {
+                    if (const auto actRef = parseAsyncSignalRef(pTokens, conn.actualBegin, conn.actualEnd, pConstEval)) {
+                        parentNetFromChildOut[{pm, actRef->key}].push_back({cm, conn.formal, ii});
+                        if (actRef->key != actRef->baseName) {
+                            parentNetFromChildOut[{pm, actRef->baseName}].push_back({cm, conn.formal, ii});
+                        }
+                    }
+                }
             }
         }
     }
+
+    // Helper: extract single-bit concatenation slice for `assign bus = {e_n, ..., e_0};` when querying `bus[k]`.
+    auto tryExtractConcatBit = [&](const ModuleModel& mod, const ResetDriver& drv,
+                                   std::int64_t logicalBit) -> std::optional<std::pair<std::size_t, std::size_t>> {
+        const auto& tokens = *files[mod.fileIdx].tokens;
+        auto a = drv.rhsBegin, b = drv.rhsEnd;
+        while (a < b && tokens[a].text == "(" && closeParen(tokens, a) + 1 == b) { ++a; --b; }
+        if (a >= b || tokens[a].text != "{" || tokens[b - 1].text != "}") return std::nullopt;
+        // Split top-level comma items (skip replication `{N{...}}`)
+        std::vector<std::pair<std::size_t, std::size_t>> items;
+        int d = 0;
+        std::size_t start = a + 1;
+        for (auto k = a + 1; k + 1 < b; ++k) {
+            const auto& tk = tokens[k].text;
+            if (d == 0 && tk == "{") return std::nullopt; // replication or nested concat
+            if (tk == "(" || tk == "[" || tk == "{") ++d;
+            else if (tk == ")" || tk == "]" || tk == "}") --d;
+            else if (d == 0 && tk == ",") { items.emplace_back(start, k); start = k + 1; }
+        }
+        items.emplace_back(start, b - 1);
+        AsyncResetRange rng{static_cast<int>(items.size()) - 1, 0, true};
+        if (const auto rit = mod.signalRanges.find(drv.targetBase); rit != mod.signalRanges.end()) {
+            rng = rit->second;
+        }
+        const int phys = rng.toPhysical(static_cast<int>(logicalBit));
+        // Only slice when every element is 1-bit (count matches declared width)
+        if (static_cast<int>(items.size()) != rng.width() || phys < 0 || phys >= static_cast<int>(items.size())) {
+            return std::nullopt;
+        }
+        const std::size_t itemIdx = items.size() - 1 - static_cast<std::size_t>(phys);
+        return items[itemIdx];
+    };
+
+    // Combinational cone reconvergence analyzer (R-5-3 / 6.2.3).
+    // Preserves P03a disputed default on single `^`, `^~`, `~^`, `==`, `!=` untouched!
+    struct LeafPolarityStats {
+        int posCount{0};
+        int negCount{0};
+    };
+    struct ParentBindingCtx {
+        std::size_t parentMod{0};
+        std::size_t parentInstIdx{0};
+    };
+
+    auto analyzeExprCone = [&](std::size_t startModIdx,
+                               std::size_t exprBegin,
+                               std::size_t exprEnd,
+                               const std::string& startSigKey,
+                               std::optional<ParentBindingCtx> initParentCtx,
+                               const ResetDriver* startDriver = nullptr) -> bool {
+        std::map<std::string, LeafPolarityStats> leaves;
+        bool hasMultiDriver = false;
+        bool hasHazardOp = false;
+
+        std::function<void(std::size_t, std::size_t, std::size_t, bool,
+                           std::set<std::string>&, std::optional<ParentBindingCtx>, int)> walkExpr;
+
+        auto walkDriverInMod = [&](std::size_t mIdx, const ResetDriver& drv, bool inverted,
+                                   std::set<std::string>& activeStack,
+                                   std::optional<ParentBindingCtx> pCtx, int depth) {
+            const auto& mod = modules[mIdx];
+            const auto& tokens = *files[mod.fileIdx].tokens;
+            AsyncResetConstEval cEval(tokens, mod.params);
+
+            if (drv.gatePrimitive) {
+                if (drv.gateOp == "buf") {
+                    for (const auto& [ia, ib] : drv.gateInputs) walkExpr(mIdx, ia, ib, inverted, activeStack, pCtx, depth + 1);
+                    return;
+                }
+                if (drv.gateOp == "not") {
+                    for (const auto& [ia, ib] : drv.gateInputs) walkExpr(mIdx, ia, ib, !inverted, activeStack, pCtx, depth + 1);
+                    return;
+                }
+                if (drv.gateOp == "and" || drv.gateOp == "or") {
+                    for (const auto& [ia, ib] : drv.gateInputs) walkExpr(mIdx, ia, ib, inverted, activeStack, pCtx, depth + 1);
+                    return;
+                }
+                if (drv.gateOp == "nand" || drv.gateOp == "nor") {
+                    for (const auto& [ia, ib] : drv.gateInputs) walkExpr(mIdx, ia, ib, !inverted, activeStack, pCtx, depth + 1);
+                    return;
+                }
+                if (drv.gateOp == "xor" || drv.gateOp == "xnor") {
+                    hasHazardOp = true;
+                    for (const auto& [ia, ib] : drv.gateInputs) {
+                        walkExpr(mIdx, ia, ib, inverted, activeStack, pCtx, depth + 1);
+                        walkExpr(mIdx, ia, ib, !inverted, activeStack, pCtx, depth + 1);
+                    }
+                    return;
+                }
+            }
+
+            if (drv.proceduralComb && drv.procBodyBegin < drv.procBodyEnd) {
+                // Analyze combinational procedural `always @*` / `always_comb` control flow for `drv.targetKey`.
+                // Detect `if (c) target = e1; else target = e2;`, default + conditional override, or `case`.
+                struct ProcAssign {
+                    std::size_t rhsA{0};
+                    std::size_t rhsB{0};
+                    bool isConst{false};
+                    std::optional<bool> constBit;
+                };
+                std::vector<ProcAssign> assigns;
+                std::vector<std::pair<std::size_t, std::size_t>> branchConds;
+                bool hasCaseControl = false;
+                auto seg = drv.procBodyBegin;
+                int par = 0;
+                for (auto k = drv.procBodyBegin; k < drv.procBodyEnd; ++k) {
+                    const auto& tk = tokens[k].text;
+                    if (tk == "if" && k + 1 < drv.procBodyEnd && tokens[k + 1].text == "(") {
+                        const auto cl = closeParen(tokens, k + 1);
+                        if (cl < drv.procBodyEnd) {
+                            branchConds.emplace_back(k + 2, cl);
+                            k = cl;
+                            seg = cl + 1;
+                            continue;
+                        }
+                    }
+                    if (tk == "case" || tk == "casex" || tk == "casez") {
+                        hasCaseControl = true;
+                    }
+                    if (tk == "(") { ++par; continue; }
+                    if (tk == ")") { if (par > 0) --par; continue; }
+                    if (tk == ";" || tk == "begin" || tk == "end" || tk == "else") { seg = k + 1; continue; }
+                    if (par == 0 && (tk == "=" || tk == "<=")) {
+                        if (const auto tgt = simpleAssignmentTarget(tokens, seg, k)) {
+                            const auto ref = parseAsyncSignalRef(tokens, *tgt, k, cEval)
+                                .value_or(AsyncSignalRef{tokens[*tgt].text, tokens[*tgt].text, std::nullopt, *tgt});
+                            if (ref.key == drv.targetKey || ref.baseName == drv.targetBase) {
+                                auto rEnd = k + 1;
+                                while (rEnd < drv.procBodyEnd && tokens[rEnd].text != ";") ++rEnd;
+                                const auto cv = cEval.eval(k + 1, rEnd);
+                                std::optional<bool> cbit;
+                                if (cv && !cv->hasXZ) {
+                                    if (cv->isFillAllOnes || cv->val == 1) cbit = true;
+                                    else if (cv->val == 0) cbit = false;
+                                }
+                                assigns.push_back({k + 1, rEnd, cv.has_value(), cbit});
+                                k = rEnd;
+                                seg = k + 1;
+                            }
+                        }
+                    }
+                }
+                if (assigns.size() <= 1 && branchConds.empty() && !hasCaseControl) {
+                    walkExpr(mIdx, drv.rhsBegin, drv.rhsEnd, inverted, activeStack, pCtx, depth + 1);
+                    return;
+                }
+                int nonConstAssigns = 0;
+                for (const auto& a : assigns) {
+                    if (!a.isConst) ++nonConstAssigns;
+                    walkExpr(mIdx, a.rhsA, a.rhsB, inverted, activeStack, pCtx, depth + 1);
+                }
+                if (hasCaseControl && nonConstAssigns >= 2) {
+                    hasHazardOp = true;
+                    return;
+                }
+                for (const auto& [ca, cb] : branchConds) {
+                    if (nonConstAssigns >= 2) {
+                        // `if (c) target = nonConst1; else target = nonConst2;` -> complementary mux on `c`!
+                        walkExpr(mIdx, ca, cb, inverted, activeStack, pCtx, depth + 1);
+                        walkExpr(mIdx, ca, cb, !inverted, activeStack, pCtx, depth + 1);
+                    } else if (assigns.size() == 2) {
+                        // One arm is constant 0/1, other arm is non-constant -> exact Shannon polarity!
+                        bool constArmIsOne = false;
+                        bool constArmIsSecond = assigns[1].isConst;
+                        if (constArmIsSecond && assigns[1].constBit) constArmIsOne = *assigns[1].constBit;
+                        else if (!constArmIsSecond && assigns[0].constBit) constArmIsOne = *assigns[0].constBit;
+                        // c ? t : 0 => c & t (inv); c ? t : 1 => ~c | t (!inv);
+                        // c ? 1 : f => c | f (inv); c ? 0 : f => ~c & f (!inv)
+                        const bool flipCond = constArmIsSecond ? constArmIsOne : !constArmIsOne;
+                        walkExpr(mIdx, ca, cb, flipCond ? !inverted : inverted, activeStack, pCtx, depth + 1);
+                    } else {
+                        walkExpr(mIdx, ca, cb, inverted, activeStack, pCtx, depth + 1);
+                    }
+                }
+                return;
+            }
+
+            walkExpr(mIdx, drv.rhsBegin, drv.rhsEnd, inverted, activeStack, pCtx, depth + 1);
+        };
+
+        walkExpr = [&](std::size_t mIdx, std::size_t a, std::size_t b, bool inverted,
+                       std::set<std::string>& activeStack,
+                       std::optional<ParentBindingCtx> pCtx, int depth) {
+            if (a >= b || depth > 24) return;
+            const auto& mod = modules[mIdx];
+            const auto& tokens = *files[mod.fileIdx].tokens;
+            AsyncResetConstEval cEval(tokens, mod.params);
+
+            while (a < b && tokens[a].text == "(" && closeParen(tokens, a) + 1 == b) { ++a; --b; }
+            if (a >= b) return;
+            // Pure constant subexpression (numeric literal or parameter expression) -> no runtime leaf!
+            if (cEval.eval(a, b).has_value()) return;
+
+            // Unary operators (including reductions)
+            if (tokens[a].text == "!" || tokens[a].text == "~" ||
+                tokens[a].text == "~&" || tokens[a].text == "~|") {
+                walkExpr(mIdx, a + 1, b, !inverted, activeStack, pCtx, depth + 1);
+                return;
+            }
+            if (tokens[a].text == "+" || tokens[a].text == "&" || tokens[a].text == "|") {
+                walkExpr(mIdx, a + 1, b, inverted, activeStack, pCtx, depth + 1);
+                return;
+            }
+            if (tokens[a].text == "^" || tokens[a].text == "~^" || tokens[a].text == "^~") {
+                hasHazardOp = true;
+                walkExpr(mIdx, a + 1, b, inverted, activeStack, pCtx, depth + 1);
+                walkExpr(mIdx, a + 1, b, !inverted, activeStack, pCtx, depth + 1);
+                return;
+            }
+
+            // Ternary `c ? t : f` with exact Shannon simplification when one arm is constant 0/1!
+            {
+                int d = 0, qNest = 0;
+                std::size_t qPos = b, cPos = b;
+                for (auto k = a; k < b; ++k) {
+                    const auto& t = tokens[k].text;
+                    if (t == "(" || t == "[" || t == "{") { ++d; continue; }
+                    if (t == ")" || t == "]" || t == "}") { --d; continue; }
+                    if (d != 0) continue;
+                    if (t == "?") { if (qPos == b) qPos = k; else ++qNest; }
+                    else if (t == ":" && qPos < b) { if (qNest == 0) { cPos = k; break; } --qNest; }
+                }
+                if (qPos < cPos && cPos < b) {
+                    const auto tv = cEval.eval(qPos + 1, cPos);
+                    const auto fv = cEval.eval(cPos + 1, b);
+                    auto constBitOf = [](const std::optional<AsyncResetConstVal>& v) -> std::optional<bool> {
+                        if (!v || v->hasXZ) return std::nullopt;
+                        if (v->isFillAllOnes || v->val == 1) return true;
+                        if (v->val == 0) return false;
+                        return std::nullopt;
+                    };
+                    const auto tb = constBitOf(tv);
+                    const auto fb = constBitOf(fv);
+                    if (tb && fb) return; // constant
+                    if (fb) {
+                        // c ? t : 0 => c & t ; c ? t : 1 => ~c | t
+                        walkExpr(mIdx, a, qPos, *fb ? !inverted : inverted, activeStack, pCtx, depth + 1);
+                        walkExpr(mIdx, qPos + 1, cPos, inverted, activeStack, pCtx, depth + 1);
+                    } else if (tb) {
+                        // c ? 1 : f => c | f ; c ? 0 : f => ~c & f
+                        walkExpr(mIdx, a, qPos, *tb ? inverted : !inverted, activeStack, pCtx, depth + 1);
+                        walkExpr(mIdx, cPos + 1, b, inverted, activeStack, pCtx, depth + 1);
+                    } else {
+                        // Full 2:1 mux: selector `c` reconverges with complementary polarities!
+                        walkExpr(mIdx, a, qPos, inverted, activeStack, pCtx, depth + 1);
+                        walkExpr(mIdx, a, qPos, !inverted, activeStack, pCtx, depth + 1);
+                        walkExpr(mIdx, qPos + 1, cPos, inverted, activeStack, pCtx, depth + 1);
+                        walkExpr(mIdx, cPos + 1, b, inverted, activeStack, pCtx, depth + 1);
+                    }
+                    return;
+                }
+            }
+
+            auto findBinOp = [&](auto pred) -> std::optional<std::size_t> {
+                int nd = 0;
+                for (auto k = a; k < b; ++k) {
+                    const auto& t = tokens[k].text;
+                    if (t == "(" || t == "[" || t == "{") { ++nd; continue; }
+                    if (t == ")" || t == "]" || t == "}") { --nd; continue; }
+                    if (nd == 0 && k > a && pred(t)) return k;
+                }
+                return std::nullopt;
+            };
+            if (auto op = findBinOp([](const std::string& t) { return t == "||" || t == "|"; })) {
+                walkExpr(mIdx, a, *op, inverted, activeStack, pCtx, depth + 1);
+                walkExpr(mIdx, *op + 1, b, inverted, activeStack, pCtx, depth + 1);
+                return;
+            }
+            // P03a disputed default preserved untouched (`^`, `^~`, `~^`, `==`, `!=`)!
+            if (auto op = findBinOp([](const std::string& t) {
+                    return t == "^" || t == "^~" || t == "~^" || t == "==" || t == "!=";
+                })) {
+                hasHazardOp = true;
+                walkExpr(mIdx, a, *op, inverted, activeStack, pCtx, depth + 1);
+                walkExpr(mIdx, a, *op, !inverted, activeStack, pCtx, depth + 1);
+                walkExpr(mIdx, *op + 1, b, inverted, activeStack, pCtx, depth + 1);
+                walkExpr(mIdx, *op + 1, b, !inverted, activeStack, pCtx, depth + 1);
+                return;
+            }
+            if (auto op = findBinOp([](const std::string& t) { return t == "&&" || t == "&"; })) {
+                walkExpr(mIdx, a, *op, inverted, activeStack, pCtx, depth + 1);
+                walkExpr(mIdx, *op + 1, b, inverted, activeStack, pCtx, depth + 1);
+                return;
+            }
+
+            // Leaf signal reference (with constant bit-select preserved so a[0] != a[1]!)
+            const auto sigRef = parseAsyncSignalRef(tokens, a, b, cEval);
+            if (!sigRef) return;
+            if (mod.params.contains(sigRef->baseName)) return;
+
+            const std::string stackKey = std::to_string(mIdx) + ":" + sigRef->key;
+            if (activeStack.contains(stackKey)) return;
+
+            // 1. Expand local combinational driver (if not sequential register)
+            if (!mod.sequentialTargets.contains(sigRef->key) &&
+                !mod.sequentialTargets.contains(sigRef->baseName)) {
+                auto expandDriverList = [&](const std::vector<ResetDriver>& dlist,
+                                            std::optional<std::int64_t> bitSlice) -> bool {
+                    if (dlist.empty()) return false;
+                    // Count distinct continuous drivers (same procedural block is 1 driver, not multi-driver)
+                    std::size_t distinctCont = 0;
+                    for (const auto& up : dlist) if (!up.proceduralComb) ++distinctCont;
+                    if (distinctCont > 1) hasMultiDriver = true;
+                    activeStack.insert(stackKey);
+                    for (const auto& up : dlist) {
+                        if (bitSlice && up.targetKey == up.targetBase) {
+                            if (const auto elem = tryExtractConcatBit(mod, up, *bitSlice)) {
+                                walkExpr(mIdx, elem->first, elem->second, inverted, activeStack, pCtx, depth + 1);
+                                continue;
+                            }
+                        }
+                        walkDriverInMod(mIdx, up, inverted, activeStack, pCtx, depth + 1);
+                    }
+                    activeStack.erase(stackKey);
+                    return true;
+                };
+                if (const auto dit = mod.drivers.find(sigRef->key); dit != mod.drivers.end()) {
+                    if (expandDriverList(dit->second, std::nullopt)) return;
+                }
+                if (sigRef->key != sigRef->baseName) {
+                    if (const auto dit = mod.drivers.find(sigRef->baseName); dit != mod.drivers.end()) {
+                        if (expandDriverList(dit->second, sigRef->bitIndex)) return;
+                    }
+                }
+            }
+
+            // 2. Expand child instance output port driving this signal in `mIdx`
+            if (const auto oit = parentNetFromChildOut.find({mIdx, sigRef->key});
+                oit != parentNetFromChildOut.end() && !oit->second.empty()) {
+                activeStack.insert(stackKey);
+                for (const auto& src : oit->second) {
+                    const auto& cMod = modules[src.childMod];
+                    if (cMod.sequentialTargets.contains(src.formalPort)) continue;
+                    const auto cdit = cMod.drivers.find(src.formalPort);
+                    if (cdit == cMod.drivers.end() || cdit->second.empty()) continue;
+                    ParentBindingCtx childParentCtx{mIdx, src.parentInstIdx};
+                    for (const auto& up : cdit->second) {
+                        walkDriverInMod(src.childMod, up, inverted, activeStack, childParentCtx, depth + 1);
+                    }
+                }
+                activeStack.erase(stackKey);
+                return;
+            }
+
+            // 3. If expanding inside a child module and `sigRef` is an input port bound in `pCtx`, substitute!
+            if (pCtx) {
+                const auto pdir = mod.portDirs.find(sigRef->baseName);
+                if (pdir != mod.portDirs.end() &&
+                    (pdir->second == parser::PortDirection::Input || pdir->second == parser::PortDirection::Inout)) {
+                    const auto& pInst = modules[pCtx->parentMod].instances[pCtx->parentInstIdx];
+                    for (const auto& conn : pInst.conns) {
+                        if (conn.formal == sigRef->baseName) {
+                            activeStack.insert(stackKey);
+                            walkExpr(pCtx->parentMod, conn.actualBegin, conn.actualEnd, inverted, activeStack, std::nullopt, depth + 1);
+                            activeStack.erase(stackKey);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            const std::string leafKey = std::to_string(mIdx) + ":" + sigRef->key;
+            auto& st = leaves[leafKey];
+            if (inverted) ++st.negCount;
+            else ++st.posCount;
+        };
+
+        std::set<std::string> stack{std::to_string(startModIdx) + ":" + startSigKey};
+        if (startDriver) {
+            walkDriverInMod(startModIdx, *startDriver, false, stack, initParentCtx, 0);
+        } else {
+            walkExpr(startModIdx, exprBegin, exprEnd, false, stack, initParentCtx, 0);
+        }
+        if (hasMultiDriver || hasHazardOp) return true;
+        for (const auto& [sig, st] : leaves) {
+            if (st.posCount > 0 && st.negCount > 0) return true;
+        }
+        return false;
+    };
+
+    // Pass 3: Context-sensitive hierarchical fixed-point traversal & independent A-5-2 / R-5-3 emission!
+    struct WorkItem {
+        std::size_t modIdx{0};
+        std::string sigKey;
+        std::optional<ParentBindingCtx> caller; // set when descending into a specific instance output
+    };
+
+    std::vector<WorkItem> worklist;
+    for (std::size_t mi = 0; mi < modules.size(); ++mi) {
+        for (const auto& sig : modules[mi].asynchronousResets) {
+            worklist.push_back({mi, sig, std::nullopt});
+        }
+    }
+
+    std::set<std::tuple<std::size_t, std::string, int, int>> visited;
+    std::set<std::pair<std::size_t, std::size_t>> reportedA52;
+    std::set<std::pair<std::size_t, std::size_t>> reportedR53;
+    std::set<std::tuple<std::size_t, std::size_t, std::string>> reportedA52Proc;
+    std::set<std::tuple<std::size_t, std::size_t, std::string>> reportedR53Proc;
+
+    auto emitMapped = [&](std::size_t fileIdx, std::string_view clauseId,
+                          std::size_t line, std::size_t column, std::string message) {
+        const auto& f = files[fileIdx];
+        const auto before = result.violations.size();
+        emit(result, clauseId, *f.source, line, column, std::move(message));
+        if (f.view && result.violations.size() > before) {
+            auto& v = result.violations.back();
+            const auto mapped = f.view->reportLocation(v.line, v.column);
+            v.identity = DiagnosticIdentity{
+                f.inputOrdinal, "expanded:" + v.ruleId, before,
+                {f.view->input().path(), v.line, v.column, 0}, !mapped.exactToken};
+            v.file = mapped.location.file;
+            v.line = mapped.location.line;
+            v.column = mapped.location.column;
+        }
+    };
+
+    while (!worklist.empty()) {
+        auto item = std::move(worklist.back());
+        worklist.pop_back();
+        const int cModKey = item.caller ? static_cast<int>(item.caller->parentMod) : -1;
+        const int cInstKey = item.caller ? static_cast<int>(item.caller->parentInstIdx) : -1;
+        if (!visited.emplace(item.modIdx, item.sigKey, cModKey, cInstKey).second) continue;
+
+        const auto& mod = modules[item.modIdx];
+        const auto& tokens = *files[mod.fileIdx].tokens;
+        AsyncResetConstEval constEval(tokens, mod.params);
+
+        // Extract base name and optional bit index from `item.sigKey`
+        std::string baseName = item.sigKey;
+        std::optional<std::int64_t> bitIdx;
+        if (const auto lb = item.sigKey.find('['); lb != std::string::npos && item.sigKey.back() == ']') {
+            baseName = item.sigKey.substr(0, lb);
+            const auto inner = item.sigKey.substr(lb + 1, item.sigKey.size() - lb - 2);
+            if (inner.find(':') == std::string::npos) {
+                try { bitIdx = std::stoll(inner); } catch (...) {}
+            }
+        }
+
+        // Sequential reset generator stops combinational/reconvergent reporting cleanly!
+        if (mod.sequentialTargets.contains(item.sigKey) || mod.sequentialTargets.contains(baseName)) {
+            continue;
+        }
+
+        bool foundLocalDriver = false;
+        auto processDrivers = [&](const std::vector<ResetDriver>& dlist,
+                                  std::optional<std::int64_t> sliceBit) {
+            foundLocalDriver = true;
+            std::size_t distinctContDrivers = 0;
+            for (const auto& d : dlist) if (!d.proceduralComb) ++distinctContDrivers;
+            const bool multiDriversOnSameNet = distinctContDrivers > 1;
+
+            for (const auto& driver : dlist) {
+                // If querying a single bit `bus[k]` of a whole-bus concatenation driver, resolve that exact bit!
+                if (sliceBit && driver.targetKey == driver.targetBase) {
+                    if (const auto elem = tryExtractConcatBit(mod, driver, *sliceBit)) {
+                        if (const auto al = parseAsyncAliasExpr(tokens, elem->first, elem->second, constEval)) {
+                            if (!mod.params.contains(al->first.baseName)) {
+                                worklist.push_back({item.modIdx, al->first.key, item.caller});
+                                continue;
+                            }
+                        }
+                        const auto& token = tokens[driver.targetToken];
+                        const auto message = "异步复位" + item.sigKey + "用组合逻辑驱动";
+                        if (reportedA52.emplace(mod.fileIdx, elem->first).second) {
+                            emitMapped(mod.fileIdx, "GJB10157.6.2.7", token.line, 1, message);
+                        }
+                        if ((multiDriversOnSameNet ||
+                             analyzeExprCone(item.modIdx, elem->first, elem->second, item.sigKey, item.caller)) &&
+                            reportedR53.emplace(mod.fileIdx, elem->first).second) {
+                            emitMapped(mod.fileIdx, "GJB10157.6.2.3", token.line, 1,
+                                       message + "（存在互补/多路径重汇聚毛刺风险）");
+                        }
+                        continue;
+                    }
+                }
+
+                if (driver.aliasSource) {
+                    worklist.push_back({item.modIdx, driver.aliasSource->key, item.caller});
+                } else {
+                    const auto& token = tokens[driver.targetToken];
+                    const auto message = "异步复位" + token.text + "用组合逻辑驱动";
+                    const bool procDedupA52 = driver.proceduralComb
+                        ? reportedA52Proc.emplace(mod.fileIdx, driver.procId, token.text).second
+                        : true;
+                    if (procDedupA52 && reportedA52.emplace(mod.fileIdx, driver.targetToken).second) {
+                        emitMapped(mod.fileIdx, "GJB10157.6.2.7", token.line, 1, message);
+                    }
+                    const bool procDedupR53 = driver.proceduralComb
+                        ? reportedR53Proc.emplace(mod.fileIdx, driver.procId, token.text).second
+                        : true;
+                    if ((multiDriversOnSameNet ||
+                         analyzeExprCone(item.modIdx, driver.rhsBegin, driver.rhsEnd,
+                                         driver.targetKey, item.caller, &driver)) &&
+                        procDedupR53 && reportedR53.emplace(mod.fileIdx, driver.targetToken).second) {
+                        emitMapped(mod.fileIdx, "GJB10157.6.2.3", token.line, 1,
+                                   message + "（存在互补/多路径重汇聚毛刺风险）");
+                    }
+                }
+            }
+        };
+
+        if (const auto dit = mod.drivers.find(item.sigKey); dit != mod.drivers.end() && !dit->second.empty()) {
+            processDrivers(dit->second, std::nullopt);
+        } else if (item.sigKey != baseName) {
+            if (const auto dit2 = mod.drivers.find(baseName); dit2 != mod.drivers.end() && !dit2->second.empty()) {
+                processDrivers(dit2->second, bitIdx);
+            }
+        }
+
+        // Downward propagation: if `item.sigKey` is driven by a child instance's output port, descend with caller context!
+        if (!foundLocalDriver) {
+            auto tryDescend = [&](const std::string& lookupKey) {
+                const auto oit = parentNetFromChildOut.find({item.modIdx, lookupKey});
+                if (oit == parentNetFromChildOut.end()) return;
+                for (const auto& src : oit->second) {
+                    worklist.push_back({src.childMod, src.formalPort, ParentBindingCtx{item.modIdx, src.parentInstIdx}});
+                }
+            };
+            tryDescend(item.sigKey);
+            if (item.sigKey != baseName) tryDescend(baseName);
+        }
+
+        // Upward propagation: if `item.sigKey` reaches an input/inout port of `mod`, propagate to parent instance(s)!
+        const auto pdir = mod.portDirs.find(baseName);
+        if (pdir != mod.portDirs.end() &&
+            (pdir->second == parser::PortDirection::Input || pdir->second == parser::PortDirection::Inout)) {
+            auto propagateToConn = [&](std::size_t pm, std::size_t instIdx, std::size_t connIdx) {
+                const auto& pMod = modules[pm];
+                const auto& pTokens = *files[pMod.fileIdx].tokens;
+                const auto& conn = pMod.instances[instIdx].conns[connIdx];
+                AsyncResetConstEval pConstEval(pTokens, pMod.params);
+                if (pConstEval.eval(conn.actualBegin, conn.actualEnd).has_value()) return; // constant tied port
+                if (const auto al = parseAsyncAliasExpr(pTokens, conn.actualBegin, conn.actualEnd, pConstEval)) {
+                    if (!pMod.params.contains(al->first.baseName)) {
+                        std::string nextKey = al->first.key;
+                        if (bitIdx && !al->first.bitIndex) {
+                            nextKey = al->first.baseName + "[" + std::to_string(*bitIdx) + "]";
+                        }
+                        worklist.push_back({pm, nextKey, std::nullopt});
+                        return;
+                    }
+                }
+                // Inline combinational expression in port map (e.g. `.arst_n((a & gate) | (~a & b))` or `.arst_n(a & gate)`)!
+                const auto& tok = pTokens[conn.reportToken];
+                const auto message = "异步复位" + conn.formal + "用组合逻辑驱动";
+                if (reportedA52.emplace(pMod.fileIdx, conn.reportToken).second) {
+                    emitMapped(pMod.fileIdx, "GJB10157.6.2.7", tok.line, 1, message);
+                }
+                if (analyzeExprCone(pm, conn.actualBegin, conn.actualEnd, conn.formal, std::nullopt) &&
+                    reportedR53.emplace(pMod.fileIdx, conn.reportToken).second) {
+                    emitMapped(pMod.fileIdx, "GJB10157.6.2.3", tok.line, 1,
+                               message + "（存在互补/多路径重汇聚毛刺风险）");
+                }
+            };
+
+            if (item.caller) {
+                // Context-sensitive: ONLY return to the exact caller instance we descended from!
+                const auto& pInst = modules[item.caller->parentMod].instances[item.caller->parentInstIdx];
+                for (std::size_t ci = 0; ci < pInst.conns.size(); ++ci) {
+                    if (pInst.conns[ci].formal == baseName) {
+                        propagateToConn(item.caller->parentMod, item.caller->parentInstIdx, ci);
+                    }
+                }
+            } else {
+                // Intrinsic async reset of `mod` -> propagate upward to all instantiations of `mod`!
+                const auto cit = childInputCallers.find({item.modIdx, baseName});
+                if (cit != childInputCallers.end()) {
+                    for (const auto& iref : cit->second) {
+                        propagateToConn(iref.parentMod, iref.instIdx, iref.connIdx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void checkCombinationalOutputUsedAsAsyncReset(
+    AnalysisResult& result, const core::SourceFile& source,
+    const std::vector<parser::HdlToken>& tokens) {
+    auto tokPtr = std::make_shared<std::vector<parser::HdlToken>>(tokens);
+    std::vector<ExpandedAsyncResetFile> single;
+    single.push_back({&source, nullptr, 0, tokPtr, result.structure});
+    checkCombinationalOutputUsedAsAsyncResetProject(result, single);
 }
 
 void checkMixedClockEdges(AnalysisResult& result, const core::SourceFile& source,
@@ -3320,11 +5942,110 @@ void checkResetBranchInsideFor(AnalysisResult& result, const core::SourceFile& s
             ++begin;
             --end;
         }
-        if (begin < end && tokens[begin].text == "!") ++begin;
-        return begin + 1 == end &&
-               tokens[begin].kind == parser::HdlTokenKind::Identifier
-            ? std::optional<std::size_t>{begin} : std::nullopt;
+        if (begin < end && (tokens[begin].text == "!" || tokens[begin].text == "~")) ++begin;
+        if (begin + 1 == end && tokens[begin].kind == parser::HdlTokenKind::Identifier) {
+            return begin;
+        }
+        if (begin + 3 == end && (tokens[begin + 1].text == "==" || tokens[begin + 1].text == "!=")) {
+            if (tokens[begin].kind == parser::HdlTokenKind::Identifier &&
+                tokens[begin + 2].kind == parser::HdlTokenKind::Number) return begin;
+            if (tokens[begin + 2].kind == parser::HdlTokenKind::Identifier &&
+                tokens[begin].kind == parser::HdlTokenKind::Number) return begin + 2;
+        }
+        return std::nullopt;
     };
+
+    // Known reset signals collected from design timing analysis
+    std::set<std::string> knownResets;
+    for (const auto& unit : result.structure) {
+        if (unit.kind != parser::DesignUnitKind::VerilogModule ||
+            unit.location.file.lexically_normal() != source.path().lexically_normal()) continue;
+        for (const auto& rst : unit.resets) knownResets.insert(rst.signal);
+    }
+
+    const auto isResetBranchStructure = [&](std::size_t ifToken, std::size_t limit,
+                                            const std::string& condName,
+                                            const std::set<std::string>& moduleParams) -> bool {
+        (void)condName;
+        const auto close = closeParen(tokens, ifToken + 1);
+        if (close >= limit || close + 1 >= limit) return false;
+        const auto thenBegin = close + 1;
+        const auto thenEnd = statementEnd(tokens, thenBegin);
+        if (thenEnd >= limit || tokens[thenEnd].text != "else" || thenEnd + 1 >= limit) return false;
+        const auto elseBegin = thenEnd + 1;
+        const auto elseEnd = statementEnd(tokens, elseBegin);
+        if (elseEnd <= elseBegin || elseEnd > limit) return false;
+
+        // Purely structural synchronous-reset identification (ZERO name-substring heuristics):
+        // The `if` condition is already proven by `directConditionIdentifier` to be a
+        // loop-invariant scalar control signal (not per-bit indexed like `en[i]` / `mask[i]`).
+        // Verify that one branch assigns ONLY constant values (literals or parameters) to
+        // register target(s) while the opposite branch assigns non-constant runtime data
+        // to the same target(s) (supporting both normal and reversed if/else polarities).
+        bool thenHasAssign = false, thenAllConst = true, thenHasRuntime = false;
+        bool elseHasAssign = false, elseAllConst = true, elseHasRuntime = false;
+        std::set<std::string> thenTargets, elseTargets;
+        auto scanBranch = [&](std::size_t bBegin, std::size_t bEnd,
+                              bool& hasAssign, bool& allConst, bool& hasRuntime,
+                              std::set<std::string>& tgts) {
+            auto seg = bBegin;
+            int rDepth = 0;
+            for (auto k = bBegin; k < bEnd; ++k) {
+                const auto& tx = tokens[k].text;
+                if (tx == "(") { ++rDepth; continue; }
+                if (tx == ")") { --rDepth; continue; }
+                if (rDepth == 0 && tx == ";") { seg = k + 1; continue; }
+                if (rDepth != 0 || (tx != "=" && tx != "<=")) continue;
+                const auto tgt = simpleAssignmentTarget(tokens, seg, k);
+                if (!tgt) continue;
+                hasAssign = true;
+                tgts.insert(tokens[*tgt].text);
+                auto rhsEnd = k + 1;
+                while (rhsEnd < bEnd && tokens[rhsEnd].text != ";") ++rhsEnd;
+                bool rhsRuntime = false;
+                for (auto r = k + 1; r < rhsEnd; ++r) {
+                    if (tokens[r].kind == parser::HdlTokenKind::Identifier &&
+                        !moduleParams.contains(tokens[r].text)) {
+                        rhsRuntime = true;
+                        break;
+                    }
+                }
+                if (rhsRuntime) {
+                    allConst = false;
+                    hasRuntime = true;
+                }
+                k = rhsEnd;
+                seg = rhsEnd + 1;
+            }
+        };
+        scanBranch(thenBegin, thenEnd, thenHasAssign, thenAllConst, thenHasRuntime, thenTargets);
+        scanBranch(elseBegin, elseEnd, elseHasAssign, elseAllConst, elseHasRuntime, elseTargets);
+        if (!thenHasAssign || !elseHasAssign) return false;
+        const bool normalSyncReset = thenAllConst && elseHasRuntime;
+        const bool reversedSyncReset = elseAllConst && thenHasRuntime;
+        if (!normalSyncReset && !reversedSyncReset) return false;
+        for (const auto& t : thenTargets) {
+            if (elseTargets.contains(t)) return true;
+        }
+        return false;
+    };
+
+    // Collect parameter/localparam names per file to recognize constant reset values accurately
+    std::set<std::string> fileParamNames;
+    for (std::size_t k = 0; k < tokens.size(); ++k) {
+        if (tokens[k].text != "parameter" && tokens[k].text != "localparam") continue;
+        int d = 0;
+        for (auto c = k + 1; c < tokens.size(); ++c) {
+            const auto& tx = tokens[c].text;
+            if (d == 0 && (tx == ";" || tx == ")")) break;
+            if (tx == "(" || tx == "[" || tx == "{") ++d;
+            else if (tx == ")" || tx == "]" || tx == "}") --d;
+            else if (d == 0 && tx == "=" && c > k + 1 &&
+                     tokens[c - 1].kind == parser::HdlTokenKind::Identifier) {
+                fileParamNames.insert(tokens[c - 1].text);
+            }
+        }
+    }
 
     for (std::size_t process = 0; process + 3 < tokens.size(); ++process) {
         if ((tokens[process].text != "always" &&
@@ -3365,7 +6086,12 @@ void checkResetBranchInsideFor(AnalysisResult& result, const core::SourceFile& s
                 if (tokens[statement].text != "if" ||
                     !completeIfElse(completeIfElse, statement, loopEnd)) continue;
                 const auto condition = directConditionIdentifier(statement, loopEnd);
-                if (!condition || !eventNames.contains(tokens[*condition].text)) continue;
+                if (!condition) continue;
+                const auto& condName = tokens[*condition].text;
+                const bool isAsyncReset = eventNames.contains(condName);
+                const bool isSyncReset = !isAsyncReset &&
+                    isResetBranchStructure(statement, loopEnd, condName, fileParamNames);
+                if (!isAsyncReset && !isSyncReset) continue;
                 emit(result, "GJB10157.9.3.3", source,
                      tokens[loop].line, tokens[loop].column,
                      "for 循环中同时出现复位部分和逻辑部分");
@@ -3399,14 +6125,217 @@ void expressionChecks(AnalysisResult& result, const core::SourceFile& source,
     // Decoder results are keyed by immutable parsed offsets, never mapped
     // display locations: distinct macro literals may share one report column.
     std::map<std::size_t,unsigned> encodedLiteralMasks;
-    if(!vhdl)for(std::size_t at=0;at<tokens.size();++at) {
-        if(tokens[at].kind!=parser::HdlTokenKind::Number)continue;
-        const auto states=detail::nativeVerilogLiteralStates(tokens[at].text,constantCaseModes[at]);
-        if(states&&*states)encodedLiteralMasks.emplace(tokens[at].offset,*states);
+    // Also track module-scoped 4-state bit vectors for parameter/localparam
+    // constants so X/Z masks propagate across parameter chains and bit/part slices!
+    struct ParamFourState {
+        std::vector<char> bits; // LSB at index 0: '0', '1', 'x', 'z'
+        unsigned fullMask{0};
+    };
+    struct ModuleFourStateScope {
+        std::size_t begin{0};
+        std::size_t end{0};
+        std::map<std::string, ParamFourState> params;
+    };
+    std::vector<ModuleFourStateScope> fourStateScopes;
+    const auto parseVerilogFourStateLiteral = [](const std::string& raw) -> std::optional<ParamFourState> {
+        const auto tick = raw.find('\'');
+        if (tick == std::string::npos || tick + 1 >= raw.size()) return std::nullopt;
+        std::optional<std::size_t> declaredWidth;
+        if (tick > 0) {
+            std::string wStr;
+            for (std::size_t k = 0; k < tick; ++k) if (raw[k] != '_') wStr.push_back(raw[k]);
+            std::size_t w = 0;
+            const auto [p, ec] = std::from_chars(wStr.data(), wStr.data() + wStr.size(), w);
+            if (ec == std::errc{} && p == wStr.data() + wStr.size() && w > 0 && w <= 4096)
+                declaredWidth = w;
+        }
+        std::size_t pos = tick + 1;
+        if (pos < raw.size() && (raw[pos] == 's' || raw[pos] == 'S')) ++pos;
+        if (pos >= raw.size()) return std::nullopt;
+        const char base = static_cast<char>(std::tolower(static_cast<unsigned char>(raw[pos])));
+        if (base != 'b' && base != 'o' && base != 'h' && base != 'd') return std::nullopt;
+        std::string digits;
+        for (std::size_t k = pos + 1; k < raw.size(); ++k) {
+            if (raw[k] != '_') digits.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(raw[k]))));
+        }
+        if (digits.empty()) return std::nullopt;
+        ParamFourState out;
+        auto pushBitsMsbToLsb = [&](const std::string& msbStr) {
+            for (auto it = msbStr.rbegin(); it != msbStr.rend(); ++it) out.bits.push_back(*it);
+        };
+        if (base == 'b') {
+            std::string msb;
+            for (char c : digits) {
+                if (c == '0' || c == '1' || c == 'x' || c == 'z') msb.push_back(c);
+                else if (c == '?') msb.push_back('z');
+                else return std::nullopt;
+            }
+            pushBitsMsbToLsb(msb);
+        } else if (base == 'o' || base == 'h') {
+            const int bitsPerDigit = (base == 'o') ? 3 : 4;
+            std::string msb;
+            for (char c : digits) {
+                if (c == 'x' || c == 'z' || c == '?') {
+                    msb.append(static_cast<std::size_t>(bitsPerDigit), c == '?' ? 'z' : c);
+                } else {
+                    int val = -1;
+                    if (c >= '0' && c <= '9') val = c - '0';
+                    else if (base == 'h' && c >= 'a' && c <= 'f') val = 10 + (c - 'a');
+                    if (val < 0 || (base == 'o' && val > 7)) return std::nullopt;
+                    for (int b = bitsPerDigit - 1; b >= 0; --b) msb.push_back(((val >> b) & 1) ? '1' : '0');
+                }
+            }
+            pushBitsMsbToLsb(msb);
+        } else {
+            // decimal: '?'/'z'/'x' fills entire literal if single char
+            if (digits == "x" || digits == "z" || digits == "?") {
+                const char fill = digits[0] == '?' ? 'z' : digits[0];
+                out.bits.assign(declaredWidth.value_or(32), fill);
+            } else {
+                std::uint64_t val = 0;
+                const auto [p, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), val);
+                if (ec != std::errc{} || p != digits.data() + digits.size()) return std::nullopt;
+                const std::size_t w = declaredWidth.value_or(32);
+                out.bits.resize(w, '0');
+                for (std::size_t b = 0; b < w && b < 64; ++b)
+                    out.bits[b] = ((val >> b) & 1ULL) ? '1' : '0';
+            }
+        }
+        if (declaredWidth) {
+            const char pad = (!out.bits.empty() && (out.bits.back() == 'x' || out.bits.back() == 'z'))
+                ? out.bits.back() : '0';
+            if (out.bits.size() < *declaredWidth) out.bits.resize(*declaredWidth, pad);
+            else if (out.bits.size() > *declaredWidth) out.bits.resize(*declaredWidth);
+        }
+        for (char c : out.bits) {
+            if (c == 'x') out.fullMask |= 1U;
+            else if (c == 'z') out.fullMask |= 2U;
+        }
+        return out;
+    };
+    const auto sliceFourState = [](const ParamFourState& state, long long hi, long long lo) -> ParamFourState {
+        const long long mn = std::min(hi, lo);
+        const long long mx = std::max(hi, lo);
+        ParamFourState out;
+        if (mn < 0 || mx - mn > 4096) return out;
+        for (long long b = mn; b <= mx; ++b) {
+            const char bit = (static_cast<std::size_t>(b) < state.bits.size())
+                ? state.bits[static_cast<std::size_t>(b)] : '0';
+            out.bits.push_back(bit);
+            if (bit == 'x') out.fullMask |= 1U;
+            else if (bit == 'z') out.fullMask |= 2U;
+        }
+        return out;
+    };
+    if(!vhdl) {
+        for(std::size_t at=0;at<tokens.size();++at) {
+            if(tokens[at].kind!=parser::HdlTokenKind::Number)continue;
+            const auto states=detail::nativeVerilogLiteralStates(tokens[at].text,constantCaseModes[at]);
+            if(states&&*states)encodedLiteralMasks.emplace(tokens[at].offset,*states);
+        }
+        for (std::size_t m = 0; m < tokens.size(); ++m) {
+            if (tokens[m].kind != parser::HdlTokenKind::Identifier ||
+                tokens[m].text != "module") continue;
+            std::size_t mEnd = m + 1;
+            while (mEnd < tokens.size() && tokens[mEnd].text != "endmodule") ++mEnd;
+            ModuleFourStateScope scope{m, mEnd, {}};
+            for (auto decl = m; decl < mEnd; ++decl) {
+                if (tokens[decl].kind != parser::HdlTokenKind::Identifier ||
+                    (tokens[decl].text != "localparam" && tokens[decl].text != "parameter")) continue;
+                auto seg = decl + 1;
+                int depth = 0;
+                for (auto k = seg; k < mEnd; ++k) {
+                    const auto& txt = tokens[k].text;
+                    if (depth == 0 && (txt == ";" || txt == ")" || txt == ",")) {
+                        for (auto eq = seg; eq < k; ++eq) {
+                            if (tokens[eq].text == "=" && eq > seg &&
+                                tokens[eq - 1].kind == parser::HdlTokenKind::Identifier) {
+                                const auto& pname = tokens[eq - 1].text;
+                                const auto rhsStart = eq + 1;
+                                const auto rhsEnd = k;
+                                if (rhsStart + 1 == rhsEnd &&
+                                    tokens[rhsStart].kind == parser::HdlTokenKind::Number) {
+                                    if (const auto st = parseVerilogFourStateLiteral(tokens[rhsStart].text)) {
+                                        scope.params[pname] = *st;
+                                    }
+                                } else if (rhsStart + 1 == rhsEnd &&
+                                           tokens[rhsStart].kind == parser::HdlTokenKind::Identifier) {
+                                    if (const auto it = scope.params.find(tokens[rhsStart].text);
+                                        it != scope.params.end()) {
+                                        scope.params[pname] = it->second;
+                                    }
+                                } else if (rhsStart + 3 < rhsEnd &&
+                                           tokens[rhsStart].kind == parser::HdlTokenKind::Identifier &&
+                                           tokens[rhsStart + 1].text == "[" &&
+                                           tokens[rhsEnd - 1].text == "]") {
+                                    const auto it = scope.params.find(tokens[rhsStart].text);
+                                    if (it != scope.params.end()) {
+                                        const auto parseInt = [&](std::size_t idx) -> std::optional<long long> {
+                                            if (idx >= rhsEnd || tokens[idx].kind != parser::HdlTokenKind::Number)
+                                                return std::nullopt;
+                                            long long v = 0;
+                                            const auto [p, ec] = std::from_chars(tokens[idx].text.data(),
+                                                tokens[idx].text.data() + tokens[idx].text.size(), v);
+                                            if (ec != std::errc{} || p != tokens[idx].text.data() + tokens[idx].text.size())
+                                                return std::nullopt;
+                                            return v;
+                                        };
+                                        if (rhsEnd == rhsStart + 4) {
+                                            if (const auto idx = parseInt(rhsStart + 2))
+                                                scope.params[pname] = sliceFourState(it->second, *idx, *idx);
+                                        } else if (rhsEnd == rhsStart + 6) {
+                                            const auto l = parseInt(rhsStart + 2);
+                                            const auto r = parseInt(rhsStart + 4);
+                                            if (l && r) {
+                                                if (tokens[rhsStart + 3].text == ":")
+                                                    scope.params[pname] = sliceFourState(it->second, *l, *r);
+                                                else if (tokens[rhsStart + 3].text == "+:" && *r > 0)
+                                                    scope.params[pname] = sliceFourState(it->second, *l + *r - 1, *l);
+                                                else if (tokens[rhsStart + 3].text == "-:" && *r > 0)
+                                                    scope.params[pname] = sliceFourState(it->second, *l, *l - *r + 1);
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        if (txt == ";" || txt == ")") break;
+                        seg = k + 1;
+                        continue;
+                    }
+                    if (txt == "(" || txt == "[" || txt == "{") ++depth;
+                    else if (txt == ")" || txt == "]" || txt == "}") --depth;
+                }
+            }
+            fourStateScopes.push_back(std::move(scope));
+            m = mEnd;
+        }
     }
+    const auto findParamFourState = [&](const parser::HdlToken& token) -> const ParamFourState* {
+        if (token.kind != parser::HdlTokenKind::Identifier || fourStateScopes.empty()) return nullptr;
+        for (const auto& sc : fourStateScopes) {
+            if (sc.begin < tokens.size() && sc.end <= tokens.size() &&
+                token.offset >= tokens[sc.begin].offset &&
+                (sc.end == tokens.size() || token.offset <= tokens[sc.end].offset)) {
+                const auto it = sc.params.find(token.text);
+                return it == sc.params.end() ? nullptr : &it->second;
+            }
+        }
+        return nullptr;
+    };
     const auto encodedUnknownMask=[&](const parser::HdlToken& token) {
-        const auto found=encodedLiteralMasks.find(token.offset);
-        return found==encodedLiteralMasks.end()?0U:found->second;
+        if (const auto found = encodedLiteralMasks.find(token.offset); found != encodedLiteralMasks.end())
+            return found->second;
+        if (const auto* pst = findParamFourState(token))
+            return pst->fullMask;
+        return 0U;
+    };
+    const auto sliceUnknownMask = [&](const parser::HdlToken& token, long long hi, long long lo)
+        -> std::optional<unsigned> {
+        const auto* pst = findParamFourState(token);
+        if (!pst) return std::nullopt;
+        return sliceFourState(*pst, hi, lo).fullMask;
     };
     if (!vhdl) {
         // Native 8.5: MODULE -> recursive ALWAYS/ASSIGN roots -> six binary
@@ -3472,7 +6401,7 @@ void expressionChecks(AnalysisResult& result, const core::SourceFile& source,
             return parentheses != 0 || brackets != 0 || braces != 0 || earlierAssignment;
         };
         for (const auto& occurrence : detail::unknownRelationOccurrences(
-                 tokens, 0, tokens.size(), encodedUnknownMask, relationFilter)) {
+                 tokens, 0, tokens.size(), encodedUnknownMask, relationFilter, sliceUnknownMask)) {
             emit(result, "GJB10157.8.4", source,
                  tokens[occurrence.operatorIndex].line,
                  tokens[occurrence.operatorIndex].column,

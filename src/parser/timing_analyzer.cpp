@@ -193,14 +193,17 @@ std::optional<bool> singleBitLiteralValue(const std::vector<HdlToken>& tokens,
         if (const auto bit = vhdlBitLiteralAt(tokens, position, limit, after)) return bit;
     }
     if (tokens[position].kind != HdlTokenKind::Number) return std::nullopt;
-    const auto value = lower(tokens[position].text);
+    auto value = lower(tokens[position].text);
+    value.erase(std::remove(value.begin(), value.end(), '_'), value.end());
     after = position + 1;
     if (value == "0" || value == "1'b0" || value == "'b0" || value == "'0" ||
-        value == "1'h0" || value == "'h0" || value == "1'd0" || value == "'d0") {
+        value == "1'h0" || value == "'h0" || value == "1'd0" || value == "'d0" ||
+        value == "1'o0" || value == "'o0") {
         return false;
     }
     if (value == "1" || value == "1'b1" || value == "'b1" || value == "'1" ||
-        value == "1'h1" || value == "'h1" || value == "1'd1" || value == "'d1") {
+        value == "1'h1" || value == "'h1" || value == "1'd1" || value == "'d1" ||
+        value == "1'o1" || value == "'o1") {
         return true;
     }
     return std::nullopt;
@@ -208,12 +211,14 @@ std::optional<bool> singleBitLiteralValue(const std::vector<HdlToken>& tokens,
 
 bool isNumericNonSingleBitLiteral(const HdlToken& token) {
     if (token.kind != HdlTokenKind::Number) return false;
-    const auto value = lower(token.text);
+    auto value = lower(token.text);
+    value.erase(std::remove(value.begin(), value.end(), '_'), value.end());
     return value != "0" && value != "1" && value != "0'" && value != "1'" &&
            value != "1'b0" && value != "1'b1" && value != "'b0" && value != "'b1" &&
            value != "'0" && value != "'1" && value != "1'h0" && value != "1'h1" &&
            value != "'h0" && value != "'h1" && value != "1'd0" && value != "1'd1" &&
-           value != "'d0" && value != "'d1";
+           value != "'d0" && value != "'d1" && value != "1'o0" && value != "1'o1" &&
+           value != "'o0" && value != "'o1";
 }
 
 // Evaluates a reset-like identifier inside an if/elsif condition range [condBegin, condEnd).
@@ -661,13 +666,97 @@ std::vector<UnitTimingInfo> verilogTiming(const core::SourceFile& source) {
                     {signal, verilogKeywordIs(tokens[event], "posedge")});
             }
             if (events.empty()) continue;
+            const auto processEnd = verilogStatementEnd(tokens, *after, end);
+
+            // Structurally identify asynchronous control edge signals from the
+            // top-level `if` / `else if` chain inside a multi-edge process body,
+            // independent of signal naming conventions (e.g., `net_x`, `flush_n`, `path`).
+            std::unordered_set<std::string> structuralAsyncResets;
+            if (events.size() > 1) {
+                auto stmt = *after;
+                if (stmt < processEnd && verilogKeywordIs(tokens[stmt], "begin")) {
+                    ++stmt;
+                    if (stmt + 1 < processEnd && tokens[stmt].text == ":" &&
+                        identifier(tokens[stmt + 1])) {
+                        stmt += 2;
+                    }
+                }
+                std::size_t chain = stmt;
+                while (chain + 2 < processEnd && verilogKeywordIs(tokens[chain], "if") &&
+                       tokens[chain + 1].text == "(") {
+                    const auto afterIfCond = skipBalanced(tokens, chain + 1, processEnd, "(", ")");
+                    if (!afterIfCond) break;
+                    std::size_t cBegin = chain + 2;
+                    std::size_t cEnd = *afterIfCond - 1;
+                    while (cBegin < cEnd && tokens[cBegin].text == "(") {
+                        const auto inner = skipBalanced(tokens, cBegin, cEnd, "(", ")");
+                        if (!inner || *inner != cEnd) break;
+                        ++cBegin;
+                        --cEnd;
+                    }
+                    std::optional<std::pair<std::string, bool>> tested;
+                    if (cBegin + 1 == cEnd && identifier(tokens[cBegin])) {
+                        tested = std::pair{tokens[cBegin].text, true};
+                    } else if (cBegin + 2 == cEnd &&
+                               (tokens[cBegin].text == "!" || tokens[cBegin].text == "~") &&
+                               identifier(tokens[cBegin + 1])) {
+                        tested = std::pair{tokens[cBegin + 1].text, false};
+                    } else if (cBegin + 3 == cEnd &&
+                               (tokens[cBegin + 1].text == "==" || tokens[cBegin + 1].text == "!=")) {
+                        const bool isEq = tokens[cBegin + 1].text == "==";
+                        std::size_t tmpAfter = 0;
+                        if (identifier(tokens[cBegin])) {
+                            if (const auto bit = singleBitLiteralValue(tokens, cBegin + 2, cEnd, false, tmpAfter)) {
+                                tested = std::pair{tokens[cBegin].text, isEq ? *bit : !*bit};
+                            }
+                        } else if (identifier(tokens[cBegin + 2])) {
+                            if (const auto bit = singleBitLiteralValue(tokens, cBegin, cBegin + 1, false, tmpAfter)) {
+                                tested = std::pair{tokens[cBegin + 2].text, isEq ? *bit : !*bit};
+                            }
+                        }
+                    } else if (cBegin + 4 == cEnd &&
+                               ((tokens[cBegin + 1].text == "=" && tokens[cBegin + 2].text == "=") ||
+                                (tokens[cBegin + 1].text == "!" && tokens[cBegin + 2].text == "="))) {
+                        const bool isEq = tokens[cBegin + 1].text == "=";
+                        std::size_t tmpAfter = 0;
+                        if (identifier(tokens[cBegin])) {
+                            if (const auto bit = singleBitLiteralValue(tokens, cBegin + 3, cEnd, false, tmpAfter)) {
+                                tested = std::pair{tokens[cBegin].text, isEq ? *bit : !*bit};
+                            }
+                        } else if (identifier(tokens[cBegin + 3])) {
+                            if (const auto bit = singleBitLiteralValue(tokens, cBegin, cBegin + 1, false, tmpAfter)) {
+                                tested = std::pair{tokens[cBegin + 3].text, isEq ? *bit : !*bit};
+                            }
+                        }
+                    }
+                    const auto thenEnd = verilogStatementEnd(tokens, *afterIfCond, processEnd);
+                    if (tested) {
+                        for (const auto& ev : events) {
+                            if (ev.signal->text == tested->first && ev.rising == tested->second) {
+                                structuralAsyncResets.insert(ev.signal->text);
+                                break;
+                            }
+                        }
+                    }
+                    if (thenEnd < processEnd && verilogKeywordIs(tokens[thenEnd], "else") &&
+                        thenEnd + 1 < processEnd && verilogKeywordIs(tokens[thenEnd + 1], "if")) {
+                        chain = thenEnd + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
             bool foundClock = false;
             const EdgeEvent* primaryClock = nullptr;
             std::vector<ProcessResetInfo> processResets;
             std::vector<ClockInfo> processClocks;
             for (const auto& event : events) {
-                if (resetLike(event.signal->text) ||
-                    (events.size() > 1 && asynchronousControlLike(event.signal->text))) {
+                const bool isStructAsync = structuralAsyncResets.contains(event.signal->text);
+                if (isStructAsync ||
+                    (structuralAsyncResets.empty() &&
+                     (resetLike(event.signal->text) ||
+                      (events.size() > 1 && asynchronousControlLike(event.signal->text))))) {
                     addReset(unit.resets, event.signal->text, event.rising, true,
                              location(source, *event.signal), false);
                     addProcessReset(processResets, event.signal->text, event.rising, true,
@@ -689,7 +778,6 @@ std::vector<UnitTimingInfo> verilogTiming(const core::SourceFile& source) {
                          location(source, *events.front().signal), false);
             }
 
-            const auto processEnd = verilogStatementEnd(tokens, *after, end);
             auto accesses = processAccesses(source, tokens, *after, processEnd, false);
             std::unordered_set<std::string> writtenSignals(
                 accesses.writes.begin(), accesses.writes.end());
@@ -930,11 +1018,17 @@ std::vector<UnitTimingInfo> vhdlTiming(const core::SourceFile& source) {
 
 } // namespace
 
-std::vector<UnitTimingInfo> extractTimingInfo(const core::SourceFile& source) {
+namespace detail {
+std::vector<UnitTimingInfo> computeTimingInfoUncached(const core::SourceFile& source) {
     if (source.language() == core::HdlLanguage::Verilog ||
         source.language() == core::HdlLanguage::SystemVerilog) return verilogTiming(source);
     if (source.language() == core::HdlLanguage::Vhdl) return vhdlTiming(source);
     return {};
+}
+} // namespace detail
+
+std::vector<UnitTimingInfo> extractTimingInfo(const core::SourceFile& source) {
+    return *extractTimingInfoView(source);
 }
 
 } // namespace fpga::parser

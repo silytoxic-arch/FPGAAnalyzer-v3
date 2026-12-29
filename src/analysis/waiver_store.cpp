@@ -2,6 +2,7 @@
 
 #include "analysis/standard_profiles.h"
 #include "core/platform_path.h"
+#include "core/safe_file_io.h"
 
 #include <algorithm>
 #include <cctype>
@@ -152,7 +153,72 @@ private:
 
 } // namespace
 
-bool waiverMatchesViolation(const StructuredWaiver& waiver, const Violation& violation) {
+// M3-B09: Segment-aware glob matching (`*` matches non-slash, `**` matches across slashes, `?` matches 1 non-slash).
+bool globMatchPath(std::string_view pat, std::string_view text) {
+    auto charEq = [](char a, char b) noexcept {
+#ifdef _WIN32
+        return std::tolower(static_cast<unsigned char>(a)) ==
+               std::tolower(static_cast<unsigned char>(b));
+#else
+        return a == b;
+#endif
+    };
+    std::size_t pi = 0, ti = 0;
+    std::size_t starPat = std::string_view::npos;
+    std::size_t starText = 0;
+    bool starCrossSlash = false;
+    while (ti < text.size()) {
+        if (pi + 1 < pat.size() && pat[pi] == '*' && pat[pi + 1] == '*') {
+            while (pi < pat.size() && pat[pi] == '*') ++pi;
+            if (pi < pat.size() && pat[pi] == '/') ++pi;
+            starPat = pi;
+            starText = ti;
+            starCrossSlash = true;
+            if (globMatchPath(pat.substr(pi), text.substr(ti))) return true;
+            continue;
+        }
+        if (pi < pat.size() && pat[pi] == '*') {
+            starPat = ++pi;
+            starText = ti;
+            starCrossSlash = false;
+            continue;
+        }
+        if (pi < pat.size() && ((pat[pi] == '?' && text[ti] != '/') || charEq(pat[pi], text[ti]))) {
+            ++pi;
+            ++ti;
+            continue;
+        }
+        if (starPat != std::string_view::npos) {
+            if (!starCrossSlash && text[starText] == '/') return false;
+            ++starText;
+            ti = starText;
+            pi = starPat;
+            continue;
+        }
+        return false;
+    }
+    while (pi < pat.size() && pat[pi] == '*') ++pi;
+    return pi == pat.size();
+}
+
+std::string normalizeWaiverPath(std::string_view raw) {
+    std::string s(raw);
+    std::replace(s.begin(), s.end(), '\\', '/');
+    while (s.starts_with("./")) s.erase(0, 2);
+    return s;
+}
+
+bool pathsEqualPlatform(std::string_view a, std::string_view b) {
+#ifdef _WIN32
+    return lowerAscii(a) == lowerAscii(b);
+#else
+    return a == b;
+#endif
+}
+
+bool waiverMatchesViolation(const StructuredWaiver& waiver,
+                            const Violation& violation,
+                            const std::filesystem::path& projectRoot) {
     // 1. Rule match (supports canonical clause ID, public R-X-X/A-X-X ID, or "*")
     if (waiver.ruleId != "*") {
         const auto wRule = lowerAscii(waiver.ruleId);
@@ -160,16 +226,40 @@ bool waiverMatchesViolation(const StructuredWaiver& waiver, const Violation& vio
         const auto vPublic = lowerAscii(standardRuleDisplayId(violation.ruleId));
         if (wRule != vRule && wRule != vPublic) return false;
     }
-    // 2. File pattern match ("*", exact path, filename, or normalized suffix)
+    // 2. M3-B09 File pattern match:
+    //    - "*" or empty: matches all files
+    //    - explicit glob (`*` or `?`): segment-aware glob match against project-relative & full path
+    //    - exact path (NO wildcards): MUST NOT expand to another same-basename file!
     if (!waiver.filePattern.empty() && waiver.filePattern != "*") {
-        std::string wFile = waiver.filePattern;
-        std::replace(wFile.begin(), wFile.end(), '\\', '/');
-        std::string vFile = core::pathToGenericUtf8(violation.file);
-        std::string vBase = core::pathToGenericUtf8(violation.file.filename());
-        const auto wLow = lowerAscii(wFile);
-        const auto vLow = lowerAscii(vFile);
-        const auto bLow = lowerAscii(vBase);
-        if (wLow != vLow && wLow != bLow && !vLow.ends_with("/" + wLow)) return false;
+        const std::string wNorm = normalizeWaiverPath(waiver.filePattern);
+        const std::string vFull = normalizeWaiverPath(core::pathToGenericUtf8(violation.file));
+        std::string vRel = vFull;
+        if (!projectRoot.empty()) {
+            std::error_code ec;
+            auto vAbs = std::filesystem::absolute(violation.file, ec);
+            if (ec) vAbs = violation.file;
+            auto rAbs = std::filesystem::absolute(projectRoot, ec);
+            if (ec) rAbs = projectRoot;
+            const auto rel = vAbs.lexically_normal().lexically_relative(rAbs.lexically_normal());
+            if (!rel.empty() && *rel.begin() != "..") {
+                vRel = normalizeWaiverPath(core::pathToGenericUtf8(rel));
+            }
+        }
+        const bool isGlob = (wNorm.find('*') != std::string::npos || wNorm.find('?') != std::string::npos);
+        if (isGlob) {
+            if (!globMatchPath(wNorm, vRel) && !globMatchPath(wNorm, vFull)) {
+                return false;
+            }
+        } else {
+            const auto wPath = core::pathFromUtf8(wNorm);
+            bool matched = pathsEqualPlatform(wNorm, vRel) || pathsEqualPlatform(wNorm, vFull);
+            if (!matched && wPath.is_absolute()) {
+                matched = core::pathsResolveToSameTarget(wPath, violation.file);
+            } else if (!matched && !projectRoot.empty()) {
+                matched = core::pathsResolveToSameTarget(projectRoot / wPath, violation.file);
+            }
+            if (!matched) return false;
+        }
     }
     // 3. Optional signal match
     if (waiver.signal && !waiver.signal->empty()) {
@@ -324,29 +414,25 @@ std::string serializeWaiversJson(const std::vector<StructuredWaiver>& waivers) {
 bool saveWaiverFile(const std::filesystem::path& path,
                     const std::vector<StructuredWaiver>& waivers,
                     std::string* errorOut) {
-    if (path.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-    }
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        if (errorOut) *errorOut = "无法写入豁免文件：" + core::pathToUtf8(path);
+    std::string err;
+    if (!core::atomicWriteFile(path, serializeWaiversJson(waivers), err)) {
+        if (errorOut) *errorOut = err;
         return false;
     }
-    out << serializeWaiversJson(waivers);
-    return static_cast<bool>(out);
+    return true;
 }
 
 std::vector<WaivedViolation> applyStructuredWaivers(
     std::vector<Violation>& violations,
-    const std::vector<StructuredWaiver>& waivers) {
+    const std::vector<StructuredWaiver>& waivers,
+    const std::filesystem::path& projectRoot) {
     std::vector<WaivedViolation> waived;
     if (waivers.empty() || violations.empty()) return waived;
     std::vector<Violation> remaining;
     remaining.reserve(violations.size());
     for (auto& v : violations) {
         const auto matched = std::ranges::find_if(waivers, [&](const StructuredWaiver& w) {
-            return waiverMatchesViolation(w, v);
+            return waiverMatchesViolation(w, v, projectRoot);
         });
         if (matched != waivers.end()) {
             waived.push_back({std::move(v), *matched});

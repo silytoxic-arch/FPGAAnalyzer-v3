@@ -1,6 +1,7 @@
 #include "analysis/baseline.h"
 #include "analysis/standard_profiles.h"
 #include "core/platform_path.h"
+#include "core/safe_file_io.h"
 
 #include <fstream>
 #include <map>
@@ -148,13 +149,8 @@ std::size_t applyBaseline(AnalysisResult& result, const std::vector<BaselineEntr
     return before - result.violations.size();
 }
 
-bool writeBaseline(const AnalysisResult& result, const std::filesystem::path& path,
-                   std::string& error) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output) {
-        error = "Cannot write baseline file: " + core::pathToUtf8(path);
-        return false;
-    }
+std::string serializeBaseline(const AnalysisResult& result, const std::filesystem::path& path) {
+    std::ostringstream output;
     output << Header << '\n';
     for (const auto& violation : result.violations) {
         output << escape(violation.ruleId.starts_with("GJB10157.") ? standardRuleDisplayId(violation.ruleId) : violation.ruleId) << '\t'
@@ -164,12 +160,12 @@ bool writeBaseline(const AnalysisResult& result, const std::filesystem::path& pa
                << escape(violation.module.value_or("")) << '\t'
                << escape(violation.signal.value_or("")) << '\n';
     }
-    output.flush();
-    if (!output) {
-        error = "Failed while writing baseline file: " + core::pathToUtf8(path);
-        return false;
-    }
-    return true;
+    return output.str();
+}
+
+bool writeBaseline(const AnalysisResult& result, const std::filesystem::path& path,
+                   std::string& error) {
+    return core::atomicWriteFile(path, serializeBaseline(result, path), error);
 }
 
 } // namespace fpga::analysis

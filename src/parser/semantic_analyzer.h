@@ -46,5 +46,12 @@ analyzeUnusedVhdlGenerics(const std::vector<core::SourceFile>& sources);
 // Extracts source-mapped clock/reset events for hierarchy and report views.
 [[nodiscard]] std::vector<UnitTimingInfo>
 extractTimingInfo(const core::SourceFile& source);
+[[nodiscard]] std::shared_ptr<const std::vector<UnitTimingInfo>>
+extractTimingInfoView(const core::SourceFile& source);
+
+namespace detail {
+[[nodiscard]] std::vector<UnitTimingInfo>
+computeTimingInfoUncached(const core::SourceFile& source);
+} // namespace detail
 
 } // namespace fpga::parser

@@ -1509,23 +1509,118 @@ void checkVhdlImplicitNumericConversions(
             }
             if (root) {
                 const auto info = *operatorInfo(lower(tokens[*root].text));
-                if (info.reports && reportedOperators.insert(tokens[*root].offset).second) {
-                    std::optional<std::pair<std::string, std::size_t>> signedName;
-                    std::optional<std::pair<std::string, std::size_t>> unsignedName;
-                    for (auto cursor = begin; cursor < end; ++cursor) {
-                        if (tokens[cursor].kind != parser::HdlTokenKind::Identifier) continue;
-                        const auto found = declared.find(lower(tokens[cursor].text));
-                        if (found == declared.end()) continue;
-                        if (found->second == NumericKind::Signed && !signedName)
-                            signedName = std::pair{tokens[cursor].text, cursor};
-                        if (found->second == NumericKind::Unsigned && !unsignedName)
-                            unsignedName = std::pair{tokens[cursor].text, cursor};
+                // Evaluate effective VHDL numeric kinds AFTER explicit type conversions
+                // (signed(...), unsigned(...), to_signed(...), to_unsigned(...)),
+                // never leaking raw inner identifier types past an explicit cast,
+                // while preserving mixed subtrees so nested mixed nodes (e.g. `(s + u) * (s and u)`)
+                // are also reported.
+                struct KindMask {
+                    bool hasSigned{false};
+                    bool hasUnsigned{false};
+                    std::string signedName;
+                    std::string unsignedName;
+                };
+                auto effectiveKinds = [&](auto&& effSelf, std::size_t eBegin,
+                                          std::size_t eEnd) -> KindMask {
+                    while (eBegin < eEnd && tokens[eBegin].text == "(" &&
+                           closeParen(tokens, eBegin) + 1 == eEnd) {
+                        ++eBegin;
+                        --eEnd;
                     }
-                    if (signedName && unsignedName)
+                    if (eBegin >= eEnd) return {};
+                    if (eBegin + 1 < eEnd &&
+                        (tokens[eBegin].text == "+" || tokens[eBegin].text == "-" ||
+                         lower(tokens[eBegin].text) == "abs" || lower(tokens[eBegin].text) == "not")) {
+                        return effSelf(effSelf, eBegin + 1, eEnd);
+                    }
+                    if (tokens[eBegin].kind == parser::HdlTokenKind::Identifier &&
+                        eBegin + 1 < eEnd && tokens[eBegin + 1].text == "(" &&
+                        closeParen(tokens, eBegin + 1) + 1 == eEnd) {
+                        const auto fn = lower(tokens[eBegin].text);
+                        if (fn == "signed" || fn == "to_signed") {
+                            return {true, false, tokens[eBegin].text, {}};
+                        }
+                        if (fn == "unsigned" || fn == "to_unsigned") {
+                            return {false, true, {}, tokens[eBegin].text};
+                        }
+                        if (fn == "resize" || fn == "shift_left" || fn == "shift_right" ||
+                            fn == "rotate_left" || fn == "rotate_right") {
+                            const auto close = closeParen(tokens, eBegin + 1);
+                            int d = 0;
+                            std::size_t comma = close;
+                            for (auto k = eBegin + 2; k < close; ++k) {
+                                if (tokens[k].text == "(") ++d;
+                                else if (tokens[k].text == ")") --d;
+                                else if (d == 0 && tokens[k].text == ",") { comma = k; break; }
+                            }
+                            return effSelf(effSelf, eBegin + 2, comma);
+                        }
+                        if (const auto found = declared.find(fn); found != declared.end()) {
+                            if (found->second == NumericKind::Signed)
+                                return {true, false, tokens[eBegin].text, {}};
+                            return {false, true, {}, tokens[eBegin].text};
+                        }
+                        return {};
+                    }
+                    if (tokens[eBegin].kind == parser::HdlTokenKind::Identifier &&
+                        eBegin + 2 < eEnd && tokens[eBegin + 1].text == "'" &&
+                        tokens[eBegin + 2].text == "(" &&
+                        closeParen(tokens, eBegin + 2) + 1 == eEnd) {
+                        const auto q = lower(tokens[eBegin].text);
+                        if (q == "signed") return {true, false, tokens[eBegin].text, {}};
+                        if (q == "unsigned") return {false, true, {}, tokens[eBegin].text};
+                        return {};
+                    }
+                    if (eBegin + 1 == eEnd && tokens[eBegin].kind == parser::HdlTokenKind::Identifier) {
+                        if (const auto found = declared.find(lower(tokens[eBegin].text));
+                            found != declared.end()) {
+                            if (found->second == NumericKind::Signed)
+                                return {true, false, tokens[eBegin].text, {}};
+                            return {false, true, {}, tokens[eBegin].text};
+                        }
+                        return {};
+                    }
+                    std::optional<std::size_t> subRoot;
+                    int subPrec = std::numeric_limits<int>::max();
+                    int d = 0;
+                    for (auto k = eBegin; k < eEnd; ++k) {
+                        if (tokens[k].text == "(") { ++d; continue; }
+                        if (tokens[k].text == ")") { if (d > 0) --d; continue; }
+                        if (d != 0) continue;
+                        const auto op = operatorInfo(lower(tokens[k].text));
+                        if (!op || k == eBegin || k + 1 >= eEnd || !canEndOperand(k - 1)) continue;
+                        if (op->precedence <= subPrec) {
+                            subRoot = k;
+                            subPrec = op->precedence;
+                        }
+                    }
+                    if (subRoot) {
+                        const auto lk = effSelf(effSelf, eBegin, *subRoot);
+                        const auto rk = effSelf(effSelf, *subRoot + 1, eEnd);
+                        KindMask combined;
+                        combined.hasSigned = lk.hasSigned || rk.hasSigned;
+                        combined.hasUnsigned = lk.hasUnsigned || rk.hasUnsigned;
+                        combined.signedName = lk.hasSigned ? lk.signedName : rk.signedName;
+                        combined.unsignedName = lk.hasUnsigned ? lk.unsignedName : rk.unsignedName;
+                        return combined;
+                    }
+                    return {};
+                };
+                if (info.reports && reportedOperators.insert(tokens[*root].offset).second) {
+                    const auto leftKind = effectiveKinds(effectiveKinds, begin, *root);
+                    const auto rightKind = effectiveKinds(effectiveKinds, *root + 1, end);
+                    const bool mixed = (leftKind.hasSigned && rightKind.hasUnsigned) ||
+                                       (leftKind.hasUnsigned && rightKind.hasSigned);
+                    if (mixed) {
+                        const std::string sName = leftKind.hasSigned
+                            ? leftKind.signedName : rightKind.signedName;
+                        const std::string uName = leftKind.hasUnsigned
+                            ? leftKind.unsignedName : rightKind.unsignedName;
                         emit(result, "GJB9765.4.6.e", source,
                              tokens[*root].line, tokens[*root].column,
-                             "同一运算式混用了有符号数 " + signedName->first +
-                                 " 和无符号数 " + unsignedName->first);
+                             "同一运算式混用了有符号数 " + (sName.empty() ? std::string("expr") : sName) +
+                                 " 和无符号数 " + (uName.empty() ? std::string("expr") : uName));
+                    }
                 }
                 self(self, begin, *root);
                 self(self, *root + 1, end);

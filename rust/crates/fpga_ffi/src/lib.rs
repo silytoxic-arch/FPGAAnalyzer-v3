@@ -425,7 +425,7 @@ pub unsafe extern "C" fn fpga_rust_strip_comments(
     len: usize,
     vhdl: u8,
 ) -> *mut FpgaByteBufC {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    match catch_unwind(AssertUnwindSafe(|| {
         let bytes = strip_comments_preserving_lines(input_bytes(ptr, len), vhdl != 0);
         let out_len = bytes.len();
         let data = if out_len == 0 {
@@ -437,12 +437,10 @@ pub unsafe extern "C" fn fpga_rust_strip_comments(
             p
         };
         FpgaByteBufC { data, len: out_len }
-    }))
-    .unwrap_or(FpgaByteBufC {
-        data: ptr::null_mut(),
-        len: 0,
-    });
-    Box::into_raw(Box::new(out))
+    })) {
+        Ok(out) => Box::into_raw(Box::new(out)),
+        Err(_) => ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -462,7 +460,7 @@ pub unsafe extern "C" fn fpga_rust_scan_verilog_long_lines(
     len: usize,
     threshold: usize,
 ) -> *mut FpgaLongLinesResultC {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    match catch_unwind(AssertUnwindSafe(|| {
         let hits = scan_verilog_long_lines(input_bytes(ptr, len), threshold);
         let matches_len = hits.len();
         let matches = if matches_len == 0 {
@@ -477,12 +475,10 @@ pub unsafe extern "C" fn fpga_rust_scan_verilog_long_lines(
             matches,
             matches_len,
         }
-    }))
-    .unwrap_or(FpgaLongLinesResultC {
-        matches: ptr::null_mut(),
-        matches_len: 0,
-    });
-    Box::into_raw(Box::new(out))
+    })) {
+        Ok(out) => Box::into_raw(Box::new(out)),
+        Err(_) => ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -507,7 +503,7 @@ pub unsafe extern "C" fn fpga_rust_eval_header_policy(
     reqs_ptr: *const FpgaHeaderKeywordC,
     reqs_len: usize,
 ) -> *mut FpgaHeaderPolicyResultC {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    match catch_unwind(AssertUnwindSafe(|| {
         let mut reqs = Vec::with_capacity(reqs_len);
         if !reqs_ptr.is_null() && reqs_len > 0 {
             let raw_reqs = slice::from_raw_parts(reqs_ptr, reqs_len);
@@ -551,14 +547,10 @@ pub unsafe extern "C" fn fpga_rust_eval_header_policy(
             missing_keywords,
             missing_keywords_len,
         }
-    }))
-    .unwrap_or(FpgaHeaderPolicyResultC {
-        status: 0,
-        missing_header: 0,
-        missing_keywords: ptr::null_mut(),
-        missing_keywords_len: 0,
-    });
-    Box::into_raw(Box::new(out))
+    })) {
+        Ok(out) => Box::into_raw(Box::new(out)),
+        Err(_) => ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -585,7 +577,7 @@ pub unsafe extern "C" fn fpga_rust_analyze_files_batch(
     inputs_ptr: *const FpgaFileBatchInputC,
     inputs_len: usize,
 ) -> *mut FpgaFileBatchResultC {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    match catch_unwind(AssertUnwindSafe(|| {
         if inputs_ptr.is_null() || inputs_len == 0 {
             return FpgaFileBatchResultC {
                 items: ptr::null_mut(),
@@ -633,12 +625,10 @@ pub unsafe extern "C" fn fpga_rust_analyze_files_batch(
             p
         };
         FpgaFileBatchResultC { items, items_len }
-    }))
-    .unwrap_or(FpgaFileBatchResultC {
-        items: ptr::null_mut(),
-        items_len: 0,
-    });
-    Box::into_raw(Box::new(out))
+    })) {
+        Ok(out) => Box::into_raw(Box::new(out)),
+        Err(_) => ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -862,27 +852,31 @@ pub unsafe extern "C" fn fpga_rust_free_yosys_result(ptr_res: *mut FpgaYosysAnal
 // Iterative Tarjan SCC + Cycle Detection (fpga_engine::graph)
 // ============================================================================
 
-#[no_mangle]
-pub unsafe extern "C" fn fpga_rust_find_graph_cycles(
+fn find_graph_cycles_impl(
     node_count: usize,
     edge_from: *const u32,
     edge_to: *const u32,
     edge_count: usize,
+    run_detector: impl FnOnce(usize, &[Vec<usize>]) -> Vec<Vec<usize>>,
 ) -> *mut FpgaGraphCyclesResultC {
-    let out = catch_unwind(AssertUnwindSafe(|| {
+    if edge_count > 0 && (edge_from.is_null() || edge_to.is_null()) {
+        return ptr::null_mut();
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
         let mut adj = vec![Vec::new(); node_count];
-        if edge_count > 0 && !edge_from.is_null() && !edge_to.is_null() {
-            let froms = slice::from_raw_parts(edge_from, edge_count);
-            let tos = slice::from_raw_parts(edge_to, edge_count);
+        if edge_count > 0 {
+            let froms = unsafe { slice::from_raw_parts(edge_from, edge_count) };
+            let tos = unsafe { slice::from_raw_parts(edge_to, edge_count) };
             for (&u, &v) in froms.iter().zip(tos.iter()) {
                 let ui = u as usize;
                 let vi = v as usize;
-                if ui < node_count && vi < node_count {
-                    adj[ui].push(vi);
+                if ui >= node_count || vi >= node_count {
+                    panic!("graph edge endpoint out of bounds");
                 }
+                adj[ui].push(vi);
             }
         }
-        let raw_cycles = find_cycles_dedup_by_nodes(node_count, &adj);
+        let raw_cycles = run_detector(node_count, &adj);
         let cycles_vec: Vec<FpgaGraphCycleC> = raw_cycles
             .into_iter()
             .map(|c| {
@@ -904,12 +898,36 @@ pub unsafe extern "C" fn fpga_rust_find_graph_cycles(
             p
         };
         FpgaGraphCyclesResultC { cycles, cycles_len }
-    }))
-    .unwrap_or(FpgaGraphCyclesResultC {
-        cycles: ptr::null_mut(),
-        cycles_len: 0,
-    });
-    Box::into_raw(Box::new(out))
+    })) {
+        Ok(out) => Box::into_raw(Box::new(out)),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_find_graph_cycles(
+    node_count: usize,
+    edge_from: *const u32,
+    edge_to: *const u32,
+    edge_count: usize,
+) -> *mut FpgaGraphCyclesResultC {
+    #[cfg(feature = "test-panic-injection")]
+    if std::env::var_os("FPGA_TEST_INJECT_GRAPH_CYCLES_PANIC").is_some() {
+        return find_graph_cycles_impl(
+            node_count,
+            edge_from,
+            edge_to,
+            edge_count,
+            |_, _| panic!("m3_b_r05_test_only_injected_graph_cycles_panic"),
+        );
+    }
+    find_graph_cycles_impl(
+        node_count,
+        edge_from,
+        edge_to,
+        edge_count,
+        find_cycles_dedup_by_nodes,
+    )
 }
 
 #[no_mangle]
@@ -924,6 +942,876 @@ pub unsafe extern "C" fn fpga_rust_free_graph_cycles(ptr_res: *mut FpgaGraphCycl
             if !c.nodes.is_null() && c.nodes_len > 0 {
                 let _ = Box::from_raw(slice::from_raw_parts_mut(c.nodes, c.nodes_len));
             }
+        }
+    }
+}
+
+// ============================================================================
+// Independent Versioned Persistent L2 Cache C ABI (CACHE_ABI_VERSION = 1)
+// Global FPGA_RUST_ABI_VERSION remains 3 untouched.
+// ============================================================================
+
+#[inline]
+fn alloc_c_string(s: &str) -> *mut c_char {
+    to_c_string_sanitized(s)
+}
+
+pub const FPGA_CACHE_STATUS_OK: i32 = 0;
+pub const FPGA_CACHE_STATUS_MISS: i32 = 1;
+pub const FPGA_CACHE_STATUS_STALE: i32 = 2;
+pub const FPGA_CACHE_STATUS_CORRUPT: i32 = 3;
+pub const FPGA_CACHE_STATUS_BUDGET_REJECTED: i32 = 4;
+pub const FPGA_CACHE_STATUS_LOCK_TIMEOUT: i32 = 5;
+pub const FPGA_CACHE_STATUS_UNAVAILABLE: i32 = 6;
+pub const FPGA_CACHE_STATUS_ABI_MISMATCH: i32 = 7;
+pub const FPGA_CACHE_STATUS_INVALID_INPUT: i32 = 8;
+pub const FPGA_CACHE_STATUS_INTERNAL_ERROR: i32 = 9;
+
+#[repr(C)]
+pub struct FpgaCacheTextResultC {
+    pub status: i32,
+    pub json_text: *mut c_char,
+    pub error: *mut c_char,
+}
+
+#[repr(C)]
+pub struct FpgaCacheLookupResultC {
+    pub status: i32,
+    pub status_code_str: *mut c_char,
+    pub reason: *mut c_char,
+    pub payload_ptr: *mut u8,
+    pub payload_len: usize,
+    pub payload_sha256: *mut c_char,
+    pub dep_count: usize,
+    pub neg_probe_count: usize,
+    pub modules_elaborated: u64,
+    pub blackbox_modules: u64,
+    pub lookup_ms: f64,
+    pub dep_verify_ms: f64,
+    pub hash_ms: f64,
+    pub read_ms: f64,
+}
+
+#[repr(C)]
+pub struct FpgaCacheCommitResultC {
+    pub status: i32,
+    pub status_code_str: *mut c_char,
+    pub reason: *mut c_char,
+    pub written_bytes: u64,
+    pub total_cache_bytes: u64,
+    pub evicted_entries: u64,
+    pub write_ms: f64,
+    pub hash_ms: f64,
+}
+
+pub struct FpgaCacheLockHandleC {
+    _guard: fpga_cache::fs_sec::KeyLock,
+}
+
+#[derive(serde::Deserialize)]
+struct CacheCfgWire {
+    cache_dir: String,
+    #[serde(default)]
+    max_total_bytes: Option<u64>,
+    #[serde(default)]
+    max_entry_bytes: Option<u64>,
+    #[serde(default)]
+    lock_timeout_ms: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct ToolLookupReqWire {
+    tool_key_sha256: String,
+    exe_sha256: String,
+    exe_canonical_path: String,
+    env_fingerprint: String,
+}
+
+fn parse_cache_cfg(ptr_b: *const u8, len: usize) -> Result<fpga_cache::CacheConfig, String> {
+    if ptr_b.is_null() || len == 0 || len > 1024 * 1024 {
+        return Err("invalid cache config json length".to_string());
+    }
+    let bytes = unsafe { slice::from_raw_parts(ptr_b, len) };
+    let wire: CacheCfgWire =
+        serde_json::from_slice(bytes).map_err(|e| format!("bad cache config json: {}", e))?;
+    let mut cfg = fpga_cache::CacheConfig::new(wire.cache_dir);
+    if let Some(v) = wire.max_total_bytes {
+        cfg.max_total_bytes = v;
+    }
+    if let Some(v) = wire.max_entry_bytes {
+        cfg.max_entry_bytes = v;
+    }
+    if let Some(v) = wire.lock_timeout_ms {
+        cfg.lock_timeout_ms = v;
+    }
+    Ok(cfg)
+}
+
+unsafe fn bytes_to_str<'a>(ptr_b: *const u8, len: usize) -> Result<&'a str, String> {
+    if ptr_b.is_null() {
+        return Err("null utf8 buffer".to_string());
+    }
+    if len == 0 {
+        return Ok("");
+    }
+    let s = slice::from_raw_parts(ptr_b, len);
+    std::str::from_utf8(s).map_err(|e| format!("invalid utf8: {}", e))
+}
+
+#[no_mangle]
+pub extern "C" fn fpga_rust_cache_abi_version() -> u32 {
+    fpga_cache::CACHE_ABI_VERSION
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_sha256_bytes(
+    expected_cache_abi: u32,
+    data_ptr: *const u8,
+    data_len: usize,
+    out_hex_65: *mut c_char,
+) -> i32 {
+    if expected_cache_abi != fpga_cache::CACHE_ABI_VERSION {
+        return FPGA_CACHE_STATUS_ABI_MISMATCH;
+    }
+    if out_hex_65.is_null() || (data_len > 0 && data_ptr.is_null()) {
+        return FPGA_CACHE_STATUS_INVALID_INPUT;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let data = if data_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(data_ptr, data_len)
+        };
+        let hex = fpga_cache::sha256::sha256_hex(data);
+        ptr::copy_nonoverlapping(hex.as_ptr(), out_hex_65 as *mut u8, 64);
+        *out_hex_65.add(64) = 0;
+        FPGA_CACHE_STATUS_OK
+    }))
+    .unwrap_or(FPGA_CACHE_STATUS_INTERNAL_ERROR)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_sha256_file(
+    expected_cache_abi: u32,
+    path_utf8_ptr: *const u8,
+    path_utf8_len: usize,
+    out_hex_65: *mut c_char,
+    out_size: *mut u64,
+) -> i32 {
+    if expected_cache_abi != fpga_cache::CACHE_ABI_VERSION {
+        return FPGA_CACHE_STATUS_ABI_MISMATCH;
+    }
+    if out_hex_65.is_null() || path_utf8_ptr.is_null() || path_utf8_len == 0 {
+        return FPGA_CACHE_STATUS_INVALID_INPUT;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let p_str = match bytes_to_str(path_utf8_ptr, path_utf8_len) {
+            Ok(s) => s,
+            Err(_) => return FPGA_CACHE_STATUS_INVALID_INPUT,
+        };
+        match fpga_cache::sha256::sha256_file_hex(std::path::Path::new(p_str)) {
+            Ok((hex, sz)) => {
+                ptr::copy_nonoverlapping(hex.as_ptr(), out_hex_65 as *mut u8, 64);
+                *out_hex_65.add(64) = 0;
+                if !out_size.is_null() {
+                    *out_size = sz;
+                }
+                FPGA_CACHE_STATUS_OK
+            }
+            Err(_) => FPGA_CACHE_STATUS_UNAVAILABLE,
+        }
+    }))
+    .unwrap_or(FPGA_CACHE_STATUS_INTERNAL_ERROR)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_snapshot_dep(
+    expected_cache_abi: u32,
+    raw_path_ptr: *const u8,
+    raw_path_len: usize,
+    open_path_ptr: *const u8,
+    open_path_len: usize,
+) -> *mut FpgaCacheTextResultC {
+    let out = if expected_cache_abi != fpga_cache::CACHE_ABI_VERSION {
+        FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_ABI_MISMATCH,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("cache abi version mismatch"),
+        }
+    } else {
+        catch_unwind(AssertUnwindSafe(|| {
+            let raw_s = match bytes_to_str(raw_path_ptr, raw_path_len) {
+                Ok(s) => s,
+                Err(e) => {
+                    return FpgaCacheTextResultC {
+                        status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                        json_text: ptr::null_mut(),
+                        error: alloc_c_string(&e),
+                    };
+                }
+            };
+            let open_s = match bytes_to_str(open_path_ptr, open_path_len) {
+                Ok(s) => s,
+                Err(e) => {
+                    return FpgaCacheTextResultC {
+                        status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                        json_text: ptr::null_mut(),
+                        error: alloc_c_string(&e),
+                    };
+                }
+            };
+            match fpga_cache::snapshot_dependency(raw_s, std::path::Path::new(open_s)) {
+                Ok(dep) => match serde_json::to_string(&dep) {
+                    Ok(js) => FpgaCacheTextResultC {
+                        status: FPGA_CACHE_STATUS_OK,
+                        json_text: alloc_c_string(&js),
+                        error: ptr::null_mut(),
+                    },
+                    Err(e) => FpgaCacheTextResultC {
+                        status: FPGA_CACHE_STATUS_INTERNAL_ERROR,
+                        json_text: ptr::null_mut(),
+                        error: alloc_c_string(&e.to_string()),
+                    },
+                },
+                Err(e) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_UNAVAILABLE,
+                    json_text: ptr::null_mut(),
+                    error: alloc_c_string(&e),
+                },
+            }
+        }))
+        .unwrap_or_else(|_| FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_INTERNAL_ERROR,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("panic in fpga_rust_cache_snapshot_dep"),
+        })
+    };
+    Box::into_raw(Box::new(out))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_tool_lookup(
+    expected_cache_abi: u32,
+    cfg_json_ptr: *const u8,
+    cfg_json_len: usize,
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+) -> *mut FpgaCacheTextResultC {
+    let out = if expected_cache_abi != fpga_cache::CACHE_ABI_VERSION {
+        FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_ABI_MISMATCH,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("cache abi version mismatch"),
+        }
+    } else {
+        catch_unwind(AssertUnwindSafe(|| {
+            let cfg = match parse_cache_cfg(cfg_json_ptr, cfg_json_len) {
+                Ok(c) => c,
+                Err(e) => {
+                    return FpgaCacheTextResultC {
+                        status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                        json_text: ptr::null_mut(),
+                        error: alloc_c_string(&e),
+                    };
+                }
+            };
+            if req_json_ptr.is_null() || req_json_len == 0 || req_json_len > 1024 * 1024 {
+                return FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                    json_text: ptr::null_mut(),
+                    error: alloc_c_string("invalid tool lookup req"),
+                };
+            }
+            let req: ToolLookupReqWire =
+                match serde_json::from_slice(slice::from_raw_parts(req_json_ptr, req_json_len)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return FpgaCacheTextResultC {
+                            status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                            json_text: ptr::null_mut(),
+                            error: alloc_c_string(&e.to_string()),
+                        };
+                    }
+                };
+            match fpga_cache::tool_lookup(
+                &cfg,
+                &req.tool_key_sha256,
+                &req.exe_sha256,
+                &req.exe_canonical_path,
+                &req.env_fingerprint,
+            ) {
+                Ok(Some(rec)) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_OK,
+                    json_text: alloc_c_string(&serde_json::to_string(&rec).unwrap_or_default()),
+                    error: ptr::null_mut(),
+                },
+                Ok(None) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_MISS,
+                    json_text: ptr::null_mut(),
+                    error: ptr::null_mut(),
+                },
+                Err(e) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_UNAVAILABLE,
+                    json_text: ptr::null_mut(),
+                    error: alloc_c_string(&e),
+                },
+            }
+        }))
+        .unwrap_or_else(|_| FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_INTERNAL_ERROR,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("panic in fpga_rust_cache_tool_lookup"),
+        })
+    };
+    Box::into_raw(Box::new(out))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_tool_store(
+    expected_cache_abi: u32,
+    cfg_json_ptr: *const u8,
+    cfg_json_len: usize,
+    rec_json_ptr: *const u8,
+    rec_json_len: usize,
+) -> *mut FpgaCacheTextResultC {
+    let out = if expected_cache_abi != fpga_cache::CACHE_ABI_VERSION {
+        FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_ABI_MISMATCH,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("cache abi version mismatch"),
+        }
+    } else {
+        catch_unwind(AssertUnwindSafe(|| {
+            let cfg = match parse_cache_cfg(cfg_json_ptr, cfg_json_len) {
+                Ok(c) => c,
+                Err(e) => {
+                    return FpgaCacheTextResultC {
+                        status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                        json_text: ptr::null_mut(),
+                        error: alloc_c_string(&e),
+                    };
+                }
+            };
+            if rec_json_ptr.is_null() || rec_json_len == 0 || rec_json_len > 1024 * 1024 {
+                return FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                    json_text: ptr::null_mut(),
+                    error: alloc_c_string("invalid tool record json"),
+                };
+            }
+            let rec: fpga_cache::ToolCapabilityRecord =
+                match serde_json::from_slice(slice::from_raw_parts(rec_json_ptr, rec_json_len)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return FpgaCacheTextResultC {
+                            status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                            json_text: ptr::null_mut(),
+                            error: alloc_c_string(&e.to_string()),
+                        };
+                    }
+                };
+            match fpga_cache::tool_store(&cfg, rec) {
+                Ok(()) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_OK,
+                    json_text: ptr::null_mut(),
+                    error: ptr::null_mut(),
+                },
+                Err(e) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_UNAVAILABLE,
+                    json_text: ptr::null_mut(),
+                    error: alloc_c_string(&e),
+                },
+            }
+        }))
+        .unwrap_or_else(|_| FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_INTERNAL_ERROR,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("panic in fpga_rust_cache_tool_store"),
+        })
+    };
+    Box::into_raw(Box::new(out))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_hint_lookup(
+    expected_cache_abi: u32,
+    cfg_json_ptr: *const u8,
+    cfg_json_len: usize,
+    synth_key_ptr: *const u8,
+    synth_key_len: usize,
+    tool_key_ptr: *const u8,
+    tool_key_len: usize,
+) -> *mut FpgaCacheTextResultC {
+    let out = if expected_cache_abi != fpga_cache::CACHE_ABI_VERSION {
+        FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_ABI_MISMATCH,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("cache abi version mismatch"),
+        }
+    } else {
+        catch_unwind(AssertUnwindSafe(|| {
+            let cfg = match parse_cache_cfg(cfg_json_ptr, cfg_json_len) {
+                Ok(c) => c,
+                Err(e) => {
+                    return FpgaCacheTextResultC {
+                        status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                        json_text: ptr::null_mut(),
+                        error: alloc_c_string(&e),
+                    };
+                }
+            };
+            let sk = match bytes_to_str(synth_key_ptr, synth_key_len) {
+                Ok(s) => s,
+                Err(e) => {
+                    return FpgaCacheTextResultC {
+                        status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                        json_text: ptr::null_mut(),
+                        error: alloc_c_string(&e),
+                    };
+                }
+            };
+            let tk = match bytes_to_str(tool_key_ptr, tool_key_len) {
+                Ok(s) => s,
+                Err(e) => {
+                    return FpgaCacheTextResultC {
+                        status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                        json_text: ptr::null_mut(),
+                        error: alloc_c_string(&e),
+                    };
+                }
+            };
+            match fpga_cache::hint_lookup(&cfg, sk, tk) {
+                Ok(Some(rec)) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_OK,
+                    json_text: alloc_c_string(&serde_json::to_string(&rec).unwrap_or_default()),
+                    error: ptr::null_mut(),
+                },
+                Ok(None) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_MISS,
+                    json_text: ptr::null_mut(),
+                    error: ptr::null_mut(),
+                },
+                Err(e) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_UNAVAILABLE,
+                    json_text: ptr::null_mut(),
+                    error: alloc_c_string(&e),
+                },
+            }
+        }))
+        .unwrap_or_else(|_| FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_INTERNAL_ERROR,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("panic in fpga_rust_cache_hint_lookup"),
+        })
+    };
+    Box::into_raw(Box::new(out))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_hint_store(
+    expected_cache_abi: u32,
+    cfg_json_ptr: *const u8,
+    cfg_json_len: usize,
+    rec_json_ptr: *const u8,
+    rec_json_len: usize,
+) -> *mut FpgaCacheTextResultC {
+    let out = if expected_cache_abi != fpga_cache::CACHE_ABI_VERSION {
+        FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_ABI_MISMATCH,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("cache abi version mismatch"),
+        }
+    } else {
+        catch_unwind(AssertUnwindSafe(|| {
+            let cfg = match parse_cache_cfg(cfg_json_ptr, cfg_json_len) {
+                Ok(c) => c,
+                Err(e) => {
+                    return FpgaCacheTextResultC {
+                        status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                        json_text: ptr::null_mut(),
+                        error: alloc_c_string(&e),
+                    };
+                }
+            };
+            if rec_json_ptr.is_null() || rec_json_len == 0 || rec_json_len > 16 * 1024 * 1024 {
+                return FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                    json_text: ptr::null_mut(),
+                    error: alloc_c_string("invalid hint record json"),
+                };
+            }
+            let rec: fpga_cache::HintRecord =
+                match serde_json::from_slice(slice::from_raw_parts(rec_json_ptr, rec_json_len)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return FpgaCacheTextResultC {
+                            status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                            json_text: ptr::null_mut(),
+                            error: alloc_c_string(&e.to_string()),
+                        };
+                    }
+                };
+            match fpga_cache::hint_store(&cfg, rec) {
+                Ok(()) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_OK,
+                    json_text: ptr::null_mut(),
+                    error: ptr::null_mut(),
+                },
+                Err(e) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_UNAVAILABLE,
+                    json_text: ptr::null_mut(),
+                    error: alloc_c_string(&e),
+                },
+            }
+        }))
+        .unwrap_or_else(|_| FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_INTERNAL_ERROR,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("panic in fpga_rust_cache_hint_store"),
+        })
+    };
+    Box::into_raw(Box::new(out))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_free_text_result(ptr_res: *mut FpgaCacheTextResultC) {
+    if ptr_res.is_null() {
+        return;
+    }
+    let res = Box::from_raw(ptr_res);
+    free_c_string(res.json_text);
+    free_c_string(res.error);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_lock_acquire(
+    expected_cache_abi: u32,
+    cfg_json_ptr: *const u8,
+    cfg_json_len: usize,
+    synth_key_ptr: *const u8,
+    synth_key_len: usize,
+    out_status: *mut i32,
+    out_wait_ms: *mut f64,
+) -> *mut FpgaCacheLockHandleC {
+    let t0 = std::time::Instant::now();
+    if expected_cache_abi != fpga_cache::CACHE_ABI_VERSION {
+        if !out_status.is_null() {
+            *out_status = FPGA_CACHE_STATUS_ABI_MISMATCH;
+        }
+        return ptr::null_mut();
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let cfg = match parse_cache_cfg(cfg_json_ptr, cfg_json_len) {
+            Ok(c) => c,
+            Err(_) => return (FPGA_CACHE_STATUS_INVALID_INPUT, ptr::null_mut()),
+        };
+        let sk = match bytes_to_str(synth_key_ptr, synth_key_len) {
+            Ok(s) => s,
+            Err(_) => return (FPGA_CACHE_STATUS_INVALID_INPUT, ptr::null_mut()),
+        };
+        match fpga_cache::acquire_key_lock(&cfg, sk) {
+            Ok(Some(guard)) => (
+                FPGA_CACHE_STATUS_OK,
+                Box::into_raw(Box::new(FpgaCacheLockHandleC { _guard: guard })),
+            ),
+            Ok(None) => (FPGA_CACHE_STATUS_LOCK_TIMEOUT, ptr::null_mut()),
+            Err(_) => (FPGA_CACHE_STATUS_UNAVAILABLE, ptr::null_mut()),
+        }
+    }))
+    .unwrap_or((FPGA_CACHE_STATUS_INTERNAL_ERROR, ptr::null_mut()));
+
+    if !out_status.is_null() {
+        *out_status = res.0;
+    }
+    if !out_wait_ms.is_null() {
+        *out_wait_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    }
+    res.1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_lock_release(handle: *mut FpgaCacheLockHandleC) {
+    if !handle.is_null() {
+        let _ = Box::from_raw(handle);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_entry_lookup(
+    expected_cache_abi: u32,
+    cfg_json_ptr: *const u8,
+    cfg_json_len: usize,
+    synth_key_ptr: *const u8,
+    synth_key_len: usize,
+    tool_key_ptr: *const u8,
+    tool_key_len: usize,
+) -> *mut FpgaCacheLookupResultC {
+    let empty_err = |st: i32, code: &str, msg: &str| FpgaCacheLookupResultC {
+        status: st,
+        status_code_str: alloc_c_string(code),
+        reason: alloc_c_string(msg),
+        payload_ptr: ptr::null_mut(),
+        payload_len: 0,
+        payload_sha256: ptr::null_mut(),
+        dep_count: 0,
+        neg_probe_count: 0,
+        modules_elaborated: 0,
+        blackbox_modules: 0,
+        lookup_ms: 0.0,
+        dep_verify_ms: 0.0,
+        hash_ms: 0.0,
+        read_ms: 0.0,
+    };
+
+    let out = if expected_cache_abi != fpga_cache::CACHE_ABI_VERSION {
+        empty_err(FPGA_CACHE_STATUS_ABI_MISMATCH, "abi_mismatch", "cache abi version mismatch")
+    } else {
+        catch_unwind(AssertUnwindSafe(|| {
+            let cfg = match parse_cache_cfg(cfg_json_ptr, cfg_json_len) {
+                Ok(c) => c,
+                Err(e) => return empty_err(FPGA_CACHE_STATUS_INVALID_INPUT, "invalid_input", &e),
+            };
+            let sk = match bytes_to_str(synth_key_ptr, synth_key_len) {
+                Ok(s) => s,
+                Err(e) => return empty_err(FPGA_CACHE_STATUS_INVALID_INPUT, "invalid_input", &e),
+            };
+            let tk = match bytes_to_str(tool_key_ptr, tool_key_len) {
+                Ok(s) => s,
+                Err(e) => return empty_err(FPGA_CACHE_STATUS_INVALID_INPUT, "invalid_input", &e),
+            };
+            let o = fpga_cache::entry_lookup(&cfg, sk, tk);
+            let st_code = match o.status {
+                fpga_cache::LookupStatus::Hit => FPGA_CACHE_STATUS_OK,
+                fpga_cache::LookupStatus::Miss => FPGA_CACHE_STATUS_MISS,
+                fpga_cache::LookupStatus::StaleDepChanged
+                | fpga_cache::LookupStatus::StaleDepMissing
+                | fpga_cache::LookupStatus::StaleSymlinkChanged
+                | fpga_cache::LookupStatus::StaleNegativeProbeHit => FPGA_CACHE_STATUS_STALE,
+                fpga_cache::LookupStatus::Corrupt => FPGA_CACHE_STATUS_CORRUPT,
+                fpga_cache::LookupStatus::BudgetRejected => FPGA_CACHE_STATUS_BUDGET_REJECTED,
+                fpga_cache::LookupStatus::CacheUnavailable => FPGA_CACHE_STATUS_UNAVAILABLE,
+            };
+            let payload_len = o.payload.len();
+            let payload_ptr = if payload_len == 0 {
+                ptr::null_mut()
+            } else {
+                let mut boxed = o.payload.into_boxed_slice();
+                let p = boxed.as_mut_ptr();
+                std::mem::forget(boxed);
+                p
+            };
+            FpgaCacheLookupResultC {
+                status: st_code,
+                status_code_str: alloc_c_string(o.status.as_str()),
+                reason: alloc_c_string(&o.reason),
+                payload_ptr,
+                payload_len,
+                payload_sha256: if o.payload_sha256.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    alloc_c_string(&o.payload_sha256)
+                },
+                dep_count: o.dep_count,
+                neg_probe_count: o.neg_probe_count,
+                modules_elaborated: o.modules_elaborated,
+                blackbox_modules: o.blackbox_modules,
+                lookup_ms: o.lookup_ms,
+                dep_verify_ms: o.dep_verify_ms,
+                hash_ms: o.hash_ms,
+                read_ms: o.read_ms,
+            }
+        }))
+        .unwrap_or_else(|_| {
+            empty_err(FPGA_CACHE_STATUS_INTERNAL_ERROR, "internal_error", "panic in entry_lookup")
+        })
+    };
+    Box::into_raw(Box::new(out))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_free_lookup_result(ptr_res: *mut FpgaCacheLookupResultC) {
+    if ptr_res.is_null() {
+        return;
+    }
+    let res = Box::from_raw(ptr_res);
+    free_c_string(res.status_code_str);
+    free_c_string(res.reason);
+    free_c_string(res.payload_sha256);
+    if !res.payload_ptr.is_null() && res.payload_len > 0 {
+        let _ = Box::from_raw(slice::from_raw_parts_mut(res.payload_ptr, res.payload_len));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_entry_commit(
+    expected_cache_abi: u32,
+    cfg_json_ptr: *const u8,
+    cfg_json_len: usize,
+    manifest_json_ptr: *const u8,
+    manifest_json_len: usize,
+    payload_ptr: *const u8,
+    payload_len: usize,
+) -> *mut FpgaCacheCommitResultC {
+    let empty_err = |st: i32, code: &str, msg: &str| FpgaCacheCommitResultC {
+        status: st,
+        status_code_str: alloc_c_string(code),
+        reason: alloc_c_string(msg),
+        written_bytes: 0,
+        total_cache_bytes: 0,
+        evicted_entries: 0,
+        write_ms: 0.0,
+        hash_ms: 0.0,
+    };
+
+    let out = if expected_cache_abi != fpga_cache::CACHE_ABI_VERSION {
+        empty_err(FPGA_CACHE_STATUS_ABI_MISMATCH, "abi_mismatch", "cache abi version mismatch")
+    } else {
+        catch_unwind(AssertUnwindSafe(|| {
+            let cfg = match parse_cache_cfg(cfg_json_ptr, cfg_json_len) {
+                Ok(c) => c,
+                Err(e) => return empty_err(FPGA_CACHE_STATUS_INVALID_INPUT, "invalid_input", &e),
+            };
+            if manifest_json_ptr.is_null()
+                || manifest_json_len == 0
+                || manifest_json_len > fpga_cache::MAX_MANIFEST_BYTES as usize
+            {
+                return empty_err(FPGA_CACHE_STATUS_INVALID_INPUT, "invalid_input", "invalid manifest len");
+            }
+            if payload_ptr.is_null() || payload_len == 0 {
+                return empty_err(FPGA_CACHE_STATUS_INVALID_INPUT, "invalid_input", "empty payload");
+            }
+            let manifest: fpga_cache::EntryManifest = match serde_json::from_slice(
+                slice::from_raw_parts(manifest_json_ptr, manifest_json_len),
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    return empty_err(
+                        FPGA_CACHE_STATUS_INVALID_INPUT,
+                        "invalid_input",
+                        &format!("manifest parse err: {}", e),
+                    )
+                }
+            };
+            let payload = slice::from_raw_parts(payload_ptr, payload_len);
+            let o = fpga_cache::entry_commit(&cfg, manifest, payload);
+            let st_code = match o.status {
+                fpga_cache::CommitStatus::Committed => FPGA_CACHE_STATUS_OK,
+                fpga_cache::CommitStatus::SkippedTooLarge
+                | fpga_cache::CommitStatus::SkippedBudgetInsufficient => FPGA_CACHE_STATUS_BUDGET_REJECTED,
+                fpga_cache::CommitStatus::IoError => FPGA_CACHE_STATUS_UNAVAILABLE,
+                fpga_cache::CommitStatus::InvalidInput => FPGA_CACHE_STATUS_INVALID_INPUT,
+            };
+            FpgaCacheCommitResultC {
+                status: st_code,
+                status_code_str: alloc_c_string(o.status.as_str()),
+                reason: alloc_c_string(&o.reason),
+                written_bytes: o.written_bytes,
+                total_cache_bytes: o.total_cache_bytes,
+                evicted_entries: o.evicted_entries,
+                write_ms: o.write_ms,
+                hash_ms: o.hash_ms,
+            }
+        }))
+        .unwrap_or_else(|_| {
+            empty_err(FPGA_CACHE_STATUS_INTERNAL_ERROR, "internal_error", "panic in entry_commit")
+        })
+    };
+    Box::into_raw(Box::new(out))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_free_commit_result(ptr_res: *mut FpgaCacheCommitResultC) {
+    if ptr_res.is_null() {
+        return;
+    }
+    let res = Box::from_raw(ptr_res);
+    free_c_string(res.status_code_str);
+    free_c_string(res.reason);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fpga_rust_cache_inspect_usage(
+    expected_cache_abi: u32,
+    cfg_json_ptr: *const u8,
+    cfg_json_len: usize,
+    reclaim_dead: u8,
+) -> *mut FpgaCacheTextResultC {
+    let out = if expected_cache_abi != fpga_cache::CACHE_ABI_VERSION {
+        FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_ABI_MISMATCH,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("cache abi version mismatch"),
+        }
+    } else {
+        catch_unwind(AssertUnwindSafe(|| {
+            let cfg = match parse_cache_cfg(cfg_json_ptr, cfg_json_len) {
+                Ok(c) => c,
+                Err(e) => {
+                    return FpgaCacheTextResultC {
+                        status: FPGA_CACHE_STATUS_INVALID_INPUT,
+                        json_text: ptr::null_mut(),
+                        error: alloc_c_string(&e),
+                    };
+                }
+            };
+            match fpga_cache::inspect_usage(&cfg, reclaim_dead != 0) {
+                Ok(stats) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_OK,
+                    json_text: alloc_c_string(&serde_json::to_string(&stats).unwrap_or_default()),
+                    error: ptr::null_mut(),
+                },
+                Err(e) => FpgaCacheTextResultC {
+                    status: FPGA_CACHE_STATUS_UNAVAILABLE,
+                    json_text: ptr::null_mut(),
+                    error: alloc_c_string(&e),
+                },
+            }
+        }))
+        .unwrap_or_else(|_| FpgaCacheTextResultC {
+            status: FPGA_CACHE_STATUS_INTERNAL_ERROR,
+            json_text: ptr::null_mut(),
+            error: alloc_c_string("panic in fpga_rust_cache_inspect_usage"),
+        })
+    };
+    Box::into_raw(Box::new(out))
+}
+
+#[cfg(test)]
+mod cache_ffi_tests {
+    use super::*;
+
+    #[test]
+    fn cache_abi_version_independent_and_mismatch_rejected() {
+        assert_eq!(fpga_rust_abi_version(), 3);
+        assert_eq!(fpga_rust_cache_abi_version(), 1);
+        let mut hex_buf = [0 as c_char; 65];
+        let st_bad = unsafe {
+            fpga_rust_cache_sha256_bytes(999, b"abc".as_ptr(), 3, hex_buf.as_mut_ptr())
+        };
+        assert_eq!(st_bad, FPGA_CACHE_STATUS_ABI_MISMATCH);
+
+        let st_ok = unsafe {
+            fpga_rust_cache_sha256_bytes(1, b"abc".as_ptr(), 3, hex_buf.as_mut_ptr())
+        };
+        assert_eq!(st_ok, FPGA_CACHE_STATUS_OK);
+        let hex_s = unsafe { CStr::from_ptr(hex_buf.as_ptr()) }.to_str().unwrap();
+        assert_eq!(hex_s, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        let lookup_bad = unsafe {
+            fpga_rust_cache_entry_lookup(
+                999,
+                b"{}".as_ptr(),
+                2,
+                b"a".as_ptr(),
+                1,
+                b"b".as_ptr(),
+                1,
+            )
+        };
+        assert!(!lookup_bad.is_null());
+        unsafe {
+            assert_eq!((*lookup_bad).status, FPGA_CACHE_STATUS_ABI_MISMATCH);
+            fpga_rust_cache_free_lookup_result(lookup_bad);
         }
     }
 }
@@ -965,6 +1853,48 @@ mod tests {
             assert_eq!((*batch_res).items_len, 1);
             assert_eq!((*(*batch_res).items).line_counts.total, 3);
             fpga_rust_free_batch_file_result(batch_res);
+        }
+    }
+
+    #[test]
+    fn ffi_graph_cycles_distinguishes_panic_from_zero_cycles() {
+        unsafe {
+            // 1. Valid acyclic graph -> non-null with cycles_len == 0
+            let from_acyclic = [0u32, 1u32];
+            let to_acyclic = [1u32, 2u32];
+            let ok_zero = fpga_rust_find_graph_cycles(3, from_acyclic.as_ptr(), to_acyclic.as_ptr(), 2);
+            assert!(!ok_zero.is_null());
+            assert_eq!((*ok_zero).cycles_len, 0);
+            assert!((*ok_zero).cycles.is_null());
+            fpga_rust_free_graph_cycles(ok_zero);
+
+            // 2. Valid cyclic graph -> non-null with cycles_len == 1
+            let from_cyc = [0u32, 1u32];
+            let to_cyc = [1u32, 0u32];
+            let ok_cyc = fpga_rust_find_graph_cycles(2, from_cyc.as_ptr(), to_cyc.as_ptr(), 2);
+            assert!(!ok_cyc.is_null());
+            assert_eq!((*ok_cyc).cycles_len, 1);
+            fpga_rust_free_graph_cycles(ok_cyc);
+
+            // 3. Caught panic inside detector -> NULL (never disguised as valid 0 cycles!)
+            let panicking = find_graph_cycles_impl(
+                2,
+                from_acyclic.as_ptr(),
+                to_acyclic.as_ptr(),
+                1,
+                |_, _| panic!("injected test panic"),
+            );
+            assert!(panicking.is_null());
+
+            // 4. Out-of-bounds edge (triggers panic caught by catch_unwind) -> NULL
+            let bad_from = [0u32];
+            let bad_to = [99u32];
+            let oob = fpga_rust_find_graph_cycles(2, bad_from.as_ptr(), bad_to.as_ptr(), 1);
+            assert!(oob.is_null());
+
+            // 5. Invalid null pointers with non-zero edge_count -> NULL
+            let null_in = fpga_rust_find_graph_cycles(2, ptr::null(), ptr::null(), 1);
+            assert!(null_in.is_null());
         }
     }
 }

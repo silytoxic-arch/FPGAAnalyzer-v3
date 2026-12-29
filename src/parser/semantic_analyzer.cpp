@@ -1,6 +1,7 @@
 #include "parser/semantic_analyzer.h"
 
 #include "parser/design_parser.h"
+#include "parser/vhdl_generate_solver.h"
 
 #include <algorithm>
 #include <charconv>
@@ -148,10 +149,386 @@ std::string joinedNames(const std::set<std::string>& names) {
 }
 
 struct AssignmentFlow {
+    struct BitInterval {
+        std::int64_t lo{0};
+        std::int64_t hi{0};
+    };
+    struct BitCoverage {
+        bool whole{false};
+        std::vector<BitInterval> intervals;
+
+        void normalize() {
+            if (intervals.size() <= 1) return;
+            std::sort(intervals.begin(), intervals.end(),
+                      [](const BitInterval& a, const BitInterval& b) {
+                          return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi;
+                      });
+            std::vector<BitInterval> merged;
+            merged.reserve(intervals.size());
+            for (const auto& iv : intervals) {
+                if (merged.empty() || iv.lo > merged.back().hi + 1) {
+                    merged.push_back(iv);
+                } else if (iv.hi > merged.back().hi) {
+                    merged.back().hi = iv.hi;
+                }
+            }
+            intervals = std::move(merged);
+        }
+
+        void addInterval(std::int64_t lo, std::int64_t hi) {
+            if (whole) return;
+            if (lo > hi) std::swap(lo, hi);
+            intervals.push_back({lo, hi});
+            normalize();
+        }
+
+        void addWhole() {
+            whole = true;
+            intervals.clear();
+        }
+
+        bool coversRange(std::int64_t lo, std::int64_t hi) const {
+            if (whole) return true;
+            if (lo > hi) std::swap(lo, hi);
+            for (const auto& iv : intervals) {
+                if (iv.lo <= lo && iv.hi >= hi) return true;
+            }
+            return false;
+        }
+
+        bool coversAllOf(const BitCoverage& required) const {
+            if (whole) return true;
+            if (required.whole) return false;
+            if (required.intervals.empty()) return false;
+            for (const auto& req : required.intervals) {
+                if (!coversRange(req.lo, req.hi)) return false;
+            }
+            return true;
+        }
+
+        bool empty() const { return !whole && intervals.empty(); }
+    };
     std::set<std::string> maybe;
     std::set<std::string> definite;
     std::size_t next{0};
+    std::map<std::string, BitCoverage> definiteBits{};
+    std::map<std::string, BitCoverage> maybeBits{};
 };
+
+void unionBitCoverage(std::map<std::string, AssignmentFlow::BitCoverage>& target,
+                      const std::map<std::string, AssignmentFlow::BitCoverage>& source) {
+    for (const auto& [name, cov] : source) {
+        auto& dst = target[name];
+        if (cov.whole) {
+            dst.addWhole();
+        } else if (!dst.whole && !cov.intervals.empty()) {
+            dst.intervals.insert(dst.intervals.end(), cov.intervals.begin(), cov.intervals.end());
+            dst.normalize();
+        }
+    }
+}
+
+std::map<std::string, AssignmentFlow::BitCoverage> intersectBitCoverage(
+    const std::map<std::string, AssignmentFlow::BitCoverage>& left,
+    const std::map<std::string, AssignmentFlow::BitCoverage>& right) {
+    std::map<std::string, AssignmentFlow::BitCoverage> result;
+    for (const auto& [name, lc] : left) {
+        const auto it = right.find(name);
+        if (it == right.end()) continue;
+        const auto& rc = it->second;
+        AssignmentFlow::BitCoverage merged;
+        if (lc.whole && rc.whole) {
+            merged.whole = true;
+        } else if (lc.whole) {
+            merged = rc;
+        } else if (rc.whole) {
+            merged = lc;
+        } else {
+            for (const auto& la : lc.intervals) {
+                for (const auto& rb : rc.intervals) {
+                    const auto lo = std::max(la.lo, rb.lo);
+                    const auto hi = std::min(la.hi, rb.hi);
+                    if (lo <= hi) merged.intervals.push_back({lo, hi});
+                }
+            }
+            merged.normalize();
+        }
+        if (!merged.empty()) {
+            result.emplace(name, std::move(merged));
+        }
+    }
+    return result;
+}
+
+struct VerilogLValueLeaf {
+    std::size_t nameToken{0};
+    std::string name;
+    bool whole{true};
+    bool dynamicIndex{false};
+    std::int64_t lo{0};
+    std::int64_t hi{0};
+};
+
+struct VerilogLValueParse {
+    std::size_t end{0};
+    std::vector<VerilogLValueLeaf> leaves;
+    bool isConcat{false};
+};
+
+std::optional<std::int64_t> parseSimpleVerilogInt(const std::string& raw) {
+    if (raw.empty()) return std::nullopt;
+    std::string s;
+    for (char c : raw) {
+        if (c != '_') s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    const auto tick = s.find('\'');
+    if (tick == std::string::npos) {
+        try {
+            std::size_t idx = 0;
+            const auto v = std::stoll(s, &idx, 10);
+            if (idx == s.size()) return v;
+        } catch (...) {}
+        return std::nullopt;
+    }
+    std::size_t p = tick + 1;
+    if (p < s.size() && s[p] == 's') ++p;
+    if (p >= s.size()) return std::nullopt;
+    int base = 10;
+    if (s[p] == 'b') base = 2;
+    else if (s[p] == 'o') base = 8;
+    else if (s[p] == 'd') base = 10;
+    else if (s[p] == 'h') base = 16;
+    else return std::nullopt;
+    const auto digits = s.substr(p + 1);
+    if (digits.empty()) return std::nullopt;
+    for (char c : digits) {
+        if (c == 'x' || c == 'z' || c == '?') return std::nullopt;
+    }
+    try {
+        std::size_t idx = 0;
+        const auto v = std::stoll(digits, &idx, base);
+        if (idx == digits.size()) return v;
+    } catch (...) {}
+    return std::nullopt;
+}
+
+bool verilogStatementStartBoundary(const std::vector<HdlToken>& tokens, std::size_t target,
+                                   std::size_t statementBegin) {
+    if (target <= statementBegin) return true;
+    const auto previous = target - 1;
+    if (tokens[previous].text == ";" || tokens[previous].text == ":" ||
+        tokenIs(tokens[previous], "begin") || tokenIs(tokens[previous], "else") ||
+        tokenIs(tokens[previous], "do") || tokenIs(tokens[previous], "forever") ||
+        tokenIs(tokens[previous], "end") || tokenIs(tokens[previous], "endcase") ||
+        tokenIs(tokens[previous], "join") || tokenIs(tokens[previous], "join_any") ||
+        tokenIs(tokens[previous], "join_none")) return true;
+    if (target >= statementBegin + 3 && identifier(tokens[previous]) &&
+        tokens[target - 2].text == ":" && tokenIs(tokens[target - 3], "begin")) return true;
+    if (tokens[previous].text != ")") return false;
+    int depth = 0;
+    for (std::size_t cursor = previous + 1; cursor > statementBegin;) {
+        --cursor;
+        if (tokens[cursor].text == ")") ++depth;
+        else if (tokens[cursor].text == "(" && --depth == 0) {
+            if (cursor == 0) return false;
+            const auto& introducer = tokens[cursor - 1];
+            return tokenIs(introducer, "if") || tokenIs(introducer, "while") ||
+                   tokenIs(introducer, "for") || tokenIs(introducer, "repeat") ||
+                   introducer.text == "@";
+        }
+    }
+    return false;
+}
+
+std::optional<std::int64_t> evalFlowConstInt(
+    const std::vector<HdlToken>& tokens, std::size_t begin, std::size_t end,
+    const std::map<std::string, std::int64_t>* env) {
+    while (begin < end && tokens[begin].text == "(") {
+        const auto after = skipBalanced(tokens, begin, end, "(", ")");
+        if (!after || *after != end) break;
+        ++begin;
+        --end;
+    }
+    if (begin >= end) return std::nullopt;
+    int depth = 0;
+    for (std::size_t i = end; i > begin; --i) {
+        const std::size_t idx = i - 1;
+        const auto& t = tokens[idx].text;
+        if (t == ")" || t == "]" || t == "}") ++depth;
+        else if (t == "(" || t == "[" || t == "{") --depth;
+        else if (depth == 0 && (t == "+" || t == "-") && idx > begin) {
+            const auto& prev = tokens[idx - 1].text;
+            if (prev != "+" && prev != "-" && prev != "*" && prev != "/" && prev != "(") {
+                const auto lv = evalFlowConstInt(tokens, begin, idx, env);
+                const auto rv = evalFlowConstInt(tokens, idx + 1, end, env);
+                if (!lv || !rv) return std::nullopt;
+                return t == "+" ? (*lv + *rv) : (*lv - *rv);
+            }
+        }
+    }
+    depth = 0;
+    for (std::size_t i = end; i > begin; --i) {
+        const std::size_t idx = i - 1;
+        const auto& t = tokens[idx].text;
+        if (t == ")" || t == "]" || t == "}") ++depth;
+        else if (t == "(" || t == "[" || t == "{") --depth;
+        else if (depth == 0 && (t == "*" || t == "/") && idx > begin) {
+            const auto lv = evalFlowConstInt(tokens, begin, idx, env);
+            const auto rv = evalFlowConstInt(tokens, idx + 1, end, env);
+            if (!lv || !rv) return std::nullopt;
+            if (t == "/") {
+                if (*rv == 0) return std::nullopt;
+                return *lv / *rv;
+            }
+            return *lv * *rv;
+        }
+    }
+    if (tokens[begin].text == "-" && begin + 1 < end) {
+        const auto v = evalFlowConstInt(tokens, begin + 1, end, env);
+        return v ? std::optional<std::int64_t>(-*v) : std::nullopt;
+    }
+    if (tokens[begin].text == "+" && begin + 1 < end) {
+        return evalFlowConstInt(tokens, begin + 1, end, env);
+    }
+    if (begin + 1 == end) {
+        if (tokens[begin].kind == HdlTokenKind::Number) {
+            return parseSimpleVerilogInt(tokens[begin].text);
+        }
+        if (tokens[begin].kind == HdlTokenKind::Identifier && env) {
+            if (const auto it = env->find(tokens[begin].text); it != env->end()) {
+                return it->second;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<VerilogLValueParse> parseVerilogLValue(
+    const std::vector<HdlToken>& tokens, std::size_t start, std::size_t limit, int depth = 0,
+    const std::map<std::string, std::int64_t>* env = nullptr) {
+    if (start >= limit || depth > 64) return std::nullopt;
+    if (tokens[start].text == "{") {
+        const auto afterBrace = skipBalanced(tokens, start, limit, "{", "}");
+        if (!afterBrace || *afterBrace <= start + 2) return std::nullopt;
+        VerilogLValueParse res{*afterBrace, {}, true};
+        std::size_t cursor = start + 1;
+        const std::size_t close = *afterBrace - 1;
+        while (cursor < close) {
+            auto sub = parseVerilogLValue(tokens, cursor, close, depth + 1, env);
+            if (!sub) return std::nullopt;
+            res.leaves.insert(res.leaves.end(), sub->leaves.begin(), sub->leaves.end());
+            cursor = sub->end;
+            if (cursor < close) {
+                if (tokens[cursor].text != ",") return std::nullopt;
+                ++cursor;
+                if (cursor >= close) return std::nullopt;
+            }
+        }
+        if (res.leaves.empty()) return std::nullopt;
+        return res;
+    }
+    if (!identifier(tokens[start])) return std::nullopt;
+    VerilogLValueLeaf leaf;
+    leaf.nameToken = start;
+    leaf.name = tokens[start].text;
+    std::size_t cursor = start + 1;
+    bool hasMember = false;
+    std::size_t bracketCount = 0;
+    std::size_t firstBracketOpen = 0, firstBracketEnd = 0;
+    while (cursor < limit) {
+        if (tokens[cursor].text == "[") {
+            const auto after = skipBalanced(tokens, cursor, limit, "[", "]");
+            if (!after) return std::nullopt;
+            if (bracketCount == 0) {
+                firstBracketOpen = cursor;
+                firstBracketEnd = *after;
+            }
+            ++bracketCount;
+            cursor = *after;
+            continue;
+        }
+        if (tokens[cursor].text == "." && cursor + 1 < limit && identifier(tokens[cursor + 1])) {
+            hasMember = true;
+            cursor += 2;
+            continue;
+        }
+        break;
+    }
+    if (bracketCount == 1 && !hasMember) {
+        leaf.whole = false;
+        const std::size_t bStart = firstBracketOpen + 1;
+        const std::size_t bEnd = firstBracketEnd - 1;
+        // Find top-level ':', '+:', or '-:' inside [...]
+        int nest = 0;
+        std::size_t sep = bEnd;
+        int sepKind = 0; // 1: ':', 2: '+:', 3: '-:', 4: '+' ':', 5: '-' ':'
+        for (std::size_t k = bStart; k < bEnd; ++k) {
+            const auto& t = tokens[k].text;
+            if (t == "(" || t == "[" || t == "{") { ++nest; continue; }
+            if (t == ")" || t == "]" || t == "}") { --nest; continue; }
+            if (nest != 0) continue;
+            if (t == "+:") { sep = k; sepKind = 2; break; }
+            if (t == "-:") { sep = k; sepKind = 3; break; }
+            if (t == ":") {
+                if (k > bStart && tokens[k - 1].text == "+") { sep = k; sepKind = 4; break; }
+                if (k > bStart && tokens[k - 1].text == "-") { sep = k; sepKind = 5; break; }
+                sep = k; sepKind = 1; break;
+            }
+        }
+        if (sepKind == 0) {
+            if (const auto v = evalFlowConstInt(tokens, bStart, bEnd, env)) {
+                leaf.lo = *v;
+                leaf.hi = *v;
+            } else {
+                leaf.dynamicIndex = true;
+            }
+        } else if (sepKind == 1) {
+            const auto v1 = evalFlowConstInt(tokens, bStart, sep, env);
+            const auto v2 = evalFlowConstInt(tokens, sep + 1, bEnd, env);
+            if (v1 && v2) {
+                leaf.lo = std::min(*v1, *v2);
+                leaf.hi = std::max(*v1, *v2);
+            } else {
+                leaf.dynamicIndex = true;
+            }
+        } else {
+            const bool plus = (sepKind == 2 || sepKind == 4);
+            const std::size_t baseEnd = (sepKind == 4 || sepKind == 5) ? sep - 1 : sep;
+            const auto base = evalFlowConstInt(tokens, bStart, baseEnd, env);
+            const auto width = evalFlowConstInt(tokens, sep + 1, bEnd, env);
+            if (base && width && *width > 0) {
+                const std::int64_t lo = plus ? *base : (*base - *width + 1);
+                const std::int64_t hi = plus ? (*base + *width - 1) : *base;
+                leaf.lo = std::min(lo, hi);
+                leaf.hi = std::max(lo, hi);
+            } else {
+                leaf.dynamicIndex = true;
+            }
+        }
+    } else if (bracketCount > 1 || hasMember) {
+        leaf.whole = false;
+        leaf.dynamicIndex = true;
+    }
+    return VerilogLValueParse{cursor, {leaf}, false};
+}
+
+std::optional<std::size_t> verilogAssignmentOpAfterLValue(
+    const std::vector<HdlToken>& tokens, std::size_t opPos, std::size_t limit) {
+    if (opPos >= limit) return std::nullopt;
+    if (tokens[opPos].text == "<" && opPos + 1 < limit && tokens[opPos + 1].text == "=") {
+        return opPos;
+    }
+    if (tokens[opPos].text == "<=") {
+        return opPos;
+    }
+    if (tokens[opPos].text == "=" &&
+        (opPos + 1 >= limit || tokens[opPos + 1].text != "=") &&
+        (opPos == 0 || (tokens[opPos - 1].text != "=" && tokens[opPos - 1].text != "!" &&
+                        tokens[opPos - 1].text != "<" && tokens[opPos - 1].text != ">"))) {
+        return opPos;
+    }
+    return std::nullopt;
+}
 
 void unionInto(std::set<std::string>& target, const std::set<std::string>& source) {
     target.insert(source.begin(), source.end());
@@ -165,15 +542,19 @@ std::set<std::string> intersectionOf(const std::set<std::string>& left,
 }
 
 AssignmentFlow parseVerilogFlow(const std::vector<HdlToken>& tokens, std::size_t position,
-                                std::size_t limit, const std::set<std::string>& known);
+                                std::size_t limit, const std::set<std::string>& known,
+                                const std::map<std::string, std::int64_t>* env = nullptr);
 
 AssignmentFlow parseVerilogBlock(const std::vector<HdlToken>& tokens, std::size_t position,
-                                 std::size_t limit, const std::set<std::string>& known) {
-    AssignmentFlow result{{}, {}, position};
+                                 std::size_t limit, const std::set<std::string>& known,
+                                 const std::map<std::string, std::int64_t>* env = nullptr) {
+    AssignmentFlow result{{}, {}, position, {}, {}};
     while (result.next < limit && !tokenIs(tokens[result.next], "end")) {
-        const auto child = parseVerilogFlow(tokens, result.next, limit, known);
+        const auto child = parseVerilogFlow(tokens, result.next, limit, known, env);
         unionInto(result.maybe, child.maybe);
         unionInto(result.definite, child.definite);
+        unionBitCoverage(result.definiteBits, child.definiteBits);
+        unionBitCoverage(result.maybeBits, child.maybeBits);
         if (child.next <= result.next) ++result.next;
         else result.next = child.next;
     }
@@ -184,11 +565,12 @@ AssignmentFlow parseVerilogBlock(const std::vector<HdlToken>& tokens, std::size_
 }
 
 AssignmentFlow parseVerilogCase(const std::vector<HdlToken>& tokens, std::size_t position,
-                                std::size_t limit, const std::set<std::string>& known) {
+                                std::size_t limit, const std::set<std::string>& known,
+                                const std::map<std::string, std::int64_t>* env = nullptr) {
     std::size_t cursor = position + 1;
     if (cursor < limit && tokens[cursor].text == "(") {
         const auto after = skipBalanced(tokens, cursor, limit, "(", ")");
-        if (!after) return {{}, {}, position + 1};
+        if (!after) return {{}, {}, position + 1, {}};
         cursor = *after;
     }
     std::vector<AssignmentFlow> branches;
@@ -213,79 +595,268 @@ AssignmentFlow parseVerilogCase(const std::vector<HdlToken>& tokens, std::size_t
         for (std::size_t i = labelBegin; i < cursor; ++i) {
             if (tokenIs(tokens[i], "default")) hasDefault = true;
         }
-        auto branch = parseVerilogFlow(tokens, cursor + 1, limit, known);
+        auto branch = parseVerilogFlow(tokens, cursor + 1, limit, known, env);
         branches.push_back(branch);
         cursor = branch.next > cursor ? branch.next : cursor + 1;
     }
 
-    AssignmentFlow result{{}, {}, cursor < limit ? cursor + 1 : cursor};
-    for (const auto& branch : branches) unionInto(result.maybe, branch.maybe);
+    AssignmentFlow result{{}, {}, cursor < limit ? cursor + 1 : cursor, {}, {}};
+    for (const auto& branch : branches) {
+        unionInto(result.maybe, branch.maybe);
+        unionBitCoverage(result.maybeBits, branch.maybeBits);
+    }
     if (hasDefault && !branches.empty()) {
         result.definite = branches.front().definite;
+        result.definiteBits = branches.front().definiteBits;
         for (std::size_t i = 1; i < branches.size(); ++i) {
             result.definite = intersectionOf(result.definite, branches[i].definite);
+            result.definiteBits = intersectBitCoverage(result.definiteBits, branches[i].definiteBits);
         }
     }
     return result;
 }
 
+struct ConstantForLoopSpec {
+    std::string varName;
+    std::int64_t startVal{0};
+    std::int64_t endVal{0}; // inclusive last iteration value
+    std::int64_t step{1};
+    std::size_t iterations{0};
+};
+
+std::optional<ConstantForLoopSpec> parseConstantForHeader(
+    const std::vector<HdlToken>& tokens, std::size_t headerBegin, std::size_t headerEnd,
+    const std::map<std::string, std::int64_t>* env) {
+    // Split `init ; cond ; step` at depth 0
+    std::vector<std::size_t> semis;
+    int depth = 0;
+    for (std::size_t k = headerBegin; k < headerEnd; ++k) {
+        const auto& t = tokens[k].text;
+        if (t == "(" || t == "[" || t == "{") ++depth;
+        else if (t == ")" || t == "]" || t == "}") --depth;
+        else if (depth == 0 && t == ";") semis.push_back(k);
+    }
+    if (semis.size() != 2) return std::nullopt;
+    const std::size_t initBegin = headerBegin, initEnd = semis[0];
+    const std::size_t condBegin = semis[0] + 1, condEnd = semis[1];
+    const std::size_t stepBegin = semis[1] + 1, stepEnd = headerEnd;
+
+    // 1. Parse init: `[int|integer] var = const_expr`
+    std::size_t iv = initBegin;
+    while (iv < initEnd && (tokenIs(tokens[iv], "int") || tokenIs(tokens[iv], "integer") ||
+                            tokenIs(tokens[iv], "signed") || tokenIs(tokens[iv], "unsigned"))) {
+        ++iv;
+    }
+    if (iv + 2 >= initEnd || !identifier(tokens[iv]) || tokens[iv + 1].text != "=") return std::nullopt;
+    const std::string varName = tokens[iv].text;
+    const auto startVal = evalFlowConstInt(tokens, iv + 2, initEnd, env);
+    if (!startVal) return std::nullopt;
+
+    // 2. Parse step: `var = var + k`, `var = var - k`, `var++`, `++var`, `var--`, `--var`, `var += k`, `var -= k`
+    std::optional<std::int64_t> stepVal;
+    if (stepBegin + 2 == stepEnd) {
+        if (tokens[stepBegin].text == varName && tokens[stepBegin + 1].text == "++") stepVal = 1;
+        else if (tokens[stepBegin].text == varName && tokens[stepBegin + 1].text == "--") stepVal = -1;
+        else if (tokens[stepBegin].text == "++" && tokens[stepBegin + 1].text == varName) stepVal = 1;
+        else if (tokens[stepBegin].text == "--" && tokens[stepBegin + 1].text == varName) stepVal = -1;
+    } else if (stepBegin + 3 == stepEnd && tokens[stepBegin].text == varName &&
+               tokens[stepBegin + 1].text == "+" && tokens[stepBegin + 2].text == "+") {
+        stepVal = 1;
+    } else if (stepBegin + 3 == stepEnd && tokens[stepBegin].text == varName &&
+               tokens[stepBegin + 1].text == "-" && tokens[stepBegin + 2].text == "-") {
+        stepVal = -1;
+    } else if (stepBegin + 2 < stepEnd && tokens[stepBegin].text == varName &&
+               (tokens[stepBegin + 1].text == "+=" || tokens[stepBegin + 1].text == "-=")) {
+        if (const auto delta = evalFlowConstInt(tokens, stepBegin + 2, stepEnd, env)) {
+            stepVal = (tokens[stepBegin + 1].text == "+=") ? *delta : -*delta;
+        }
+    } else if (stepBegin + 4 <= stepEnd && tokens[stepBegin].text == varName &&
+               tokens[stepBegin + 1].text == "=" && tokens[stepBegin + 2].text == varName &&
+               (tokens[stepBegin + 3].text == "+" || tokens[stepBegin + 3].text == "-")) {
+        if (const auto delta = evalFlowConstInt(tokens, stepBegin + 4, stepEnd, env)) {
+            stepVal = (tokens[stepBegin + 3].text == "+") ? *delta : -*delta;
+        }
+    }
+    if (!stepVal || *stepVal == 0) return std::nullopt;
+
+    // 3. Parse cond: `var < B`, `var <= B`, `var > B`, `var >= B`, `var != B`
+    std::size_t cA = condBegin, cB = condEnd;
+    while (cA < cB && tokens[cA].text == "(") {
+        const auto after = skipBalanced(tokens, cA, cB, "(", ")");
+        if (!after || *after != cB) break;
+        ++cA; --cB;
+    }
+    if (cA + 2 > cB || tokens[cA].text != varName) return std::nullopt;
+    std::string cmp;
+    std::size_t rhsStart = cA + 2;
+    const auto& op1 = tokens[cA + 1].text;
+    if (op1 == "<=" || op1 == ">=" || op1 == "!=" || op1 == "<" || op1 == ">") {
+        if ((op1 == "<" || op1 == ">" || op1 == "!") && cA + 2 < cB && tokens[cA + 2].text == "=") {
+            cmp = op1 + "=";
+            rhsStart = cA + 3;
+        } else {
+            cmp = op1;
+            rhsStart = cA + 2;
+        }
+    } else {
+        return std::nullopt;
+    }
+    const auto boundVal = evalFlowConstInt(tokens, rhsStart, cB, env);
+    if (!boundVal) return std::nullopt;
+
+    // Compute exact iteration count safely
+    auto condHolds = [&](std::int64_t x) -> bool {
+        if (cmp == "<") return x < *boundVal;
+        if (cmp == "<=") return x <= *boundVal;
+        if (cmp == ">") return x > *boundVal;
+        if (cmp == ">=") return x >= *boundVal;
+        if (cmp == "!=") return x != *boundVal;
+        return false;
+    };
+    if (!condHolds(*startVal)) return std::nullopt;
+    if (*stepVal > 0 && (cmp == ">" || cmp == ">=")) return std::nullopt;
+    if (*stepVal < 0 && (cmp == "<" || cmp == "<=")) return std::nullopt;
+    if (cmp == "!=" && ((*boundVal - *startVal) % *stepVal != 0 ||
+                        (*stepVal > 0 && *boundVal < *startVal) ||
+                        (*stepVal < 0 && *boundVal > *startVal))) {
+        return std::nullopt;
+    }
+    std::int64_t diff = 0;
+    std::size_t count = 0;
+    if (*stepVal > 0) {
+        if (cmp == "<" || cmp == "!=") diff = *boundVal - *startVal;
+        else diff = *boundVal - *startVal + 1;
+        if (diff <= 0) return std::nullopt;
+        count = static_cast<std::size_t>((diff + *stepVal - 1) / *stepVal);
+    } else {
+        const std::int64_t negStep = -*stepVal;
+        if (cmp == ">" || cmp == "!=") diff = *startVal - *boundVal;
+        else diff = *startVal - *boundVal + 1;
+        if (diff <= 0) return std::nullopt;
+        count = static_cast<std::size_t>((diff + negStep - 1) / negStep);
+    }
+    if (count == 0 || count > 8192) return std::nullopt;
+    const std::int64_t lastVal = *startVal + static_cast<std::int64_t>(count - 1) * (*stepVal);
+    return ConstantForLoopSpec{varName, *startVal, lastVal, *stepVal, count};
+}
+
 AssignmentFlow parseVerilogFlow(const std::vector<HdlToken>& tokens, std::size_t position,
-                                std::size_t limit, const std::set<std::string>& known) {
-    if (position >= limit) return {{}, {}, position};
-    if (tokens[position].text == ";") return {{}, {}, position + 1};
+                                std::size_t limit, const std::set<std::string>& known,
+                                const std::map<std::string, std::int64_t>* env) {
+    if (position >= limit) return {{}, {}, position, {}};
+    if (tokens[position].text == ";") return {{}, {}, position + 1, {}};
     if ((tokenIs(tokens[position], "unique") || tokenIs(tokens[position], "unique0") ||
          tokenIs(tokens[position], "priority")) && position + 1 < limit &&
         (tokenIs(tokens[position + 1], "if") || tokenIs(tokens[position + 1], "case") ||
          tokenIs(tokens[position + 1], "casez") || tokenIs(tokens[position + 1], "casex"))) {
-        return parseVerilogFlow(tokens, position + 1, limit, known);
+        return parseVerilogFlow(tokens, position + 1, limit, known, env);
     }
     if (tokenIs(tokens[position], "begin")) {
         std::size_t body = position + 1;
         if (body + 1 < limit && tokens[body].text == ":" && identifier(tokens[body + 1])) {
             body += 2;
         }
-        return parseVerilogBlock(tokens, body, limit, known);
+        return parseVerilogBlock(tokens, body, limit, known, env);
     }
     if (tokenIs(tokens[position], "if")) {
         std::size_t statement = position + 1;
         if (statement < limit && tokens[statement].text == "(") {
             const auto after = skipBalanced(tokens, statement, limit, "(", ")");
-            if (!after) return {{}, {}, position + 1};
+            if (!after) return {{}, {}, position + 1, {}};
             statement = *after;
         }
-        auto thenFlow = parseVerilogFlow(tokens, statement, limit, known);
-        AssignmentFlow result{thenFlow.maybe, {}, thenFlow.next};
+        auto thenFlow = parseVerilogFlow(tokens, statement, limit, known, env);
+        AssignmentFlow result{thenFlow.maybe, {}, thenFlow.next, {}, thenFlow.maybeBits};
         if (result.next < limit && tokenIs(tokens[result.next], "else")) {
-            auto elseFlow = parseVerilogFlow(tokens, result.next + 1, limit, known);
+            auto elseFlow = parseVerilogFlow(tokens, result.next + 1, limit, known, env);
             unionInto(result.maybe, elseFlow.maybe);
+            unionBitCoverage(result.maybeBits, elseFlow.maybeBits);
             result.definite = intersectionOf(thenFlow.definite, elseFlow.definite);
+            result.definiteBits = intersectBitCoverage(thenFlow.definiteBits, elseFlow.definiteBits);
             result.next = elseFlow.next;
         }
         return result;
     }
     if (tokenIs(tokens[position], "case") || tokenIs(tokens[position], "casez") ||
-        tokenIs(tokens[position], "casex")) return parseVerilogCase(tokens, position, limit, known);
+        tokenIs(tokens[position], "casex")) return parseVerilogCase(tokens, position, limit, known, env);
     if (tokenIs(tokens[position], "for") || tokenIs(tokens[position], "while") ||
         tokenIs(tokens[position], "repeat")) {
+        const bool isFor = tokenIs(tokens[position], "for");
         std::size_t statement = position + 1;
+        std::size_t headerBegin = 0, headerEnd = 0;
         if (statement < limit && tokens[statement].text == "(") {
             const auto after = skipBalanced(tokens, statement, limit, "(", ")");
-            if (!after) return {{}, {}, position + 1};
+            if (!after) return {{}, {}, position + 1, {}};
+            headerBegin = statement + 1;
+            headerEnd = *after - 1;
             statement = *after;
         }
-        auto body = parseVerilogFlow(tokens, statement, limit, known);
+        if (isFor && headerEnd > headerBegin) {
+            if (const auto spec = parseConstantForHeader(tokens, headerBegin, headerEnd, env)) {
+                // First parse once to find body end and check for `break`/`disable`/loop-var mutation
+                auto probeBody = parseVerilogFlow(tokens, statement, limit, known, env);
+                bool bodyClean = true;
+                for (std::size_t k = statement; k < probeBody.next && k < limit; ++k) {
+                    if (tokenIs(tokens[k], "break") || tokenIs(tokens[k], "disable")) {
+                        bodyClean = false;
+                        break;
+                    }
+                    if (tokens[k].text == spec->varName && k + 1 < probeBody.next &&
+                        verilogAssignmentOpAfterLValue(tokens, k + 1, probeBody.next)) {
+                        bodyClean = false;
+                        break;
+                    }
+                }
+                if (bodyClean && spec->iterations <= 2048) {
+                    std::map<std::string, std::int64_t> iterEnv;
+                    if (env) iterEnv = *env;
+                    AssignmentFlow acc{{}, {}, probeBody.next, {}, {}};
+                    for (std::size_t it = 0; it < spec->iterations; ++it) {
+                        iterEnv[spec->varName] =
+                            spec->startVal + static_cast<std::int64_t>(it) * spec->step;
+                        const auto iterFlow = parseVerilogFlow(tokens, statement, limit, known, &iterEnv);
+                        unionInto(acc.maybe, iterFlow.maybe);
+                        unionInto(acc.definite, iterFlow.definite);
+                        unionBitCoverage(acc.definiteBits, iterFlow.definiteBits);
+                        unionBitCoverage(acc.maybeBits, iterFlow.maybeBits);
+                    }
+                    return acc;
+                }
+            }
+        }
+        auto body = parseVerilogFlow(tokens, statement, limit, known, env);
         body.definite.clear();
+        body.definiteBits.clear();
         return body;
     }
 
-    AssignmentFlow result{{}, {}, position};
+    AssignmentFlow result{{}, {}, position, {}};
+    if (result.next < limit && (tokens[result.next].text == "{" || identifier(tokens[result.next]))) {
+        if (const auto lv = parseVerilogLValue(tokens, result.next, limit, 0, env)) {
+            if (verilogAssignmentOpAfterLValue(tokens, lv->end, limit)) {
+                for (const auto& leaf : lv->leaves) {
+                    if (!known.contains(leaf.name)) continue;
+                    result.maybe.insert(leaf.name);
+                    if (leaf.whole) {
+                        result.definite.insert(leaf.name);
+                        result.definiteBits[leaf.name].addWhole();
+                        result.maybeBits[leaf.name].addWhole();
+                    } else if (!leaf.dynamicIndex && leaf.hi >= leaf.lo) {
+                        result.definiteBits[leaf.name].addInterval(leaf.lo, leaf.hi);
+                        result.maybeBits[leaf.name].addInterval(leaf.lo, leaf.hi);
+                    } else if (!lv->isConcat) {
+                        result.definite.insert(leaf.name);
+                        result.definiteBits[leaf.name].addWhole();
+                        result.maybeBits[leaf.name].addWhole();
+                    } else {
+                        result.maybeBits[leaf.name].addWhole();
+                    }
+                }
+            }
+        }
+    }
     while (result.next < limit && tokens[result.next].text != ";" &&
            !tokenIs(tokens[result.next], "end") && !tokenIs(tokens[result.next], "endcase")) {
-        if (identifier(tokens[result.next]) && known.contains(tokens[result.next].text) &&
-            verilogAssignmentOperator(tokens, result.next, position, limit)) {
-            result.maybe.insert(tokens[result.next].text);
-            result.definite.insert(tokens[result.next].text);
-        }
         ++result.next;
     }
     if (result.next < limit && tokens[result.next].text == ";") ++result.next;
@@ -717,6 +1288,24 @@ std::size_t verilogStatementEnd(const std::vector<HdlToken>& tokens,
     return position < limit ? position + 1 : position;
 }
 
+// Return the first point at which each whole object has been assigned by
+// a plain blocking statement. Stop at control flow, delays or partial writes.
+// The RHS of the assignment itself must still count as an external read.
+std::map<std::string, std::size_t> blockingPrefix(
+    const std::vector<HdlToken>& tokens, std::size_t start, std::size_t limit) {
+    std::map<std::string, std::size_t> ready;
+    if (start >= limit || !tokenIs(tokens[start], "begin")) return ready;
+    for (++start; start + 2 < limit && identifier(tokens[start]) &&
+         tokens[start + 1].text == "=" && tokens[start + 2].text != "#" &&
+         tokens[start + 2].text != "@";) {
+        const auto after = verilogStatementEnd(tokens, start, limit);
+        if (after <= start || after > limit || tokens[after - 1].text != ";") break;
+        ready.try_emplace(tokens[start].text, after);
+        start = after;
+    }
+    return ready;
+}
+
 std::vector<ProcessRange> verilogProcesses(const std::vector<HdlToken>& tokens,
                                            std::size_t body, std::size_t end) {
     std::vector<ProcessRange> ranges;
@@ -797,14 +1386,21 @@ std::optional<std::size_t> vhdlAssignmentOperator(const std::vector<HdlToken>& t
         const bool statementStart = previous.text == ";" || previous.text == ":" ||
             previous.text == ">" || tokenIs(previous, "begin") ||
             tokenIs(previous, "then") || tokenIs(previous, "else") ||
-            tokenIs(previous, "loop") || tokenIs(previous, "select");
+            tokenIs(previous, "loop") || tokenIs(previous, "select") ||
+            tokenIs(previous, "generate");
         if (!statementStart) return std::nullopt;
     }
     std::size_t position = target + 1;
-    while (position < limit && tokens[position].text == "(") {
-        const auto after = skipBalanced(tokens, position, limit, "(", ")");
-        if (!after) return std::nullopt;
-        position = *after;
+    while (position < limit) {
+        if (tokens[position].text == "(") {
+            const auto after = skipBalanced(tokens, position, limit, "(", ")");
+            if (!after) return std::nullopt;
+            position = *after;
+        } else if (tokens[position].text == "." && position + 1 < limit && identifier(tokens[position + 1])) {
+            position += 2;
+        } else {
+            break;
+        }
     }
     if (position + 1 < limit && tokens[position].text == "<" &&
         tokens[position + 1].text == "=") return position;
@@ -3251,10 +3847,13 @@ void appendVerilogBitwiseWidthIssues(
     const std::vector<ProcessRange>& processes, std::size_t body, std::size_t limit,
     const std::map<std::string, SignalState>& signals,
     std::vector<SemanticIssue>& issues, const std::string& unitName) {
-    const auto assignmentBefore = [&](std::size_t bitwise) {
+    // C-CL05: Find the statement's assignment operator (if any) preceding `bitwise` so
+    // non-blocking `q <= a & b` is never confused with relational `a <= b & c`.
+    const auto statementAssignOpBefore = [&](std::size_t bitwise) -> std::optional<std::size_t> {
         std::size_t statementBegin = body;
         for (std::size_t cursor = bitwise; cursor > body; --cursor) {
-            if (tokens[cursor - 1].text == ";") {
+            const auto& prev = tokens[cursor - 1].text;
+            if (prev == ";" || prev == "begin" || prev == "end" || prev == "else") {
                 statementBegin = cursor;
                 break;
             }
@@ -3264,16 +3863,25 @@ void appendVerilogBitwiseWidthIssues(
             ++statementEnd;
         }
         bool continuous = false;
-        for (std::size_t token = statementBegin; token < bitwise; ++token) {
-            if (tokenIs(tokens[token], "assign")) continuous = true;
-            if (!identifier(tokens[token])) continue;
+        for (std::size_t tok = statementBegin; tok < bitwise; ++tok) {
+            if (tokenIs(tokens[tok], "assign")) continuous = true;
+            if (!identifier(tokens[tok])) continue;
             const auto op = continuous
-                ? assignmentOperator(tokens, token, statementEnd)
-                : verilogAssignmentOperator(
-                      tokens, token, statementBegin, statementEnd);
-            if (op && *op < bitwise) return true;
+                ? assignmentOperator(tokens, tok, statementEnd)
+                : verilogAssignmentOperator(tokens, tok, statementBegin, statementEnd);
+            if (op && *op < bitwise) return op;
         }
-        return false;
+        return std::nullopt;
+    };
+    const auto isHigherPrecBinaryThanBitwise = [](std::string_view s) {
+        return s == "<" || s == "<=" || s == ">" || s == ">=" ||
+               s == "==" || s == "!=" || s == "===" || s == "!==" ||
+               s == "<<" || s == ">>" || s == "<<<" || s == ">>>" ||
+               s == "+" || s == "-" || s == "*" || s == "/" || s == "%" || s == "**";
+    };
+    const auto isUnaryPrefixOp = [](std::string_view s) {
+        return s == "!" || s == "~" || s == "&" || s == "|" || s == "^" ||
+               s == "~&" || s == "~|" || s == "~^" || s == "^~";
     };
     const auto matchingOpen = [&](std::size_t close, std::string_view left,
                                   std::string_view right) -> std::optional<std::size_t> {
@@ -3285,33 +3893,43 @@ void appendVerilogBitwiseWidthIssues(
         }
         return std::nullopt;
     };
-    const auto leftRange = [&](std::size_t op)
-        -> std::optional<std::pair<std::size_t, std::size_t>> {
-        if (op <= body) return std::nullopt;
+    const auto leftAtomStart = [&](std::size_t op, std::size_t floorBound)
+        -> std::optional<std::size_t> {
+        if (op <= floorBound) return std::nullopt;
         const auto last = op - 1;
         if (tokens[last].text == "]") {
             const auto open = matchingOpen(last, "[", "]");
-            if (!open || *open == body || !identifier(tokens[*open - 1])) return std::nullopt;
-            return std::pair{*open - 1, op};
+            if (!open || *open <= floorBound || !identifier(tokens[*open - 1])) return std::nullopt;
+            std::size_t start = *open - 1;
+            while (start > floorBound && tokens[start - 1].text == "]") {
+                const auto prevOpen = matchingOpen(start - 1, "[", "]");
+                if (!prevOpen || *prevOpen <= floorBound) break;
+                start = *prevOpen;
+                if (start > floorBound && identifier(tokens[start - 1])) --start;
+                else break;
+            }
+            return start;
         }
         if (tokens[last].text == ")" || tokens[last].text == "}") {
             const auto open = tokens[last].text == ")"
                 ? matchingOpen(last, "(", ")") : matchingOpen(last, "{", "}");
-            if (!open) return std::nullopt;
-            return std::pair{*open, op};
+            if (!open || *open < floorBound) return std::nullopt;
+            return *open;
         }
         if (!identifier(tokens[last]) && tokens[last].kind != HdlTokenKind::Number)
             return std::nullopt;
-        return std::pair{last, op};
+        return last;
     };
-    const auto rightRange = [&](std::size_t begin)
-        -> std::optional<std::pair<std::size_t, std::size_t>> {
+    const auto rightAtomEnd = [&](std::size_t begin)
+        -> std::optional<std::size_t> {
+        if (begin >= limit) return std::nullopt;
+        while (begin < limit && isUnaryPrefixOp(tokens[begin].text)) ++begin;
         if (begin >= limit) return std::nullopt;
         if (tokens[begin].text == "(" || tokens[begin].text == "{") {
             const auto after = skipBalanced(tokens, begin, limit,
                 tokens[begin].text, tokens[begin].text == "(" ? ")" : "}");
             if (!after) return std::nullopt;
-            return std::pair{begin, *after};
+            return *after;
         }
         if (!identifier(tokens[begin]) && tokens[begin].kind != HdlTokenKind::Number)
             return std::nullopt;
@@ -3320,6 +3938,58 @@ void appendVerilogBitwiseWidthIssues(
             const auto after = skipBalanced(tokens, end, limit, "[", "]");
             if (!after) return std::nullopt;
             end = *after;
+        }
+        return end;
+    };
+    const auto leftRange = [&](std::size_t op, std::optional<std::size_t> assignOp)
+        -> std::optional<std::pair<std::size_t, std::size_t>> {
+        const std::size_t floorBound = assignOp ? (*assignOp + 1) : body;
+        auto startOpt = leftAtomStart(op, floorBound);
+        if (!startOpt) return std::nullopt;
+        std::size_t start = *startOpt;
+        // Include any leading unary prefix operators (`!x`, `~x`, `|x`) and expand
+        // leftward across higher-precedence binary operators (`<`, `<=`, `==`, `+`, ...).
+        for (;;) {
+            while (start > floorBound && isUnaryPrefixOp(tokens[start - 1].text)) {
+                const bool precededByOperand = (start >= floorBound + 2) &&
+                    (identifier(tokens[start - 2]) ||
+                     tokens[start - 2].kind == HdlTokenKind::Number ||
+                     tokens[start - 2].text == ")" ||
+                     tokens[start - 2].text == "]" ||
+                     tokens[start - 2].text == "}");
+                if (precededByOperand) break;
+                --start;
+            }
+            if (start <= floorBound) break;
+            const auto& prevOp = tokens[start - 1].text;
+            if (!isHigherPrecBinaryThanBitwise(prevOp)) break;
+            // Handle split multi-token operators (`**`, `<<`, `<<<`, `>>`, `>>>`)
+            std::size_t opIdx = start - 1;
+            if (prevOp == "*" && opIdx > floorBound && tokens[opIdx - 1].text == "*") --opIdx;
+            else if (prevOp == "<") { while (opIdx > floorBound && tokens[opIdx - 1].text == "<") --opIdx; }
+            else if (prevOp == ">") { while (opIdx > floorBound && tokens[opIdx - 1].text == ">") --opIdx; }
+            const auto prevAtom = leftAtomStart(opIdx, floorBound);
+            if (!prevAtom) break;
+            start = *prevAtom;
+        }
+        return std::pair{start, op};
+    };
+    const auto rightRange = [&](std::size_t begin)
+        -> std::optional<std::pair<std::size_t, std::size_t>> {
+        auto endOpt = rightAtomEnd(begin);
+        if (!endOpt) return std::nullopt;
+        std::size_t end = *endOpt;
+        // Expand rightward across higher-precedence binary operators (`<`, `<=`, `==`, `+`, ...).
+        while (end < limit) {
+            const auto& nextOp = tokens[end].text;
+            if (!isHigherPrecBinaryThanBitwise(nextOp)) break;
+            std::size_t nextStart = end + 1;
+            if (nextOp == "*" && nextStart < limit && tokens[nextStart].text == "*") ++nextStart;
+            else if (nextOp == "<") { while (nextStart < limit && tokens[nextStart].text == "<") ++nextStart; }
+            else if (nextOp == ">") { while (nextStart < limit && tokens[nextStart].text == ">") ++nextStart; }
+            const auto nextAtom = rightAtomEnd(nextStart);
+            if (!nextAtom) break;
+            end = *nextAtom;
         }
         return std::pair{begin, end};
     };
@@ -3343,14 +4013,59 @@ void appendVerilogBitwiseWidthIssues(
             [&](const auto& process) {
                 return token >= process.begin && token < process.end;
             });
-        if (!inProcess && !assignmentBefore(token)) continue;
-        const auto leftTokens = leftRange(token);
+        const auto assignOp = statementAssignOpBefore(token);
+        if (!inProcess && !assignOp) continue;
+        const auto leftTokens = leftRange(token, assignOp);
         const auto rightTokens = rightRange(operatorEnd);
         if (!leftTokens || !rightTokens) continue;
-        const auto left = verilogNativeFlagZeroExpressionShape(
-            tokens, leftTokens->first, leftTokens->second, signals);
-        const auto right = verilogNativeFlagZeroExpressionShape(
-            tokens, rightTokens->first, rightTokens->second, signals);
+        const auto bitwiseOperandShape = [&](std::size_t obegin, std::size_t oend)
+                -> std::optional<CaseSelectorShape> {
+            std::size_t f = obegin, l = oend;
+            while (f < l && tokens[f].text == "(") {
+                const auto after = skipBalanced(tokens, f, l, "(", ")");
+                if (!after || *after != l) break;
+                ++f;
+                --l;
+            }
+            if (f >= l) return std::nullopt;
+            // C-CL05: Per IEEE 1364 precedence, top-level logical/equality/relational
+            // expressions and unary logical/reduction operators evaluate to 1-bit scalars.
+            int p = 0, b = 0, br = 0;
+            for (std::size_t k = f; k < l; ++k) {
+                const auto& txt = tokens[k].text;
+                if (txt == "(") ++p;
+                else if (txt == ")") --p;
+                else if (txt == "[") ++b;
+                else if (txt == "]") --b;
+                else if (txt == "{") ++br;
+                else if (txt == "}") --br;
+                else if (p == 0 && b == 0 && br == 0 && k > f && k + 1 < l) {
+                    const bool isShiftLt = (txt == "<") &&
+                        ((k + 1 < l && tokens[k + 1].text == "<") || (k > f && tokens[k - 1].text == "<"));
+                    const bool isShiftGt = (txt == ">") &&
+                        ((k + 1 < l && tokens[k + 1].text == ">") || (k > f && tokens[k - 1].text == ">"));
+                    if (isShiftLt || isShiftGt) continue;
+                    if (txt == "||" || txt == "&&" ||
+                        txt == "==" || txt == "!=" || txt == "===" || txt == "!==" ||
+                        txt == "<" || txt == "<=" || txt == ">" || txt == ">=") {
+                        return CaseSelectorShape{1, expressionText(tokens, obegin, oend)};
+                    }
+                }
+            }
+            if (f + 1 < l && (tokens[f].text == "!" || tokens[f].text == "&" || tokens[f].text == "|" ||
+                              tokens[f].text == "^" || tokens[f].text == "~&" || tokens[f].text == "~|" ||
+                              tokens[f].text == "~^" || tokens[f].text == "^~")) {
+                return CaseSelectorShape{1, expressionText(tokens, obegin, oend)};
+            }
+            if (f + 1 < l && tokens[f].text == "~") {
+                if (auto inner = verilogNativeFlagZeroExpressionShape(tokens, f + 1, l, signals)) {
+                    return CaseSelectorShape{inner->width, expressionText(tokens, obegin, oend)};
+                }
+            }
+            return verilogNativeFlagZeroExpressionShape(tokens, obegin, oend, signals);
+        };
+        const auto left = bitwiseOperandShape(leftTokens->first, leftTokens->second);
+        const auto right = bitwiseOperandShape(rightTokens->first, rightTokens->second);
         if (!left || !right || left->width == right->width) continue;
         issues.push_back({"RTL-BITWISE-WIDTH-MISMATCH",
             "Bitwise operands have different widths: " + left->display + " is " +
@@ -5598,16 +6313,22 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
         }
         for (const auto& process : processes) {
             for (std::size_t i = process.begin; i < process.end && i < end; ++i) {
-                if (!identifier(tokens[i]) || (i > process.begin && tokens[i - 1].text == ".")) continue;
-                const auto op = verilogAssignmentOperator(
-                    tokens, i, process.begin, process.end);
+                if ((tokens[i].text != "{" && !identifier(tokens[i])) ||
+                    (i > process.begin && tokens[i - 1].text == ".")) continue;
+                if (!verilogStatementStartBoundary(tokens, i, process.begin)) continue;
+                const auto lv = parseVerilogLValue(tokens, i, std::min(process.end, end));
+                if (!lv) continue;
+                const auto op = verilogAssignmentOpAfterLValue(tokens, lv->end, std::min(process.end, end));
                 if (!op) continue;
-                const auto found = signals.find(tokens[i].text);
-                if (found != signals.end()) {
-                    addDriver(found->second, process.driverId, location(source, tokens[i]),
-                              process.initialization);
-                    assignmentTargets.insert(tokens[i].offset);
+                for (const auto& leaf : lv->leaves) {
+                    const auto found = signals.find(leaf.name);
+                    if (found != signals.end()) {
+                        addDriver(found->second, process.driverId, location(source, tokens[leaf.nameToken]),
+                                  process.initialization);
+                        assignmentTargets.insert(tokens[leaf.nameToken].offset);
+                    }
                 }
+                i = *op;
             }
         }
         for (const auto& process : processes) {
@@ -5626,39 +6347,53 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
             }
             std::map<std::string, bool> firstNonblocking;
             std::set<std::string> reported;
-            for (std::size_t token = process.begin;
-                 token < process.end && token < end; ++token) {
-                if (!identifier(tokens[token]) || loopHeaderTokens.contains(token) ||
-                    (token > process.begin && tokens[token - 1].text == ".")) continue;
-                const auto op = verilogAssignmentOperator(
-                    tokens, token, process.begin, process.end);
+            const std::size_t procLimit = std::min(process.end, end);
+            for (std::size_t token = process.begin; token < procLimit; ++token) {
+                if (loopHeaderTokens.contains(token)) continue;
+                if (tokens[token].text != "{" &&
+                    (!identifier(tokens[token]) || (token > process.begin && tokens[token - 1].text == "."))) {
+                    continue;
+                }
+                if (!verilogStatementStartBoundary(tokens, token, process.begin)) continue;
+                const auto lv = parseVerilogLValue(tokens, token, procLimit);
+                if (!lv) continue;
+                const auto op = verilogAssignmentOpAfterLValue(tokens, lv->end, procLimit);
                 if (!op) continue;
-                const bool nonblocking = tokens[*op].text == "<";
+                const bool nonblocking = (tokens[*op].text == "<" || tokens[*op].text == "<=");
+                std::string targetDisplay = lv->isConcat ? lv->leaves.front().name : tokens[token].text;
+                if (lv->isConcat) {
+                    std::string concatText;
+                    for (std::size_t k = token; k < lv->end; ++k) concatText += tokens[k].text;
+                    targetDisplay = std::move(concatText);
+                }
                 if (sequential && !nonblocking) {
                     issues.push_back({"VL-SEQ-BLOCKING",
                         "Blocking assignment in sequential process",
                         "Blocking assignments in edge-triggered logic can create simulation and ordering dependencies.",
                         "Use a nonblocking assignment (<=) for registers.",
-                        location(source, tokens[token]), moduleName, tokens[token].text});
+                        location(source, tokens[token]), moduleName, targetDisplay});
                 } else if (combinational && nonblocking) {
                     issues.push_back({"VL-COMB-NONBLOCKING",
                         "Nonblocking assignment in combinational process",
                         "Nonblocking scheduling can make combinational simulation differ from hardware intent.",
                         "Use a blocking assignment (=) in combinational logic.",
-                        location(source, tokens[token]), moduleName, tokens[token].text});
+                        location(source, tokens[token]), moduleName, targetDisplay});
                 }
-                const auto signal = signals.find(tokens[token].text);
-                if (signal == signals.end()) continue;
-                const auto [first, inserted] =
-                    firstNonblocking.try_emplace(signal->first, nonblocking);
-                if (inserted || first->second == nonblocking ||
-                    !reported.insert(signal->first).second) continue;
-                issues.push_back({"VL-MIXED-ASSIGNMENT-STYLE",
-                    "Signal uses both blocking and nonblocking assignments in one process: " +
-                        tokens[token].text,
-                    "Mixing procedural assignment scheduling for the same signal makes simulation ordering and hardware intent difficult to reason about.",
-                    "Use one assignment style consistently for this signal within the process.",
-                    location(source, tokens[token]), moduleName, tokens[token].text});
+                for (const auto& leaf : lv->leaves) {
+                    const auto signal = signals.find(leaf.name);
+                    if (signal == signals.end()) continue;
+                    const auto [first, inserted] =
+                        firstNonblocking.try_emplace(signal->first, nonblocking);
+                    if (inserted || first->second == nonblocking ||
+                        !reported.insert(signal->first).second) continue;
+                    issues.push_back({"VL-MIXED-ASSIGNMENT-STYLE",
+                        "Signal uses both blocking and nonblocking assignments in one process: " +
+                            leaf.name,
+                        "Mixing procedural assignment scheduling for the same signal makes simulation ordering and hardware intent difficult to reason about.",
+                        "Use one assignment style consistently for this signal within the process.",
+                        location(source, tokens[token]), moduleName, leaf.name});
+                }
+                token = *op;
             }
         }
 
@@ -5809,6 +6544,198 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
             }
         }
         appendCombinationalLoopIssues(combinationalGraph, issues, moduleName);
+        std::map<std::string, std::int64_t> flowParamEnv;
+        for (const auto& [pname, pval] : parameterDefaults) {
+            flowParamEnv[pname] = static_cast<std::int64_t>(pval);
+        }
+        // Sound live-in / live-out scratch temporary detector for combinational processes:
+        // An internal non-memory signal cannot synthesize a latch if it is (1) NEVER referenced
+        // outside this process (dead on exit) AND (2) NEVER read before being definitely written
+        // (whole-signal, including inside concatenation LValues like `{dest_ovf, sum} = ...`) on
+        // ANY control-flow path inside this process!
+        auto isCombinationalScratchTemp = [&](const ProcessRange& proc, const std::string& name,
+                                              const SignalState& sig) -> bool {
+            if (sig.direction != Direction::Internal || sig.memory) return false;
+            // 1. Verify dead-on-exit (not referenced outside [proc.begin, proc.end) in module)
+            for (std::size_t k = body; k < end; ++k) {
+                if (k >= proc.begin && k < proc.end) continue;
+                if (tokens[k].text != name) continue;
+                if (k > body && tokens[k - 1].text == ".") continue;
+                if (tokens[k].line == sig.declaration.line &&
+                    tokens[k].column == sig.declaration.column) continue;
+                return false;
+            }
+            // 2. Verify never read before definite whole write on any control-flow path,
+            // AND written exclusively as a concatenation LValue sink (e.g. `{ovf, sum} = ...`),
+            // preserving M3-C closure's strict visibility of direct runtime-gated temporaries
+            // (`if (a) begin t = b; y = t; end else y = b;`).
+            bool sawConcatWrite = false;
+            bool sawDirectWrite = false;
+            auto exprReadsName = [&](std::size_t a, std::size_t b) -> bool {
+                for (std::size_t k = a; k < b; ++k) {
+                    if (tokens[k].text == name && (k == a || tokens[k - 1].text != ".")) return true;
+                }
+                return false;
+            };
+            struct LivenessResult {
+                bool readBeforeWrite{false};
+                bool definitelyWritten{false};
+                std::size_t next{0};
+            };
+            std::function<LivenessResult(std::size_t, std::size_t, bool, int)> checkStmt =
+                [&](std::size_t pos, std::size_t lim, bool writtenIn, int depth) -> LivenessResult {
+                if (pos >= lim || depth > 64) return {true, false, lim};
+                if (tokens[pos].text == ";") return {false, writtenIn, pos + 1};
+                if ((tokenIs(tokens[pos], "unique") || tokenIs(tokens[pos], "unique0") ||
+                     tokenIs(tokens[pos], "priority")) && pos + 1 < lim) {
+                    return checkStmt(pos + 1, lim, writtenIn, depth + 1);
+                }
+                if (tokenIs(tokens[pos], "begin")) {
+                    std::size_t cur = pos + 1;
+                    if (cur + 1 < lim && tokens[cur].text == ":" && identifier(tokens[cur + 1])) cur += 2;
+                    bool curW = writtenIn;
+                    while (cur < lim && !tokenIs(tokens[cur], "end")) {
+                        const auto sub = checkStmt(cur, lim, curW, depth + 1);
+                        if (sub.readBeforeWrite) return {true, false, lim};
+                        curW = sub.definitelyWritten;
+                        cur = sub.next > cur ? sub.next : cur + 1;
+                    }
+                    if (cur < lim && tokenIs(tokens[cur], "end")) ++cur;
+                    if (cur + 1 < lim && tokens[cur].text == ":" && identifier(tokens[cur + 1])) cur += 2;
+                    return {false, curW, cur};
+                }
+                if (tokenIs(tokens[pos], "if")) {
+                    std::size_t stmt = pos + 1;
+                    if (stmt < lim && tokens[stmt].text == "(") {
+                        const auto after = skipBalanced(tokens, stmt, lim, "(", ")");
+                        if (!after) return {true, false, lim};
+                        if (!writtenIn && exprReadsName(stmt + 1, *after - 1)) return {true, false, lim};
+                        stmt = *after;
+                    }
+                    const auto th = checkStmt(stmt, lim, writtenIn, depth + 1);
+                    if (th.readBeforeWrite) return {true, false, lim};
+                    if (th.next < lim && tokenIs(tokens[th.next], "else")) {
+                        const auto el = checkStmt(th.next + 1, lim, writtenIn, depth + 1);
+                        if (el.readBeforeWrite) return {true, false, lim};
+                        return {false, th.definitelyWritten && el.definitelyWritten, el.next};
+                    }
+                    return {false, writtenIn, th.next};
+                }
+                if (tokenIs(tokens[pos], "case") || tokenIs(tokens[pos], "casez") ||
+                    tokenIs(tokens[pos], "casex")) {
+                    std::size_t cur = pos + 1;
+                    std::optional<std::size_t> selectorWidth;
+                    if (cur < lim && tokens[cur].text == "(") {
+                        const auto after = skipBalanced(tokens, cur, lim, "(", ")");
+                        if (!after) return {true, false, lim};
+                        if (!writtenIn && exprReadsName(cur + 1, *after - 1)) return {true, false, lim};
+                        // Determine static bit width of simple case selector (for exhaustive-case detection)
+                        std::size_t sA = cur + 1, sB = *after - 1;
+                        while (sA < sB && tokens[sA].text == "(") {
+                            const auto inner = skipBalanced(tokens, sA, sB, "(", ")");
+                            if (!inner || *inner != sB) break;
+                            ++sA; --sB;
+                        }
+                        if (sA + 1 == sB && identifier(tokens[sA])) {
+                            if (const auto sit = signals.find(tokens[sA].text); sit != signals.end()) {
+                                if (sit->second.width && *sit->second.width >= 1 && *sit->second.width <= 4) {
+                                    selectorWidth = *sit->second.width;
+                                } else if (!sit->second.range && !sit->second.memory) {
+                                    selectorWidth = 1; // scalar reg/wire/input
+                                }
+                            }
+                        }
+                        cur = *after;
+                    }
+                    bool hasDefault = false;
+                    bool allBranchesWritten = true;
+                    bool anyBranch = false;
+                    std::set<std::int64_t> coveredCaseVals;
+                    while (cur < lim && !tokenIs(tokens[cur], "endcase")) {
+                        const auto lblBegin = cur;
+                        int nest = 0, tern = 0;
+                        while (cur < lim) {
+                            if (tokens[cur].text == "(" || tokens[cur].text == "[" || tokens[cur].text == "{") ++nest;
+                            else if (tokens[cur].text == ")" || tokens[cur].text == "]" || tokens[cur].text == "}") --nest;
+                            else if (tokens[cur].text == "?" && nest == 0) ++tern;
+                            else if (tokens[cur].text == ":" && nest == 0) {
+                                if (tern > 0) --tern; else break;
+                            }
+                            ++cur;
+                        }
+                        if (cur >= lim || tokenIs(tokens[cur], "endcase")) break;
+                        if (!writtenIn && exprReadsName(lblBegin, cur)) return {true, false, lim};
+                        std::size_t seg = lblBegin;
+                        for (std::size_t k = lblBegin; k <= cur; ++k) {
+                            if (k < cur && tokenIs(tokens[k], "default")) hasDefault = true;
+                            if (k == cur || tokens[k].text == ",") {
+                                if (selectorWidth && seg < k) {
+                                    if (const auto lv = evalFlowConstInt(tokens, seg, k, &flowParamEnv)) {
+                                        if (*lv >= 0 && *lv < (std::int64_t{1} << *selectorWidth)) {
+                                            coveredCaseVals.insert(*lv);
+                                        }
+                                    }
+                                }
+                                seg = k + 1;
+                            }
+                        }
+                        const auto br = checkStmt(cur + 1, lim, writtenIn, depth + 1);
+                        if (br.readBeforeWrite) return {true, false, lim};
+                        anyBranch = true;
+                        allBranchesWritten = allBranchesWritten && br.definitelyWritten;
+                        cur = br.next > cur ? br.next : cur + 1;
+                    }
+                    if (cur < lim && tokenIs(tokens[cur], "endcase")) ++cur;
+                    const bool exhaustive = hasDefault ||
+                        (selectorWidth && coveredCaseVals.size() == (std::size_t{1} << *selectorWidth));
+                    return {false, writtenIn || (exhaustive && anyBranch && allBranchesWritten), cur};
+                }
+                if (tokenIs(tokens[pos], "for") || tokenIs(tokens[pos], "while") ||
+                    tokenIs(tokens[pos], "repeat")) {
+                    std::size_t stmt = pos + 1;
+                    if (stmt < lim && tokens[stmt].text == "(") {
+                        const auto after = skipBalanced(tokens, stmt, lim, "(", ")");
+                        if (!after) return {true, false, lim};
+                        if (!writtenIn && exprReadsName(stmt + 1, *after - 1)) return {true, false, lim};
+                        stmt = *after;
+                    }
+                    const auto bd = checkStmt(stmt, lim, writtenIn, depth + 1);
+                    if (bd.readBeforeWrite) return {true, false, lim};
+                    return {false, writtenIn, bd.next};
+                }
+                // Simple or concat assignment statement
+                std::size_t stmtEnd = pos;
+                while (stmtEnd < lim && tokens[stmtEnd].text != ";" &&
+                       !tokenIs(tokens[stmtEnd], "end") && !tokenIs(tokens[stmtEnd], "endcase")) {
+                    ++stmtEnd;
+                }
+                const std::size_t afterStmt = (stmtEnd < lim && tokens[stmtEnd].text == ";") ? stmtEnd + 1 : stmtEnd;
+                if (const auto lv = parseVerilogLValue(tokens, pos, stmtEnd, 0, &flowParamEnv)) {
+                    if (const auto op = verilogAssignmentOpAfterLValue(tokens, lv->end, stmtEnd)) {
+                        const std::size_t rhsStart = (tokens[*op].text == "<") ? *op + 2 : *op + 1;
+                        if (!writtenIn && exprReadsName(rhsStart, stmtEnd)) return {true, false, lim};
+                        // Check if any leaf writes `name` completely (whole) vs partially
+                        bool wholeWrite = false;
+                        bool partialWrite = false;
+                        for (const auto& leaf : lv->leaves) {
+                            if (leaf.name == name) {
+                                if (lv->isConcat) sawConcatWrite = true;
+                                else sawDirectWrite = true;
+                                if (leaf.whole) wholeWrite = true;
+                                else partialWrite = true;
+                            }
+                        }
+                        if (partialWrite && !writtenIn) return {true, false, lim};
+                        return {false, writtenIn || wholeWrite, afterStmt};
+                    }
+                }
+                if (!writtenIn && exprReadsName(pos, stmtEnd)) return {true, false, lim};
+                return {false, writtenIn, afterStmt};
+            };
+            const auto res = checkStmt(proc.begin, proc.end, false, 0);
+            return !res.readBeforeWrite && sawConcatWrite && !sawDirectWrite;
+        };
+
         for (const auto& process : processes) {
             bool combinational = tokenIs(tokens[process.keyword], "always_comb");
             if (tokenIs(tokens[process.keyword], "always")) {
@@ -5830,12 +6757,113 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
                 }
             }
             if (!combinational) continue;
-            const auto flow = parseVerilogFlow(tokens, process.begin, process.end, knownSignals);
+            const auto flow = parseVerilogFlow(tokens, process.begin, process.end, knownSignals, &flowParamEnv);
+            // A parameter selects a branch at elaboration, never on a clock or
+            // input change. Only exempt internal temporaries confined to that
+            // branch, definitely initialized before every read. Do not assume
+            // the parameter default is the value used by every instance.
+            std::set<std::string> localTemps;
+            auto cond = process.begin;
+            if (cond < process.end && tokenIs(tokens[cond], "begin")) ++cond;
+            if (cond + 4 < process.end && tokenIs(tokens[cond], "if") &&
+                tokens[cond+1].text == "(" && parameterDefaults.contains(tokens[cond+2].text) &&
+                tokens[cond+3].text == ")" && !signals.contains(tokens[cond+2].text)) {
+                const auto branch = cond + 4;
+                const auto stop = verilogStatementEnd(tokens, branch, process.end);
+                const auto ready = blockingPrefix(tokens, branch, stop);
+                for (const auto& [name, after] : ready) {
+                    const auto sig = signals.find(name);
+                    if (sig == signals.end() || sig->second.direction != Direction::Internal ||
+                        sig->second.memory || !flow.maybe.contains(name) ||
+                        flow.definite.contains(name)) continue;
+                    bool usedOutside = false;
+                    for (auto k = body; k < end; ++k) {
+                        if (tokens[k].text != name) continue;
+                        const auto& decl = sig->second.declaration;
+                        if (tokens[k].line == decl.line && tokens[k].column == decl.column) continue;
+                        if (k >= after && k < stop) continue;
+                        if (k >= branch && k + 1 < after && tokens[k+1].text == "=" &&
+                            (tokenIs(tokens[k-1], "begin") || tokens[k-1].text == ";")) continue;
+                        usedOutside = true;
+                        break;
+                    }
+                    if (!usedOutside) localTemps.insert(name);
+                }
+            }
+            auto signalDefinitelyCovered = [&](const std::string& name, const SignalState& sig) -> bool {
+                if (flow.definite.contains(name)) return true;
+                const auto it = flow.definiteBits.find(name);
+                if (it == flow.definiteBits.end()) return false;
+                if (it->second.whole) return true;
+                // A latch occurs only when a bit is written on SOME control-flow paths
+                // (`maybeBits`) but NOT on ALL paths (`definiteBits`). Unconditional static
+                // slice writes (where `maybeBits` has no wider/whole writes) do not infer latches.
+                const auto mayIt = flow.maybeBits.find(name);
+                if (mayIt != flow.maybeBits.end() && !mayIt->second.whole && !mayIt->second.intervals.empty()) {
+                    return it->second.coversAllOf(mayIt->second);
+                }
+                if (sig.range) {
+                    const std::int64_t lo = static_cast<std::int64_t>(sig.range->low);
+                    const std::int64_t hi = static_cast<std::int64_t>(sig.range->high);
+                    if (hi >= lo && it->second.coversRange(lo, hi)) return true;
+                } else if (sig.width && *sig.width >= 1) {
+                    const std::int64_t hi = static_cast<std::int64_t>(*sig.width - 1);
+                    if (it->second.coversRange(0, hi)) return true;
+                } else {
+                    // Fallback for multiplicative/complex parameterized ranges such as `[LANES*8-1:0]`
+                    // where the legacy additive-only declaration range helper returned nullopt.
+                    for (std::size_t declTok = module + 2; declTok < end; ++declTok) {
+                        if (tokens[declTok].line == sig.declaration.line &&
+                            tokens[declTok].column == sig.declaration.column &&
+                            tokens[declTok].text == name) {
+                            // Walk backward to nearest `[...]` before declaration identifier on same decl
+                            std::size_t scan = declTok;
+                            while (scan > module + 2 && tokens[scan - 1].text != ";" &&
+                                   tokens[scan - 1].text != "," && tokens[scan - 1].text != "(") {
+                                --scan;
+                                if (tokens[scan].text == "]") {
+                                    int bd = 1;
+                                    std::size_t bOpen = scan;
+                                    while (bOpen > module + 2 && bd > 0) {
+                                        --bOpen;
+                                        if (tokens[bOpen].text == "]") ++bd;
+                                        else if (tokens[bOpen].text == "[") --bd;
+                                    }
+                                    if (bd == 0) {
+                                        int cd = 0;
+                                        std::size_t colon = scan;
+                                        for (std::size_t c = bOpen + 1; c < scan; ++c) {
+                                            if (tokens[c].text == "(" || tokens[c].text == "[") ++cd;
+                                            else if (tokens[c].text == ")" || tokens[c].text == "]") --cd;
+                                            else if (cd == 0 && tokens[c].text == ":") { colon = c; break; }
+                                        }
+                                        if (colon < scan) {
+                                            const auto lVal = evalFlowConstInt(tokens, bOpen + 1, colon, &flowParamEnv);
+                                            const auto rVal = evalFlowConstInt(tokens, colon + 1, scan, &flowParamEnv);
+                                            if (lVal && rVal) {
+                                                const auto lo = std::min(*lVal, *rVal);
+                                                const auto hi = std::max(*lVal, *rVal);
+                                                if (hi >= lo && it->second.coversRange(lo, hi)) return true;
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                return false;
+            };
             for (const auto& name : flow.maybe) {
+                if (localTemps.contains(name)) continue;
                 const auto signal = signals.find(name);
-                if (flow.definite.contains(name) || signal == signals.end() || signal->second.memory ||
+                if (signal == signals.end() || signalDefinitelyCovered(name, signal->second) ||
+                    signal->second.memory ||
                     signal->second.direction == Direction::Input ||
                     signal->second.direction == Direction::Inout) continue;
+                if (isCombinationalScratchTemp(process, name, signal->second)) continue;
                 issues.push_back({"RTL-LATCH-INFERRED",
                     "Combinational process may retain the previous value of: " + name,
                     "The signal is assigned on some, but not all, control-flow paths in a combinational process.",
@@ -5908,6 +6936,7 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
             }
             if (automaticOrClocked) continue;
 
+            const auto initialized = blockingPrefix(tokens, process.begin, process.end);
             std::map<std::string, std::size_t> reads;
             for (std::size_t i = process.begin; i < process.end && i < end; ++i) {
                 if (!identifier(tokens[i]) || (i > process.begin && tokens[i - 1].text == ".") ||
@@ -5920,6 +6949,8 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
             }
             for (const auto& [name, token] : reads) {
                 if (listed.contains(name)) continue;
+                if (const auto it = initialized.find(name);
+                    it != initialized.end() && token >= it->second) continue;
                 issues.push_back({"RTL-INCOMPLETE-SENSITIVITY",
                     "组合always块的敏感列表不完整，缺少信号" + name,
                     "组合 always 块读取了显式敏感列表中缺少的信号。",
@@ -6186,7 +7217,7 @@ AssignmentFlow parseVhdlFlow(const std::vector<HdlToken>& tokens, std::size_t po
 
 AssignmentFlow parseVhdlSequence(const std::vector<HdlToken>& tokens, std::size_t position,
                                  std::size_t limit, const std::set<std::string>& known) {
-    AssignmentFlow result{{}, {}, position};
+    AssignmentFlow result{{}, {}, position, {}};
     while (result.next < limit && !vhdlFlowStop(tokens, result.next, limit)) {
         const auto child = parseVhdlFlow(tokens, result.next, limit, known);
         unionInto(result.maybe, child.maybe);
@@ -6201,7 +7232,7 @@ AssignmentFlow parseVhdlIf(const std::vector<HdlToken>& tokens, std::size_t posi
                            std::size_t limit, const std::set<std::string>& known) {
     std::size_t thenToken = position + 1;
     while (thenToken < limit && !tokenIs(tokens[thenToken], "then")) ++thenToken;
-    if (thenToken >= limit) return {{}, {}, position + 1};
+    if (thenToken >= limit) return {{}, {}, position + 1, {}};
 
     std::vector<AssignmentFlow> branches;
     auto branch = parseVhdlSequence(tokens, thenToken + 1, limit, known);
@@ -6226,7 +7257,7 @@ AssignmentFlow parseVhdlIf(const std::vector<HdlToken>& tokens, std::size_t posi
         tokenIs(tokens[cursor + 1], "if")) cursor += 2;
     if (cursor < limit && tokens[cursor].text == ";") ++cursor;
 
-    AssignmentFlow result{{}, {}, cursor};
+    AssignmentFlow result{{}, {}, cursor, {}};
     for (const auto& item : branches) unionInto(result.maybe, item.maybe);
     if (hasElse && !branches.empty()) {
         result.definite = branches.front().definite;
@@ -6262,7 +7293,7 @@ AssignmentFlow parseVhdlCase(const std::vector<HdlToken>& tokens, std::size_t po
         tokenIs(tokens[cursor + 1], "case")) cursor += 2;
     if (cursor < limit && tokens[cursor].text == ";") ++cursor;
 
-    AssignmentFlow result{{}, {}, cursor};
+    AssignmentFlow result{{}, {}, cursor, {}};
     for (const auto& branch : branches) unionInto(result.maybe, branch.maybe);
     if (hasOthers && !branches.empty()) {
         result.definite = branches.front().definite;
@@ -6276,7 +7307,7 @@ AssignmentFlow parseVhdlCase(const std::vector<HdlToken>& tokens, std::size_t po
 AssignmentFlow parseVhdlFlow(const std::vector<HdlToken>& tokens, std::size_t position,
                              std::size_t limit, const std::set<std::string>& known) {
     while (position < limit && tokens[position].text == ";") ++position;
-    if (position >= limit) return {{}, {}, position};
+    if (position >= limit) return {{}, {}, position, {}};
     if (tokenIs(tokens[position], "if")) return parseVhdlIf(tokens, position, limit, known);
     if (tokenIs(tokens[position], "case")) return parseVhdlCase(tokens, position, limit, known);
     if (tokenIs(tokens[position], "for") || tokenIs(tokens[position], "while")) {
@@ -6290,7 +7321,7 @@ AssignmentFlow parseVhdlFlow(const std::vector<HdlToken>& tokens, std::size_t po
         return body;
     }
 
-    AssignmentFlow result{{}, {}, position};
+    AssignmentFlow result{{}, {}, position, {}};
     while (result.next < limit && tokens[result.next].text != ";" &&
            !vhdlFlowStop(tokens, result.next, limit)) {
         if (identifier(tokens[result.next]) && known.contains(lower(tokens[result.next].text)) &&
@@ -6582,19 +7613,748 @@ std::vector<SemanticIssue> analyzeVhdl(const core::SourceFile& source,
         appendVhdlDelayIssues(source, tokens, body, end, issues, unitName);
         appendVhdlDivideByZeroIssues(
             source, tokens, body, end, issues, unitName);
-        int concurrentId = 100000;
-        std::set<std::size_t> assignmentTargets;
-        for (std::size_t i = body; i + 2 < end; ++i) {
-            if (!identifier(tokens[i]) ||
-                !vhdlAssignmentOperator(tokens, i, end)) continue;
-            const auto found = signals.find(lower(tokens[i].text));
-            if (found == signals.end()) continue;
-            int driverId = concurrentId++;
-            for (const auto& process : processes) {
-                if (i >= process.begin && i < process.end) { driverId = process.driverId; break; }
+        // P06: Build generic/constant environment and scope-aware driver sites for
+        // VHDL generate condition intersection, local signal scoping, and bit-range overlap.
+        std::set<std::string> archSignalNames;
+        for (const auto& [sigKey, _] : signals) archSignalNames.insert(sigKey);
+        const auto genEnv = vhdl_gen::buildVhdlGenEnv(
+            tokens, architecture, body, unitName, archSignalNames);
+
+        // Collect OUT/INOUT formal ports of entities and declared components in this file
+        // so component/entity instantiations participate in generate/scope/slice driver analysis.
+        std::map<std::string, std::set<std::string>> vhdlUnitOutputs;
+        for (const auto& [entKey, entPortMap] : entityPorts) {
+            for (const auto& [pName, pState] : entPortMap) {
+                if (pState.direction == Direction::Output || pState.direction == Direction::Inout) {
+                    vhdlUnitOutputs[entKey].insert(pName);
+                }
             }
-            addDriver(found->second, driverId, location(source, tokens[i]));
+        }
+        for (std::size_t c = 0; c + 3 < tokens.size(); ++c) {
+            if (!tokenIs(tokens[c], "component") || !identifier(tokens[c + 1])) continue;
+            if (c > 0 && tokenIs(tokens[c - 1], "end")) continue;
+            const auto compName = lower(tokens[c + 1].text);
+            std::size_t scan = c + 2;
+            if (scan < tokens.size() && tokenIs(tokens[scan], "is")) ++scan;
+            while (scan + 1 < tokens.size() &&
+                   !(tokenIs(tokens[scan], "end") && tokenIs(tokens[scan + 1], "component"))) {
+                if (tokenIs(tokens[scan], "port") && tokens[scan + 1].text == "(") {
+                    const auto afterPort = skipBalanced(tokens, scan + 1, tokens.size(), "(", ")");
+                    if (!afterPort) break;
+                    const std::size_t pEnd = *afterPort - 1;
+                    std::size_t seg = scan + 2;
+                    int pd = 0;
+                    for (std::size_t j = seg; j <= pEnd; ++j) {
+                        if (j < pEnd) {
+                            if (tokens[j].text == "(") { ++pd; continue; }
+                            if (tokens[j].text == ")") { if (pd > 0) --pd; continue; }
+                            if (!(tokens[j].text == ";" && pd == 0)) continue;
+                        }
+                        std::size_t colon = seg;
+                        while (colon < j && tokens[colon].text != ":") ++colon;
+                        if (colon + 1 < j && (tokenIs(tokens[colon + 1], "out") ||
+                                              tokenIs(tokens[colon + 1], "inout"))) {
+                            for (std::size_t n = seg; n < colon; ++n) {
+                                if (identifier(tokens[n])) {
+                                    vhdlUnitOutputs[compName].insert(lower(tokens[n].text));
+                                }
+                            }
+                        }
+                        seg = j + 1;
+                    }
+                    scan = *afterPort;
+                    continue;
+                }
+                ++scan;
+            }
+        }
+
+        auto inAnyProcess = [&](std::size_t idx) -> const ProcessRange* {
+            for (const auto& p : processes) {
+                if (idx >= p.begin && idx < p.end) return &p;
+            }
+            return nullptr;
+        };
+
+        int concurrentId = 100000;
+        int nextGenFrameId = 1;
+        int nextScopeId = 1; // 0 = architecture scope
+        std::vector<vhdl_gen::GenFrame> genStack;
+        // Keyed by (scopeId, lowercase signal name) so local generate/block signals
+        // are isolated from outer signals and from sibling generate blocks, while
+        // still detecting multi-drivers within the same local signal scope.
+        std::map<std::pair<int, std::string>, std::vector<vhdl_gen::DriverSite>> scopedDriverSites;
+        std::set<std::size_t> assignmentTargets;
+
+        auto resolveSignalScope = [&](const std::string& sigName) -> std::optional<int> {
+            for (auto it = genStack.rbegin(); it != genStack.rend(); ++it) {
+                if (it->localSignals.contains(sigName)) return it->scopeId;
+            }
+            if (signals.contains(sigName)) return 0;
+            return std::nullopt;
+        };
+
+        auto parseCaseWhenGuard = [&](const vhdl_gen::GenFrame& frame,
+                                      std::size_t choiceBegin,
+                                      std::size_t choiceEnd) -> vhdl_gen::CondPtr {
+            // Skip optional VHDL-2008 alternative label: `when alt_lbl : ... =>`
+            if (choiceBegin + 1 < choiceEnd && identifier(tokens[choiceBegin]) &&
+                tokens[choiceBegin + 1].text == ":" &&
+                !(choiceBegin + 2 < choiceEnd && tokens[choiceBegin + 2].text == "=")) {
+                choiceBegin += 2;
+            }
+            if (choiceBegin >= choiceEnd) return nullptr;
+            if (choiceBegin + 1 == choiceEnd && tokenIs(tokens[choiceBegin], "others")) {
+                if (frame.priorRawConds.empty()) return vhdl_gen::CondNode::makeConst(true);
+                return vhdl_gen::CondNode::makeNot(vhdl_gen::CondNode::makeOr(frame.priorRawConds));
+            }
+            if (frame.caseSelectorToks.empty()) return nullptr;
+            const auto scope = vhdl_gen::makeScopeLookup(genEnv, genStack);
+            vhdl_gen::ExprParser selParser(frame.caseSelectorToks, scope);
+            const auto selVal = selParser.parseValueExpr();
+
+            std::vector<vhdl_gen::CondPtr> alts;
+            std::size_t itemStart = choiceBegin;
+            int d = 0;
+            for (std::size_t k = choiceBegin; k <= choiceEnd; ++k) {
+                if (k < choiceEnd) {
+                    if (tokens[k].text == "(") { ++d; continue; }
+                    if (tokens[k].text == ")") { if (d > 0) --d; continue; }
+                    if (!(tokens[k].text == "|" && d == 0)) continue;
+                }
+                const std::size_t itemEnd = k;
+                if (itemStart < itemEnd) {
+                    if (itemStart + 1 == itemEnd && tokenIs(tokens[itemStart], "others")) {
+                        if (frame.priorRawConds.empty()) return vhdl_gen::CondNode::makeConst(true);
+                        return vhdl_gen::CondNode::makeNot(vhdl_gen::CondNode::makeOr(frame.priorRawConds));
+                    }
+                    std::optional<std::size_t> dirPos;
+                    bool descending = false;
+                    int dd = 0;
+                    for (std::size_t m = itemStart; m < itemEnd; ++m) {
+                        if (tokens[m].text == "(") { ++dd; continue; }
+                        if (tokens[m].text == ")") { if (dd > 0) --dd; continue; }
+                        if (dd == 0 && (tokenIs(tokens[m], "to") || tokenIs(tokens[m], "downto"))) {
+                            dirPos = m;
+                            descending = tokenIs(tokens[m], "downto");
+                            break;
+                        }
+                    }
+                    if (dirPos) {
+                        auto lv = vhdl_gen::parseExprInScope(tokens, itemStart, *dirPos, genEnv, genStack);
+                        auto rv = vhdl_gen::parseExprInScope(tokens, *dirPos + 1, itemEnd, genEnv, genStack);
+                        const auto& loVal = descending ? rv : lv;
+                        const auto& hiVal = descending ? lv : rv;
+                        auto selCopy = selVal;
+                        if ((loVal.isIntTyped || hiVal.isIntTyped) && !selCopy.isIntTyped &&
+                            !selCopy.isRealTyped && !selCopy.isBoolTyped && !selCopy.isKnownLiteral &&
+                            selCopy.varName && !selCopy.lin) {
+                            selCopy.isIntTyped = true;
+                            selCopy.lin = vhdl_gen::LinExpr::fromVar(*selCopy.varName);
+                        }
+                        alts.push_back(vhdl_gen::CondNode::makeAnd({
+                            vhdl_gen::CondNode::makeRel(vhdl_gen::RelOp::Ge, selCopy, loVal),
+                            vhdl_gen::CondNode::makeRel(vhdl_gen::RelOp::Le, selCopy, hiVal)
+                        }));
+                    } else {
+                        auto cv = vhdl_gen::parseExprInScope(tokens, itemStart, itemEnd, genEnv, genStack);
+                        auto selCopy = selVal;
+                        if (cv.isIntTyped && !selCopy.isIntTyped && !selCopy.isRealTyped &&
+                            !selCopy.isBoolTyped && !selCopy.isKnownLiteral &&
+                            selCopy.varName && !selCopy.lin) {
+                            selCopy.isIntTyped = true;
+                            selCopy.lin = vhdl_gen::LinExpr::fromVar(*selCopy.varName);
+                        } else if (selCopy.isIntTyped && !cv.isIntTyped && !cv.isRealTyped &&
+                                   !cv.isBoolTyped && !cv.isKnownLiteral &&
+                                   cv.varName && !cv.lin) {
+                            cv.isIntTyped = true;
+                            cv.lin = vhdl_gen::LinExpr::fromVar(*cv.varName);
+                        }
+                        alts.push_back(vhdl_gen::CondNode::makeRel(vhdl_gen::RelOp::Eq, selCopy, cv));
+                    }
+                }
+                itemStart = k + 1;
+            }
+            if (alts.empty()) return nullptr;
+            return vhdl_gen::CondNode::makeOr(std::move(alts));
+        };
+
+        int concParenDepth = 0;
+        std::vector<std::string> concSubprogNames;
+        for (std::size_t i = body; i < end; ++i) {
+            const ProcessRange* enclosingProc = inAnyProcess(i);
+            if (!enclosingProc) {
+                if (tokens[i].text == "(") { ++concParenDepth; continue; }
+                if (tokens[i].text == ")") { if (concParenDepth > 0) --concParenDepth; continue; }
+
+                // Skip component / subprogram declarative bodies inside generate/block
+                if (concSubprogNames.empty() && concParenDepth == 0 && tokenIs(tokens[i], "component") &&
+                    (i == body || !tokenIs(tokens[i - 1], "end"))) {
+                    std::size_t k = i + 1;
+                    while (k + 1 < end && !(tokenIs(tokens[k], "end") && tokenIs(tokens[k + 1], "component"))) {
+                        ++k;
+                    }
+                    i = (k + 1 < end) ? k + 1 : k;
+                    continue;
+                }
+                if (concParenDepth == 0 && (tokenIs(tokens[i], "function") || tokenIs(tokens[i], "procedure")) &&
+                    (i == body || !tokenIs(tokens[i - 1], "end"))) {
+                    bool hasBody = false;
+                    int sd = 0;
+                    for (std::size_t look = i + 1; look < end; ++look) {
+                        if (tokens[look].text == "(") ++sd;
+                        else if (tokens[look].text == ")") { if (sd > 0) --sd; }
+                        else if (sd == 0 && tokenIs(tokens[look], "is")) { hasBody = true; break; }
+                        else if (sd == 0 && tokens[look].text == ";") break;
+                    }
+                    if (hasBody) {
+                        std::string subName;
+                        if (i + 1 < end &&
+                            (identifier(tokens[i + 1]) || tokens[i + 1].kind == HdlTokenKind::String)) {
+                            subName = lower(tokens[i + 1].text);
+                        }
+                        concSubprogNames.push_back(std::move(subName));
+                    }
+                    continue;
+                }
+                if (!concSubprogNames.empty()) {
+                    if (concParenDepth == 0 && tokenIs(tokens[i], "end") && i + 1 < end) {
+                        const auto nextLow = lower(tokens[i + 1].text);
+                        if (nextLow == "function" || nextLow == "procedure") {
+                            concSubprogNames.pop_back();
+                            ++i;
+                        } else if (nextLow == ";") {
+                            concSubprogNames.pop_back();
+                        } else if (!concSubprogNames.back().empty() &&
+                                   nextLow == concSubprogNames.back()) {
+                            concSubprogNames.pop_back();
+                            ++i;
+                        }
+                    }
+                    continue;
+                }
+
+                // Track generate & block frames and scope-local signal/constant declarations
+                if (concParenDepth == 0 && tokenIs(tokens[i], "end") && i + 1 < end) {
+                    if (tokenIs(tokens[i + 1], "generate")) {
+                        for (auto it = genStack.rbegin(); it != genStack.rend(); ++it) {
+                            if (it->kind != vhdl_gen::GenKind::Block) {
+                                genStack.erase(std::next(it).base());
+                                break;
+                            }
+                        }
+                        ++i;
+                        continue;
+                    }
+                    if (tokenIs(tokens[i + 1], "block")) {
+                        for (auto it = genStack.rbegin(); it != genStack.rend(); ++it) {
+                            if (it->kind == vhdl_gen::GenKind::Block) {
+                                genStack.erase(std::next(it).base());
+                                break;
+                            }
+                        }
+                        ++i;
+                        continue;
+                    }
+                }
+                if (concParenDepth == 0 && tokenIs(tokens[i], "if") &&
+                    (i == body || !tokenIs(tokens[i - 1], "end"))) {
+                    std::size_t k = i + 1;
+                    while (k < end && !tokenIs(tokens[k], "generate") &&
+                           !tokenIs(tokens[k], "then") && tokens[k].text != ";") ++k;
+                    if (k < end && tokenIs(tokens[k], "generate")) {
+                        std::size_t condBegin = i + 1;
+                        // Skip optional VHDL-2008 alternative label: `if alt_lbl : cond generate`
+                        if (condBegin + 1 < k && identifier(tokens[condBegin]) &&
+                            tokens[condBegin + 1].text == ":" &&
+                            !(condBegin + 2 < k && tokens[condBegin + 2].text == "=")) {
+                            condBegin += 2;
+                        }
+                        vhdl_gen::GenFrame f;
+                        f.frameId = nextGenFrameId++;
+                        f.branchIdx = 0;
+                        f.scopeId = nextScopeId++;
+                        f.kind = vhdl_gen::GenKind::IfGen;
+                        const auto rawCond = vhdl_gen::parseConditionInScope(
+                            tokens, condBegin, k, genEnv, genStack);
+                        f.activeGuard = rawCond;
+                        if (rawCond) f.priorRawConds.push_back(rawCond);
+                        genStack.push_back(std::move(f));
+                        i = k;
+                        continue;
+                    }
+                }
+                if (concParenDepth == 0 && tokenIs(tokens[i], "elsif")) {
+                    std::size_t k = i + 1;
+                    while (k < end && !tokenIs(tokens[k], "generate") &&
+                           !tokenIs(tokens[k], "then") && tokens[k].text != ";") ++k;
+                    if (k < end && tokenIs(tokens[k], "generate") && !genStack.empty() &&
+                        genStack.back().kind == vhdl_gen::GenKind::IfGen) {
+                        std::size_t condBegin = i + 1;
+                        if (condBegin + 1 < k && identifier(tokens[condBegin]) &&
+                            tokens[condBegin + 1].text == ":" &&
+                            !(condBegin + 2 < k && tokens[condBegin + 2].text == "=")) {
+                            condBegin += 2;
+                        }
+                        // Parse condition in outer scope (before this frame's local decls)
+                        std::vector<vhdl_gen::GenFrame> outerStack(genStack.begin(), genStack.end() - 1);
+                        const auto rawCond = vhdl_gen::parseConditionInScope(
+                            tokens, condBegin, k, genEnv, outerStack);
+                        auto& frame = genStack.back();
+                        ++frame.branchIdx;
+                        frame.scopeId = nextScopeId++;
+                        frame.clearLocalDecls();
+                        std::vector<vhdl_gen::CondPtr> guardParts;
+                        for (const auto& prev : frame.priorRawConds) {
+                            if (prev) guardParts.push_back(vhdl_gen::CondNode::makeNot(prev));
+                        }
+                        if (rawCond) {
+                            guardParts.push_back(rawCond);
+                            frame.priorRawConds.push_back(rawCond);
+                        }
+                        frame.activeGuard = guardParts.empty()
+                            ? nullptr
+                            : vhdl_gen::CondNode::makeAnd(std::move(guardParts));
+                        i = k;
+                        continue;
+                    }
+                }
+                if (concParenDepth == 0 && tokenIs(tokens[i], "else")) {
+                    std::optional<std::size_t> genKw;
+                    if (i + 1 < end && tokenIs(tokens[i + 1], "generate")) {
+                        genKw = i + 1;
+                    } else if (i + 3 < end && identifier(tokens[i + 1]) &&
+                               tokens[i + 2].text == ":" && tokenIs(tokens[i + 3], "generate")) {
+                        genKw = i + 3;
+                    }
+                    if (genKw && !genStack.empty() &&
+                        genStack.back().kind == vhdl_gen::GenKind::IfGen) {
+                        auto& frame = genStack.back();
+                        ++frame.branchIdx;
+                        frame.scopeId = nextScopeId++;
+                        frame.clearLocalDecls();
+                        std::vector<vhdl_gen::CondPtr> guardParts;
+                        for (const auto& prev : frame.priorRawConds) {
+                            if (prev) guardParts.push_back(vhdl_gen::CondNode::makeNot(prev));
+                        }
+                        frame.activeGuard = guardParts.empty()
+                            ? nullptr
+                            : vhdl_gen::CondNode::makeAnd(std::move(guardParts));
+                        i = *genKw;
+                        continue;
+                    }
+                }
+                if (concParenDepth == 0 && tokenIs(tokens[i], "for") &&
+                    (i == body || !tokenIs(tokens[i - 1], "end"))) {
+                    std::size_t k = i + 1;
+                    while (k < end && !tokenIs(tokens[k], "generate") &&
+                           !tokenIs(tokens[k], "loop") && tokens[k].text != ";") ++k;
+                    if (k < end && tokenIs(tokens[k], "generate")) {
+                        vhdl_gen::GenFrame f;
+                        f.frameId = nextGenFrameId++;
+                        f.branchIdx = 0;
+                        f.scopeId = nextScopeId++;
+                        f.kind = vhdl_gen::GenKind::ForGen;
+                        if (i + 3 < k && identifier(tokens[i + 1]) && tokenIs(tokens[i + 2], "in")) {
+                            f.loopVarRaw = lower(tokens[i + 1].text);
+                            f.loopVarScoped = f.loopVarRaw + "@" + std::to_string(f.frameId);
+                            vhdl_gen::ExprVal loopExpr;
+                            loopExpr.isIntTyped = true;
+                            loopExpr.varName = f.loopVarScoped;
+                            loopExpr.lin = vhdl_gen::LinExpr::fromVar(f.loopVarScoped);
+                            loopExpr.canonical = f.loopVarScoped;
+
+                            auto makeLinBoundVal = [](const vhdl_gen::LinExpr& e) {
+                                vhdl_gen::ExprVal v;
+                                v.isIntTyped = true;
+                                v.lin = e;
+                                v.canonical = e.canonical();
+                                return v;
+                            };
+
+                            if (const auto ra = vhdl_gen::resolveRangeAttrInScope(
+                                    tokens, i + 3, k, genEnv, genStack)) {
+                                const auto& loLin = ra->descending ? ra->right : ra->left;
+                                const auto& hiLin = ra->descending ? ra->left : ra->right;
+                                std::vector<vhdl_gen::CondPtr> bParts;
+                                if (loLin) {
+                                    bParts.push_back(vhdl_gen::CondNode::makeRel(
+                                        vhdl_gen::RelOp::Ge, loopExpr, makeLinBoundVal(*loLin)));
+                                }
+                                if (hiLin) {
+                                    bParts.push_back(vhdl_gen::CondNode::makeRel(
+                                        vhdl_gen::RelOp::Le, loopExpr, makeLinBoundVal(*hiLin)));
+                                }
+                                if (!bParts.empty()) {
+                                    f.activeGuard = vhdl_gen::CondNode::makeAnd(std::move(bParts));
+                                }
+                            } else {
+                                std::optional<std::size_t> dirPos;
+                                bool descending = false;
+                                int dd = 0;
+                                for (std::size_t m = i + 3; m < k; ++m) {
+                                    if (tokens[m].text == "(") { ++dd; continue; }
+                                    if (tokens[m].text == ")") { if (dd > 0) --dd; continue; }
+                                    if (dd == 0 && (tokenIs(tokens[m], "to") || tokenIs(tokens[m], "downto"))) {
+                                        dirPos = m;
+                                        descending = tokenIs(tokens[m], "downto");
+                                        break;
+                                    }
+                                }
+                                if (dirPos) {
+                                    const auto lv = vhdl_gen::parseExprInScope(
+                                        tokens, i + 3, *dirPos, genEnv, genStack);
+                                    const auto rv = vhdl_gen::parseExprInScope(
+                                        tokens, *dirPos + 1, k, genEnv, genStack);
+                                    const auto& loVal = descending ? rv : lv;
+                                    const auto& hiVal = descending ? lv : rv;
+                                    std::vector<vhdl_gen::CondPtr> bParts;
+                                    if (loVal.lin && !loVal.isRealTyped) {
+                                        bParts.push_back(vhdl_gen::CondNode::makeRel(
+                                            vhdl_gen::RelOp::Ge, loopExpr, makeLinBoundVal(*loVal.lin)));
+                                    }
+                                    if (hiVal.lin && !hiVal.isRealTyped) {
+                                        bParts.push_back(vhdl_gen::CondNode::makeRel(
+                                            vhdl_gen::RelOp::Le, loopExpr, makeLinBoundVal(*hiVal.lin)));
+                                    }
+                                    if (!bParts.empty()) {
+                                        f.activeGuard = vhdl_gen::CondNode::makeAnd(std::move(bParts));
+                                    }
+                                }
+                            }
+                        }
+                        genStack.push_back(std::move(f));
+                        i = k;
+                        continue;
+                    }
+                }
+                if (concParenDepth == 0 && tokenIs(tokens[i], "case") &&
+                    (i == body || !tokenIs(tokens[i - 1], "end"))) {
+                    std::size_t k = i + 1;
+                    while (k < end && !tokenIs(tokens[k], "generate") &&
+                           !tokenIs(tokens[k], "is") && tokens[k].text != ";") ++k;
+                    if (k < end && tokenIs(tokens[k], "generate")) {
+                        vhdl_gen::GenFrame f;
+                        f.frameId = nextGenFrameId++;
+                        f.branchIdx = 0;
+                        f.scopeId = nextScopeId++;
+                        f.kind = vhdl_gen::GenKind::CaseGen;
+                        f.caseSelectorToks = vhdl_gen::normalizeExprTokens(tokens, i + 1, k);
+                        genStack.push_back(std::move(f));
+                        i = k;
+                        continue;
+                    }
+                }
+                if (concParenDepth == 0 && tokenIs(tokens[i], "when") && !genStack.empty() &&
+                    genStack.back().kind == vhdl_gen::GenKind::CaseGen) {
+                    const bool stmtBoundary = (i == body) ||
+                        tokens[i - 1].text == ";" || tokenIs(tokens[i - 1], "generate") ||
+                        tokenIs(tokens[i - 1], "begin");
+                    if (stmtBoundary) {
+                        std::size_t k = i + 1;
+                        while (k < end && tokens[k].text != ";" && tokens[k].text != "=>" &&
+                               !(tokens[k].text == "=" && k + 1 < end && tokens[k + 1].text == ">")) ++k;
+                        if (k < end && tokens[k].text != ";") {
+                            auto& frame = genStack.back();
+                            ++frame.branchIdx;
+                            frame.scopeId = nextScopeId++;
+                            frame.clearLocalDecls();
+                            const auto rawGuard = parseCaseWhenGuard(frame, i + 1, k);
+                            frame.activeGuard = rawGuard;
+                            if (rawGuard && !(i + 2 == k && tokenIs(tokens[i + 1], "others"))) {
+                                frame.priorRawConds.push_back(rawGuard);
+                            }
+                            i = (tokens[k].text == "=>") ? k : (k + 1);
+                            continue;
+                        }
+                    }
+                }
+                if (concParenDepth == 0 && tokenIs(tokens[i], "block") && i > body &&
+                    tokens[i - 1].text == ":" && !tokenIs(tokens[i - 1], "end")) {
+                    vhdl_gen::GenFrame f;
+                    f.frameId = nextGenFrameId++;
+                    f.branchIdx = 0;
+                    f.scopeId = nextScopeId++;
+                    f.kind = vhdl_gen::GenKind::Block;
+                    genStack.push_back(std::move(f));
+                    continue;
+                }
+                if (concParenDepth == 0 && tokenIs(tokens[i], "type") && !genStack.empty() &&
+                    i + 3 < end && identifier(tokens[i + 1]) && tokenIs(tokens[i + 2], "is") &&
+                    tokenIs(tokens[i + 3], "array")) {
+                    std::size_t semi = i + 3;
+                    while (semi < end && tokens[semi].text != ";") ++semi;
+                    if (semi < end) {
+                        const auto typeName = lower(tokens[i + 1].text);
+                        bool isUncon = false;
+                        std::string elemType;
+                        auto dims = vhdl_gen::parseTypeSpecDimsInScope(
+                            tokens, i + 3, semi, genEnv, genStack, &isUncon, &elemType);
+                        if (isUncon && !elemType.empty()) {
+                            genStack.back().localUnconstrainedArrayElem[typeName] = elemType;
+                        } else if (!dims.empty()) {
+                            genStack.back().localArrayTypes[typeName] = std::move(dims);
+                        }
+                        i = semi;
+                        continue;
+                    }
+                }
+                if (concParenDepth == 0 && tokenIs(tokens[i], "subtype") && !genStack.empty() &&
+                    i + 3 < end && identifier(tokens[i + 1]) && tokenIs(tokens[i + 2], "is")) {
+                    std::size_t semi = i + 3;
+                    while (semi < end && tokens[semi].text != ";") ++semi;
+                    if (semi < end) {
+                        const auto subName = lower(tokens[i + 1].text);
+                        const auto info = vhdl_gen::parseVhdlTypeInfoInScope(
+                            tokens, i + 3, semi, genEnv, genStack);
+                        if (info && info->kind == vhdl_gen::VarKind::Integer && info->intRange) {
+                            genStack.back().localIntSubtypes[subName] = *info->intRange;
+                        }
+                        auto dims = vhdl_gen::parseTypeSpecDimsInScope(
+                            tokens, i + 3, semi, genEnv, genStack);
+                        if (!dims.empty()) {
+                            genStack.back().localArrayTypes[subName] = std::move(dims);
+                        }
+                        i = semi;
+                        continue;
+                    }
+                }
+                if (concParenDepth == 0 && tokenIs(tokens[i], "signal") && !genStack.empty()) {
+                    std::size_t semi = i + 1;
+                    std::optional<std::size_t> colonPos;
+                    std::size_t typeEnd = end;
+                    int sd = 0;
+                    while (semi < end && tokens[semi].text != ";") {
+                        if (tokens[semi].text == "(") ++sd;
+                        else if (tokens[semi].text == ")") { if (sd > 0) --sd; }
+                        else if (sd == 0 && tokens[semi].text == ":") {
+                            if (semi + 1 < end && tokens[semi + 1].text == "=") {
+                                if (typeEnd == end) typeEnd = semi;
+                                ++semi;
+                            } else if (!colonPos) {
+                                colonPos = semi;
+                            }
+                        } else if (sd == 0 && tokens[semi].text == ":=" && typeEnd == end) {
+                            typeEnd = semi;
+                        }
+                        ++semi;
+                    }
+                    if (typeEnd == end) typeEnd = semi;
+                    if (colonPos) {
+                        std::vector<vhdl_gen::DimRange> dims;
+                        if (*colonPos + 1 < typeEnd) {
+                            dims = vhdl_gen::parseTypeSpecDimsInScope(
+                                tokens, *colonPos + 1, typeEnd, genEnv, genStack);
+                        }
+                        for (std::size_t n = i + 1; n < *colonPos; ++n) {
+                            if (identifier(tokens[n])) {
+                                const auto sName = lower(tokens[n].text);
+                                genStack.back().localSignals.insert(sName);
+                                if (!dims.empty()) {
+                                    genStack.back().localObjectDims[sName] = dims;
+                                }
+                            }
+                        }
+                    }
+                    i = semi;
+                    continue;
+                }
+                if (concParenDepth == 0 && tokenIs(tokens[i], "constant") && !genStack.empty()) {
+                    std::size_t semi = i + 1;
+                    std::optional<std::size_t> colonPos;
+                    std::optional<std::size_t> assignOpPos;
+                    std::optional<std::size_t> assignBegin;
+                    int cd = 0;
+                    while (semi < end && tokens[semi].text != ";") {
+                        if (tokens[semi].text == "(") ++cd;
+                        else if (tokens[semi].text == ")") { if (cd > 0) --cd; }
+                        else if (cd == 0 && tokens[semi].text == ":") {
+                            if (semi + 1 < end && tokens[semi + 1].text == "=") {
+                                if (!assignBegin) {
+                                    assignOpPos = semi;
+                                    assignBegin = semi + 2;
+                                }
+                                ++semi;
+                            } else if (!colonPos) {
+                                colonPos = semi;
+                            }
+                        } else if (cd == 0 && tokens[semi].text == ":=" && !assignBegin) {
+                            assignOpPos = semi;
+                            assignBegin = semi + 1;
+                        }
+                        ++semi;
+                    }
+                    if (colonPos && assignOpPos && assignBegin && *assignBegin < semi) {
+                        const auto normExpr = vhdl_gen::normalizeExprTokens(tokens, *assignBegin, semi);
+                        const auto val = vhdl_gen::parseExprInScope(
+                            tokens, *assignBegin, semi, genEnv, genStack);
+                        const auto typeInfo = (*colonPos + 1 < *assignOpPos)
+                            ? vhdl_gen::parseVhdlTypeInfoInScope(
+                                  tokens, *colonPos + 1, *assignOpPos, genEnv, genStack)
+                            : std::nullopt;
+                        const auto typeDims = (*colonPos + 1 < *assignOpPos)
+                            ? vhdl_gen::parseTypeSpecDimsInScope(
+                                  tokens, *colonPos + 1, *assignOpPos, genEnv, genStack)
+                            : std::vector<vhdl_gen::DimRange>{};
+
+                        std::vector<std::string> depLoopVars;
+                        if (!val.lin && !val.boolFormula && !val.boolConst && !val.isKnownLiteral &&
+                            typeInfo && typeInfo->kind == vhdl_gen::VarKind::Integer && typeInfo->intRange) {
+                            std::set<std::string> exprIdents;
+                            for (const auto& nt : normExpr) {
+                                if (nt.kind == vhdl_gen::NormKind::Ident) exprIdents.insert(nt.text);
+                            }
+                            for (const auto& f : genStack) {
+                                if (f.kind == vhdl_gen::GenKind::ForGen && !f.loopVarRaw.empty()) {
+                                    if (exprIdents.contains(f.loopVarRaw)) {
+                                        depLoopVars.push_back(f.loopVarScoped);
+                                    }
+                                }
+                            }
+                        }
+
+                        for (std::size_t n = i + 1; n < *colonPos; ++n) {
+                            if (!identifier(tokens[n])) continue;
+                            const auto cName = lower(tokens[n].text);
+                            if (!typeDims.empty()) {
+                                genStack.back().localObjectDims[cName] = typeDims;
+                            }
+                            if (!val.lin && !val.boolFormula && !val.boolConst && !val.isKnownLiteral &&
+                                typeInfo && typeInfo->kind == vhdl_gen::VarKind::Integer && typeInfo->intRange) {
+                                genStack.back().localTypedIntVars[cName] = vhdl_gen::LocalTypedIntVar{
+                                    "$lc_" + cName + "@" + std::to_string(genStack.back().scopeId),
+                                    *typeInfo->intRange,
+                                    depLoopVars
+                                };
+                                genStack.back().localConstExprs.erase(cName);
+                            } else if (!normExpr.empty()) {
+                                genStack.back().localConstExprs[cName] = normExpr;
+                                genStack.back().localTypedIntVars.erase(cName);
+                            }
+                        }
+                    }
+                    i = semi;
+                    continue;
+                }
+                // Record OUT/INOUT port map actuals of known components/entities as driver sites
+                // with full generate-guard, local-scope, and bit-slice tracking.
+                if (concParenDepth == 0 && tokenIs(tokens[i], "port") && i + 2 < end &&
+                    tokenIs(tokens[i + 1], "map") && tokens[i + 2].text == "(") {
+                    const auto afterPortMap = skipBalanced(tokens, i + 2, end, "(", ")");
+                    if (afterPortMap) {
+                        // Resolve instantiated component/entity name backwards before `port map`
+                        std::size_t cursor = i;
+                        if (cursor > body && tokens[cursor - 1].text == ")") {
+                            // Skip preceding `generic map (...)`
+                            int gd = 0;
+                            while (cursor > body) {
+                                --cursor;
+                                if (tokens[cursor].text == ")") ++gd;
+                                else if (tokens[cursor].text == "(") {
+                                    --gd;
+                                    if (gd == 0) break;
+                                }
+                            }
+                            if (cursor >= 2 && tokenIs(tokens[cursor - 1], "map") &&
+                                tokenIs(tokens[cursor - 2], "generic")) {
+                                cursor -= 2;
+                            }
+                        }
+                        // Skip optional architecture name `(rtl)` in `entity work.child(rtl)`
+                        if (cursor > body && tokens[cursor - 1].text == ")") {
+                            int ad = 0;
+                            while (cursor > body) {
+                                --cursor;
+                                if (tokens[cursor].text == ")") ++ad;
+                                else if (tokens[cursor].text == "(") {
+                                    --ad;
+                                    if (ad == 0) break;
+                                }
+                            }
+                        }
+                        std::string instUnit;
+                        if (cursor > body && identifier(tokens[cursor - 1])) {
+                            instUnit = lower(tokens[cursor - 1].text);
+                        }
+                        if (const auto uIt = vhdlUnitOutputs.find(instUnit); uIt != vhdlUnitOutputs.end()) {
+                            const std::size_t pmBegin = i + 3;
+                            const std::size_t pmEnd = *afterPortMap - 1;
+                            const int instDriverId = concurrentId++;
+                            std::size_t elemStart = pmBegin;
+                            int pd = 0;
+                            for (std::size_t k = pmBegin; k <= pmEnd; ++k) {
+                                if (k < pmEnd) {
+                                    if (tokens[k].text == "(") { ++pd; continue; }
+                                    if (tokens[k].text == ")") { if (pd > 0) --pd; continue; }
+                                    if (!(tokens[k].text == "," && pd == 0)) continue;
+                                }
+                                const std::size_t elemEnd = k;
+                                // Find top-level `=>`
+                                std::optional<std::size_t> arrowPos;
+                                std::size_t actualBegin = elemEnd;
+                                int ad = 0;
+                                for (std::size_t m = elemStart; m < elemEnd; ++m) {
+                                    if (tokens[m].text == "(") { ++ad; continue; }
+                                    if (tokens[m].text == ")") { if (ad > 0) --ad; continue; }
+                                    if (ad == 0 && tokens[m].text == "=>") {
+                                        arrowPos = m;
+                                        actualBegin = m + 1;
+                                        break;
+                                    }
+                                    if (ad == 0 && tokens[m].text == "=" && m + 1 < elemEnd &&
+                                        tokens[m + 1].text == ">") {
+                                        arrowPos = m;
+                                        actualBegin = m + 2;
+                                        break;
+                                    }
+                                }
+                                if (arrowPos && elemStart < *arrowPos && identifier(tokens[elemStart]) &&
+                                    actualBegin < elemEnd && identifier(tokens[actualBegin]) &&
+                                    !tokenIs(tokens[actualBegin], "open")) {
+                                    const auto formalName = lower(tokens[elemStart].text);
+                                    if (uIt->second.contains(formalName)) {
+                                        const auto actualName = lower(tokens[actualBegin].text);
+                                        if (const auto scopeId = resolveSignalScope(actualName)) {
+                                            auto sel = vhdl_gen::parseTargetSel(
+                                                tokens, actualBegin + 1, elemEnd, genEnv, genStack);
+                                            scopedDriverSites[{*scopeId, actualName}].push_back(
+                                                vhdl_gen::DriverSite{
+                                                    instDriverId,
+                                                    location(source, tokens[actualBegin]),
+                                                    genStack,
+                                                    std::move(sel)
+                                                });
+                                        }
+                                    }
+                                }
+                                elemStart = k + 1;
+                            }
+                        }
+                        i = *afterPortMap - 1;
+                        continue;
+                    }
+                }
+            }
+
+            if (i + 2 >= end || !identifier(tokens[i])) continue;
+            const auto assignOp = vhdlAssignmentOperator(tokens, i, end);
+            if (!assignOp) continue;
+            const auto sigName = lower(tokens[i].text);
+            const auto resolvedScope = resolveSignalScope(sigName);
+            if (!resolvedScope) continue;
+
+            int driverId = enclosingProc ? enclosingProc->driverId : concurrentId++;
+            const auto loc = location(source, tokens[i]);
+            if (*resolvedScope == 0) {
+                if (const auto found = signals.find(sigName); found != signals.end()) {
+                    addDriver(found->second, driverId, loc);
+                }
+            }
             assignmentTargets.insert(tokens[i].offset);
+
+            auto sel = vhdl_gen::parseTargetSel(tokens, i + 1, *assignOp, genEnv, genStack);
+            scopedDriverSites[{*resolvedScope, sigName}].push_back(
+                vhdl_gen::DriverSite{driverId, loc, genStack, std::move(sel)});
         }
         std::map<std::string, std::string> clockSignals;
         for (const auto& process : processes) {
@@ -6789,13 +8549,26 @@ std::vector<SemanticIssue> analyzeVhdl(const core::SourceFile& source,
                     found->second.firstRead = location(source, tokens[i]);
             }
         }
-        for (const auto& [name, signal] : signals) {
-            if (signal.drivers.size() > 1) {
-                issues.push_back({"RTL-MULTIPLE-DRIVERS", "Signal has multiple independent drivers: " + name,
+        for (const auto& [scopeAndName, sites] : scopedDriverSites) {
+            if (sites.size() <= 1) continue;
+            const auto& sigName = scopeAndName.second;
+            std::optional<core::SourceLocation> conflictLoc;
+            for (std::size_t b = 1; b < sites.size() && !conflictLoc; ++b) {
+                for (std::size_t a = 0; a < b; ++a) {
+                    if (sites[a].driverId == sites[b].driverId) continue;
+                    if (!vhdl_gen::driverSitesMayConflict(sites[a], sites[b], genEnv, scopeAndName.first)) continue;
+                    conflictLoc = sites[b].loc;
+                    break;
+                }
+            }
+            if (conflictLoc) {
+                issues.push_back({"RTL-MULTIPLE-DRIVERS", "Signal has multiple independent drivers: " + sigName,
                     "The signal is assigned by more than one process or concurrent assignment.",
                     "Use a single owning process/assignment or add explicit resolved-bus intent.",
-                    signal.drivers[1].location, unitName, name});
+                    *conflictLoc, unitName, sigName});
             }
+        }
+        for (const auto& [name, signal] : signals) {
             if (signal.direction == Direction::Input && !signal.drivers.empty()) {
                 issues.push_back({"RTL-INPUT-DRIVEN", "Input port is assigned internally: " + name,
                     "An input port should be driven by the parent design, not by this architecture.",

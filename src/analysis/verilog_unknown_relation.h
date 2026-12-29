@@ -3,9 +3,11 @@
 #include "parser/design_parser.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <functional>
 #include <iterator>
+#include <optional>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -23,13 +25,16 @@ class UnknownRelationParser {
 public:
     using LiteralMask = std::function<unsigned(const parser::HdlToken&)>;
     using RelationFilter = std::function<bool(std::size_t)>;
+    using SliceMask = std::function<std::optional<unsigned>(
+        const parser::HdlToken&, long long, long long)>;
 
     UnknownRelationParser(const std::vector<parser::HdlToken>& tokens,
                           std::size_t begin, std::size_t end,
-                          LiteralMask literalMask, RelationFilter relationFilter)
+                          LiteralMask literalMask, RelationFilter relationFilter,
+                          SliceMask sliceMask = {})
         : tokens_(tokens), position_(std::min(begin, tokens.size())),
           end_(std::min(end, tokens.size())), literalMask_(std::move(literalMask)),
-          relationFilter_(std::move(relationFilter)) {}
+          relationFilter_(std::move(relationFilter)), sliceMask_(std::move(sliceMask)) {}
 
     [[nodiscard]] std::vector<UnknownRelationOccurrence> collect() {
         while (position_ < end_) {
@@ -60,6 +65,7 @@ private:
     std::size_t end_;
     LiteralMask literalMask_;
     RelationFilter relationFilter_;
+    SliceMask sliceMask_;
     std::vector<UnknownRelationOccurrence> occurrences_;
 
     bool at(std::string_view text) const {
@@ -162,6 +168,7 @@ private:
             return expression(12, depth + 1);
         }
         Value value{{}, true};
+        std::optional<std::size_t> baseIdentIndex;
         if (accept("(")) {
             value = expression(0, depth + 1);
             if (!value.valid || !accept(")")) return {};
@@ -171,31 +178,92 @@ private:
             const auto index = position_;
             const auto& token = tokens_[position_];
             if (token.kind == parser::HdlTokenKind::Symbol || keyword(token.text)) return {};
-            const auto mask = literalMask_(token);
-            if (mask != 0) value.unknowns.push_back({index, mask});
+            if (token.kind == parser::HdlTokenKind::Identifier && sliceMask_) {
+                baseIdentIndex = index;
+            } else {
+                const auto mask = literalMask_(token);
+                if (mask != 0) value.unknowns.push_back({index, mask});
+            }
             ++position_;
         }
         if (!value.valid) return value;
+        bool resolvedSlice = false;
+        const auto parseConstInt = [](const parser::HdlToken& tok) -> std::optional<long long> {
+            if (tok.kind != parser::HdlTokenKind::Number) return std::nullopt;
+            long long val = 0;
+            const auto [ptr, ec] = std::from_chars(
+                tok.text.data(), tok.text.data() + tok.text.size(), val);
+            if (ec != std::errc{} || ptr != tok.text.data() + tok.text.size()) return std::nullopt;
+            return val;
+        };
         for (;;) {
             if (accept("(")) {
                 auto arguments = list(")", depth + 1);
                 if (!arguments.valid) return {};
                 append(value, std::move(arguments));
             } else if (accept("[")) {
+                const auto leftStart = position_;
                 auto index = expression(0, depth + 1);
                 if (!index.valid) return {};
+                const auto leftEnd = position_;
                 append(value, std::move(index));
-                if (accept(":") || accept("+:") || accept("-:")) {
+                std::string sliceOp;
+                std::size_t rightStart = 0, rightEnd = 0;
+                if (accept(":")) {
+                    sliceOp = ":";
+                    rightStart = position_;
                     auto right = expression(0, depth + 1);
                     if (!right.valid) return {};
+                    rightEnd = position_;
+                    append(value, std::move(right));
+                } else if (accept("+:")) {
+                    sliceOp = "+:";
+                    rightStart = position_;
+                    auto right = expression(0, depth + 1);
+                    if (!right.valid) return {};
+                    rightEnd = position_;
+                    append(value, std::move(right));
+                } else if (accept("-:")) {
+                    sliceOp = "-:";
+                    rightStart = position_;
+                    auto right = expression(0, depth + 1);
+                    if (!right.valid) return {};
+                    rightEnd = position_;
                     append(value, std::move(right));
                 }
                 if (!accept("]")) return {};
+                if (baseIdentIndex && !resolvedSlice && sliceMask_ && leftEnd == leftStart + 1) {
+                    if (const auto lhsVal = parseConstInt(tokens_[leftStart])) {
+                        std::optional<std::pair<long long, long long>> range;
+                        if (sliceOp.empty()) {
+                            range = std::pair{*lhsVal, *lhsVal};
+                        } else if (rightEnd == rightStart + 1) {
+                            if (const auto rhsVal = parseConstInt(tokens_[rightStart])) {
+                                if (sliceOp == ":") range = std::pair{*lhsVal, *rhsVal};
+                                else if (sliceOp == "+:" && *rhsVal > 0)
+                                    range = std::pair{*lhsVal + *rhsVal - 1, *lhsVal};
+                                else if (sliceOp == "-:" && *rhsVal > 0)
+                                    range = std::pair{*lhsVal, *lhsVal - *rhsVal + 1};
+                            }
+                        }
+                        if (range) {
+                            if (const auto sm = sliceMask_(tokens_[*baseIdentIndex],
+                                                           range->first, range->second)) {
+                                if (*sm != 0) value.unknowns.push_back({*baseIdentIndex, *sm});
+                                resolvedSlice = true;
+                            }
+                        }
+                    }
+                }
             } else if (accept(".") || accept("::")) {
                 if (position_ >= end_ ||
                     tokens_[position_].kind != parser::HdlTokenKind::Identifier) return {};
                 ++position_;
             } else break;
+        }
+        if (baseIdentIndex && !resolvedSlice) {
+            const auto mask = literalMask_(tokens_[*baseIdentIndex]);
+            if (mask != 0) value.unknowns.push_back({*baseIdentIndex, mask});
         }
         return value;
     }
@@ -204,9 +272,10 @@ private:
 [[nodiscard]] inline std::vector<UnknownRelationOccurrence> unknownRelationOccurrences(
     const std::vector<parser::HdlToken>& tokens, std::size_t begin, std::size_t end,
     UnknownRelationParser::LiteralMask predicate,
-    UnknownRelationParser::RelationFilter relationFilter = [](std::size_t) { return true; }) {
+    UnknownRelationParser::RelationFilter relationFilter = [](std::size_t) { return true; },
+    UnknownRelationParser::SliceMask sliceMask = {}) {
     return UnknownRelationParser(tokens, begin, end, std::move(predicate),
-                                 std::move(relationFilter)).collect();
+                                 std::move(relationFilter), std::move(sliceMask)).collect();
 }
 
 } // namespace fpga::analysis::detail

@@ -1,4 +1,7 @@
 # Internal detector regression runner is test-only and never installed or packaged.
+# Link test-only fault-injection hooks into test binaries ONLY (production CLI/GUI link `fpga_test_hooks_prod`).
+link_libraries(fpga_test_hooks_test)
+
 add_executable(fpga_detector_regression_driver ../src/cli/main.cpp ../src/cli/command_line.cpp)
 target_compile_definitions(fpga_detector_regression_driver PRIVATE FPGA_INTERNAL_DETECTOR_TESTS=1)
 target_link_libraries(fpga_detector_regression_driver PRIVATE fpga_core fpga_build_options
@@ -128,7 +131,7 @@ set_tests_properties(detector_line_count PROPERTIES
 add_test(NAME detector_help COMMAND fpga_detector_regression_driver --help)
 set_tests_properties(detector_help PROPERTIES PASS_REGULAR_EXPRESSION "用法：fpga_analyzer_cli")
 add_test(NAME detector_version COMMAND fpga_detector_regression_driver --version)
-set_tests_properties(detector_version PROPERTIES PASS_REGULAR_EXPRESSION "${PROJECT_VERSION}")
+set_tests_properties(detector_version PROPERTIES PASS_REGULAR_EXPRESSION "${FPGA_ANALYZER_DISPLAY_VERSION}")
 add_test(NAME cli_localparam_index_bounds COMMAND fpga_analyzer_cli --standard GJB10157-2021
     --format json --fail-on none "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/localparam_index.sv")
 set_tests_properties(cli_localparam_index_bounds PROPERTIES
@@ -629,3 +632,265 @@ add_test(NAME industrial_gjb_accuracy_unit COMMAND fpga_industrial_gjb_accuracy_
 add_executable(fpga_v3_rust_kernel_tests v3_rust_kernel_tests.cpp)
 target_link_libraries(fpga_v3_rust_kernel_tests PRIVATE fpga_core fpga_build_options)
 add_test(NAME v3_rust_kernel_unit COMMAND fpga_v3_rust_kernel_tests)
+
+add_executable(fpga_m0_5_correctness_tests m0_5_correctness_tests.cpp)
+target_compile_definitions(fpga_m0_5_correctness_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m0_5_correctness_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m0_5_correctness_unit COMMAND fpga_m0_5_correctness_tests)
+
+add_executable(fpga_m0_5_r_correctness_tests m0_5_r_correctness_tests.cpp)
+target_compile_definitions(fpga_m0_5_r_correctness_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m0_5_r_correctness_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m0_5_r_correctness_unit COMMAND fpga_m0_5_r_correctness_tests)
+
+add_executable(fpga_m0_5_r_final_tests m0_5_r_final_tests.cpp)
+target_compile_definitions(fpga_m0_5_r_final_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m0_5_r_final_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m0_5_r_final_unit COMMAND fpga_m0_5_r_final_tests)
+
+add_executable(fpga_m1_persistent_cache_tests m1_persistent_cache_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m1_persistent_cache_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m1_persistent_cache_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m1_persistent_cache_unit COMMAND fpga_m1_persistent_cache_tests)
+
+add_executable(fpga_m1_r_hardening_tests m1_r_hardening_tests.cpp)
+target_compile_definitions(fpga_m1_r_hardening_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m1_r_hardening_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m1_r_hardening_unit COMMAND fpga_m1_r_hardening_tests)
+
+add_executable(fpga_m1_r_final_tests m1_r_final_tests.cpp)
+target_compile_definitions(fpga_m1_r_final_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m1_r_final_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m1_r_final_unit COMMAND fpga_m1_r_final_tests)
+
+add_executable(fpga_m2_perf_equiv_tests m2_perf_equiv_tests.cpp)
+target_compile_definitions(fpga_m2_perf_equiv_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m2_perf_equiv_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m2_perf_equiv_unit COMMAND fpga_m2_perf_equiv_tests)
+
+add_executable(fpga_m3_a_cross_platform_tests m3_a_cross_platform_tests.cpp)
+target_compile_definitions(fpga_m3_a_cross_platform_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_a_cross_platform_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_a_cross_platform_unit COMMAND fpga_m3_a_cross_platform_tests)
+set_tests_properties(m3_a_cross_platform_unit PROPERTIES TIMEOUT 90)
+
+add_executable(fpga_m3_b_completeness_and_gate_tests m3_b_completeness_and_gate_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_b_completeness_and_gate_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_b_completeness_and_gate_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_b_completeness_and_gate_unit COMMAND fpga_m3_b_completeness_and_gate_tests)
+set_tests_properties(m3_b_completeness_and_gate_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_m3_b_r_targeted_tests m3_b_r_targeted_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_b_r_targeted_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_b_r_targeted_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_b_r_targeted_unit COMMAND fpga_m3_b_r_targeted_tests)
+set_tests_properties(m3_b_r_targeted_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_m3_b_r_final_tests m3_b_r_final_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_b_r_final_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_b_r_final_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_b_r_final_unit COMMAND fpga_m3_b_r_final_tests)
+set_tests_properties(m3_b_r_final_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_m3_b_close_tests m3_b_close_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_b_close_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_b_close_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_b_close_unit COMMAND fpga_m3_b_close_tests)
+set_tests_properties(m3_b_close_unit PROPERTIES TIMEOUT 180)
+
+add_executable(fpga_m3_b_patch_01_tests m3_b_patch_01_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_b_patch_01_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_b_patch_01_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_b_patch_01_unit COMMAND fpga_m3_b_patch_01_tests)
+set_tests_properties(m3_b_patch_01_unit PROPERTIES TIMEOUT 180)
+
+add_executable(fpga_m3_b_patch_02_tests m3_b_patch_02_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_b_patch_02_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_b_patch_02_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_b_patch_02_unit COMMAND fpga_m3_b_patch_02_tests)
+set_tests_properties(m3_b_patch_02_unit PROPERTIES TIMEOUT 180)
+
+add_executable(fpga_m3_c_rom_stress_tests m3_c_rom_stress_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_c_rom_stress_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_c_rom_stress_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_c_rom_stress_unit COMMAND fpga_m3_c_rom_stress_tests)
+set_tests_properties(m3_c_rom_stress_unit PROPERTIES TIMEOUT 180)
+
+add_executable(fpga_m3_c_r_hardening_tests m3_c_r_hardening_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_c_r_hardening_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_c_r_hardening_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_c_r_hardening_unit COMMAND fpga_m3_c_r_hardening_tests)
+set_tests_properties(m3_c_r_hardening_unit PROPERTIES TIMEOUT 180)
+
+add_executable(fpga_m3_c_r_final_hardening_tests m3_c_r_final_hardening_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_c_r_final_hardening_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_c_r_final_hardening_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_c_r_final_hardening_unit COMMAND fpga_m3_c_r_final_hardening_tests)
+set_tests_properties(m3_c_r_final_hardening_unit PROPERTIES TIMEOUT 180)
+
+add_executable(fpga_m3_c_closure_tests m3_c_closure_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_c_closure_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_c_closure_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_c_closure_unit COMMAND fpga_m3_c_closure_tests)
+set_tests_properties(m3_c_closure_unit PROPERTIES TIMEOUT 180)
+
+add_executable(fpga_m3_c_closure_r_tests m3_c_closure_r_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3_c_closure_r_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3_c_closure_r_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3_c_closure_r_unit COMMAND fpga_m3_c_closure_r_tests)
+set_tests_properties(m3_c_closure_r_unit PROPERTIES TIMEOUT 180)
+
+add_executable(fpga_rtl_acc_01_r1_tests rtl_acc_01_r1_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_01_r1_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_01_r1_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_01_r1_unit COMMAND fpga_rtl_acc_01_r1_tests)
+set_tests_properties(rtl_acc_01_r1_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_02_tests rtl_acc_02_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_02_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_02_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_02_unit COMMAND fpga_rtl_acc_02_tests)
+set_tests_properties(rtl_acc_02_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_03_tests rtl_acc_03_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_03_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_03_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_03_unit COMMAND fpga_rtl_acc_03_tests)
+set_tests_properties(rtl_acc_03_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_05_b1_r10_5_tests rtl_acc_05_b1_r10_5_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_05_b1_r10_5_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_05_b1_r10_5_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_05_b1_r10_5_unit COMMAND fpga_rtl_acc_05_b1_r10_5_tests)
+set_tests_properties(rtl_acc_05_b1_r10_5_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_05_b2_reset_tests rtl_acc_05_b2_reset_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_05_b2_reset_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_05_b2_reset_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_05_b2_reset_unit COMMAND fpga_rtl_acc_05_b2_reset_tests)
+set_tests_properties(rtl_acc_05_b2_reset_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_05_b3_spacing_tests rtl_acc_05_b3_spacing_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_05_b3_spacing_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_05_b3_spacing_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_05_b3_spacing_unit COMMAND fpga_rtl_acc_05_b3_spacing_tests)
+set_tests_properties(rtl_acc_05_b3_spacing_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_05_b4_generate_tests rtl_acc_05_b4_generate_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_05_b4_generate_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_05_b4_generate_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_05_b4_generate_unit COMMAND fpga_rtl_acc_05_b4_generate_tests)
+set_tests_properties(rtl_acc_05_b4_generate_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_05_b5_regression_tests rtl_acc_05_b5_regression_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_05_b5_regression_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_05_b5_regression_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_05_b5_regression_unit COMMAND fpga_rtl_acc_05_b5_regression_tests)
+set_tests_properties(rtl_acc_05_b5_regression_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_05_b5_p1_slices_tests rtl_acc_05_b5_p1_slices_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_05_b5_p1_slices_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_05_b5_p1_slices_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_05_b5_p1_slices_unit COMMAND fpga_rtl_acc_05_b5_p1_slices_tests)
+set_tests_properties(rtl_acc_05_b5_p1_slices_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_05_c1_param_tests rtl_acc_05_c1_param_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_05_c1_param_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_05_c1_param_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_05_c1_param_unit COMMAND fpga_rtl_acc_05_c1_param_tests)
+set_tests_properties(rtl_acc_05_c1_param_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_05_c2_tristate_tests rtl_acc_05_c2_tristate_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_05_c2_tristate_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_05_c2_tristate_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_05_c2_tristate_unit COMMAND fpga_rtl_acc_05_c2_tristate_tests)
+set_tests_properties(rtl_acc_05_c2_tristate_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_05_c3_reset_tests rtl_acc_05_c3_reset_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_05_c3_reset_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_05_c3_reset_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_05_c3_reset_unit COMMAND fpga_rtl_acc_05_c3_reset_tests)
+set_tests_properties(rtl_acc_05_c3_reset_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_rtl_acc_05_final_p1_width_tests rtl_acc_05_final_p1_width_tests.cpp)
+target_compile_definitions(fpga_rtl_acc_05_final_p1_width_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_rtl_acc_05_final_p1_width_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME rtl_acc_05_final_p1_width_unit COMMAND fpga_rtl_acc_05_final_p1_width_tests)
+set_tests_properties(rtl_acc_05_final_p1_width_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_m3c_p0_01_transaction_tests m3c_p0_01_transaction_tests.cpp)
+target_compile_definitions(fpga_m3c_p0_01_transaction_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3c_p0_01_transaction_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3c_p0_01_transaction_unit COMMAND fpga_m3c_p0_01_transaction_tests)
+set_tests_properties(m3c_p0_01_transaction_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_m3c_p1_02_cache_tests m3c_p1_02_cache_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3c_p1_02_cache_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3c_p1_02_cache_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3c_p1_02_cache_unit COMMAND fpga_m3c_p1_02_cache_tests)
+set_tests_properties(m3c_p1_02_cache_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_m3c_p1_05_r62_loop_reset_tests m3c_p1_05_r62_loop_reset_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3c_p1_05_r62_loop_reset_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3c_p1_05_r62_loop_reset_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3c_p1_05_r62_loop_reset_unit COMMAND fpga_m3c_p1_05_r62_loop_reset_tests)
+set_tests_properties(m3c_p1_05_r62_loop_reset_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_m3c_p1_06_r161_pp_tests m3c_p1_06_r161_pp_tests.cpp ../src/cli/command_line.cpp)
+target_compile_definitions(fpga_m3c_p1_06_r161_pp_tests PRIVATE FPGA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(fpga_m3c_p1_06_r161_pp_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME m3c_p1_06_r161_pp_unit COMMAND fpga_m3c_p1_06_r161_pp_tests)
+set_tests_properties(m3c_p1_06_r161_pp_unit PROPERTIES TIMEOUT 120)
+
+add_executable(fpga_m3_c_soak_driver m3_c_soak_driver.cpp)
+target_link_libraries(fpga_m3_c_soak_driver PRIVATE fpga_core fpga_build_options
+    $<$<PLATFORM_ID:Windows>:psapi>)
+
+if(FPGA_ANALYZER_BUILD_GUI)
+    add_executable(fpga_gui_m0_5_r_incomplete_tests gui_m0_5_r_incomplete_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
+    target_link_libraries(fpga_gui_m0_5_r_incomplete_tests PRIVATE fpga_gui fpga_build_options)
+    add_test(NAME gui_m0_5_r_incomplete_unit COMMAND fpga_gui_m0_5_r_incomplete_tests -platform offscreen)
+    set_tests_properties(gui_m0_5_r_incomplete_unit PROPERTIES TIMEOUT 60)
+
+    add_executable(fpga_gui_m3_b_cancel_state_tests gui_m3_b_cancel_state_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
+    target_link_libraries(fpga_gui_m3_b_cancel_state_tests PRIVATE fpga_gui fpga_build_options)
+    add_test(NAME gui_m3_b_cancel_state_unit COMMAND fpga_gui_m3_b_cancel_state_tests -platform offscreen)
+    set_tests_properties(gui_m3_b_cancel_state_unit PROPERTIES TIMEOUT 60)
+
+    add_executable(fpga_gui_m3_c_responsiveness_tests gui_m3_c_responsiveness_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
+    target_link_libraries(fpga_gui_m3_c_responsiveness_tests PRIVATE fpga_gui fpga_build_options)
+    add_test(NAME gui_m3_c_responsiveness_unit COMMAND fpga_gui_m3_c_responsiveness_tests -platform offscreen)
+    set_tests_properties(gui_m3_c_responsiveness_unit PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+
+    add_executable(fpga_gui_m3_c_r_real_cancel_tests gui_m3_c_r_real_cancel_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
+    target_link_libraries(fpga_gui_m3_c_r_real_cancel_tests PRIVATE fpga_gui fpga_build_options)
+    add_test(NAME gui_m3_c_r_real_cancel_unit COMMAND fpga_gui_m3_c_r_real_cancel_tests -platform offscreen)
+    set_tests_properties(gui_m3_c_r_real_cancel_unit PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+
+    add_executable(fpga_gui_b5_jump_tests gui_b5_jump_tests.cpp $<TARGET_OBJECTS:fpga_branding>)
+    target_link_libraries(fpga_gui_b5_jump_tests PRIVATE fpga_gui fpga_build_options)
+    add_test(NAME gui_b5_jump_unit COMMAND fpga_gui_b5_jump_tests -platform offscreen)
+    set_tests_properties(gui_b5_jump_unit PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+
+    # M5-PREP real native window / DPI / export / restart verification driver (test-only, not installed or packaged)
+    add_executable(fpga_gui_m5_native_verify gui_m5_native_verify.cpp $<TARGET_OBJECTS:fpga_branding>)
+    target_link_libraries(fpga_gui_m5_native_verify PRIVATE fpga_gui fpga_build_options
+        $<$<PLATFORM_ID:Windows>:user32 gdi32>)
+endif()
+
+if(FPGA_BUILD_BENCHMARKS)
+    add_executable(fpga_yosys_spy v3_yosys_spy.cpp)
+    target_link_libraries(fpga_yosys_spy PRIVATE fpga_build_options
+        $<$<PLATFORM_ID:Windows>:psapi>)
+
+    add_executable(fpga_v3_inproc_analyzer_bench v3_inproc_analyzer_bench.cpp)
+    target_link_libraries(fpga_v3_inproc_analyzer_bench PRIVATE fpga_core fpga_build_options
+        $<$<PLATFORM_ID:Windows>:psapi>)
+
+    add_library(fpga_v3_bits_legacy_ref OBJECT v3_bits_legacy_ref.cpp)
+    target_include_directories(fpga_v3_bits_legacy_ref PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    target_link_libraries(fpga_v3_bits_legacy_ref PRIVATE fpga_build_options)
+
+    add_executable(fpga_v3_bits_bench v3_bits_benchmark.cpp $<TARGET_OBJECTS:fpga_v3_bits_legacy_ref>)
+    target_link_libraries(fpga_v3_bits_bench PRIVATE fpga_core fpga_build_options)
+endif()

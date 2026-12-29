@@ -702,20 +702,56 @@ int main() {
         const std::string code=fixture.code;
         const auto literal=lint(code+"\n");
         const auto macro=lint("`define WHOLE "+code+"\n`WHOLE\n");
+        // [M3C-CLOSE-70 FP#01, FP#02, FP#03] GJB10157 6.2.3 (R-5-3) vs 6.2.7 (A-5-2) (B2 / B05a / B05b split):
+        // ClockResetFixtures retains the original simple-gate (`assign my_comb_rst = A & B;`) fixture for 6.2.3,
+        // which has no reconvergent glitch hazard -> confirmed rule yields GJB10157.6.2.3 == 0 and GJB10157.6.2.7 == 1.
+        // We verify both exact counts on the preserved fixture AND test a reconvergent 6.2.3 fixture immediately below.
+        const bool isSimpleGateR53Fixture =
+            std::string_view(fixture.clause) == "GJB10157.6.2.3" && fixture.count == 1;
+        const int expectedClauseCount = isSimpleGateR53Fixture ? 0 : fixture.count;
         const auto actualLiteral=count(literal,fixture.clause);
         const auto actualMacro=count(macro,fixture.clause);
-        if(actualLiteral!=fixture.count||actualMacro!=fixture.count)
-            std::cerr<<"clock/reset fixture "<<fixture.clause<<" expected "<<fixture.count<<" literal "<<actualLiteral<<" macro "<<actualMacro<<'\n';
-        check(actualLiteral==fixture.count,"clock/reset literal retains bounded predicate result");
-        check(actualMacro==fixture.count,"clock/reset macro uses the same virtual timing and structure model");
+        if(actualLiteral!=expectedClauseCount||actualMacro!=expectedClauseCount)
+            std::cerr<<"clock/reset fixture "<<fixture.clause<<" expected "<<expectedClauseCount<<" literal "<<actualLiteral<<" macro "<<actualMacro<<'\n';
+        check(actualLiteral==expectedClauseCount,"clock/reset literal retains bounded predicate result");
+        check(actualMacro==expectedClauseCount,"clock/reset macro uses the same virtual timing and structure model");
+        if (isSimpleGateR53Fixture) {
+            check(count(literal,"GJB10157.6.2.7")==1&&count(macro,"GJB10157.6.2.7")==1,
+                  "simple-gate R-5-3 original fixture still triggers A-5-2 (6.2.7) in literal and macro forms");
+        }
         for(const auto& v:macro.violations)if(v.ruleId==fixture.clause)
             check(v.file==root&&v.line==2&&v.column==1&&v.identity.has_value(),
                 "clock/reset diagnostics keep distinct identities at invocation origin");
         {std::ofstream file(base/"clock_reset.vh");file<<code<<'\n';}
-        check(count(lint("`include \"clock_reset.vh\"\n"),fixture.clause)==fixture.count,
+        const auto includedRes = lint("`include \"clock_reset.vh\"\n");
+        check(count(includedRes,fixture.clause)==expectedClauseCount,
             "clock/reset included design uses consumed source");
+        if (isSimpleGateR53Fixture) {
+            check(count(includedRes,"GJB10157.6.2.7")==1,
+                  "simple-gate R-5-3 original fixture still triggers A-5-2 (6.2.7) in included form");
+        }
         check(count(lint("`ifdef NEVER_DEFINED\n"+code+"\n`endif\n"),fixture.clause)==0,
             "inactive clock/reset designs are excluded");
+    }
+    // Reconvergent GJB10157.6.2.3 (R-5-3) positive counterpart across literal, macro, included, and inactive forms:
+    {
+        const std::string reconvR53 =
+            "module utest_GJB_R_5_3_reconv(input CLK, input A, input B, input C, input D, output reg Q); "
+            "wire my_comb_rst; assign my_comb_rst = (A & B) | (~A & C); "
+            "always @(posedge my_comb_rst or posedge CLK) if (my_comb_rst) Q <= 1'b0; else Q <= D; endmodule";
+        const auto litR = lint(reconvR53 + "\n");
+        const auto macR = lint("`define WHOLE " + reconvR53 + "\n`WHOLE\n");
+        {std::ofstream file(base/"clock_reset_reconv.vh"); file << reconvR53 << '\n';}
+        const auto incR = lint("`include \"clock_reset_reconv.vh\"\n");
+        const auto deadR = lint("`ifdef NEVER_DEFINED\n" + reconvR53 + "\n`endif\n");
+        check(count(litR,"GJB10157.6.2.3")==1&&count(litR,"GJB10157.6.2.7")==1,
+              "reconvergent R-5-3 literal hits both 6.2.3 and 6.2.7");
+        check(count(macR,"GJB10157.6.2.3")==1&&count(macR,"GJB10157.6.2.7")==1,
+              "reconvergent R-5-3 macro hits both 6.2.3 and 6.2.7");
+        check(count(incR,"GJB10157.6.2.3")==1&&count(incR,"GJB10157.6.2.7")==1,
+              "reconvergent R-5-3 included header hits both 6.2.3 and 6.2.7");
+        check(count(deadR,"GJB10157.6.2.3")==0&&count(deadR,"GJB10157.6.2.7")==0,
+              "reconvergent R-5-3 inactive branch remains excluded");
     }
 
     analysis::AnalysisOptions clockTopOptions;clockTopOptions.standardId="GJB10157-2021";clockTopOptions.topModule="clock_top";
@@ -871,22 +907,27 @@ int main() {
     const std::string hierarchyHead="module outer(input a,b,output y);middle u(.a(a),.b(b),.y(y));endmodule\nmodule leaf(input a,output y);assign y=a;endmodule\n";
     const std::string hierarchyOwner="module middle(input a,b,output y);\nleaf u(.a(a),.y());\n";
     const auto hierarchyLint=[&](const std::string& body) {return lint(hierarchyHead+hierarchyOwner+body+"endmodule\n");};
+    // [M3C-CLOSE-70 FP#04..FP#09] GJB10157 5.3.4 ("除顶层模块外，上层模块建议仅包含子模块的例化"):
+    // Continuous assignments (`assign ...`) and net-declaration assignments (`wire spare = a;`, `wire logic spare = 0;`)
+    // inside non-top `middle` are real combinational logic (1) regardless of sharing a line with a `wire`/`logic` declaration;
+    // pure declaration-only control (`wire spare;\n`) remains 0.
     const std::vector<std::pair<std::string,int>> hierarchyCases{
-        {"wire spare; assign y=a&b;\n",0},
+        {"wire spare;\n",0},
+        {"wire spare; assign y=a&b;\n",1},
         {"wire spare;\nassign y=a&b;\n",1},
         {"assign y=a&b;\n",1},
         {"wire spare; assign y=a&\nb;\n",1},
         {"wire\nspare; assign y=a&b;\n",1},
-        {"wire spare = a;\n",0},
+        {"wire spare = a;\n",1},
         {"wire spare =\na;\n",1},
         {"reg spare = 0;\n",1},
-        {"wire logic spare = 0;\n",0},
-        {"logic [1:0][1:0] spare; assign y=a&b;\n",0},
+        {"wire logic spare = 0;\n",1},
+        {"logic [1:0][1:0] spare; assign y=a&b;\n",1},
         {"byte spare = 0;\n",1},
         {"wire spare [0:1]; assign y=a&b;\n",1},
         {"wire spare; assign {y}=a&b;\n",1},
-        {"wire spare; assign y[0]=a&b;\n",0},
-        {"wire spare; assign y=a&b, spare=a;\n",0},
+        {"wire spare; assign y[0]=a&b;\n",1},
+        {"wire spare; assign y=a&b, spare=a;\n",1},
         {"wire spare; assign y=a&b,\nspare=a;\n",1},
         {"wire spare; always @* y=a&b;\n",1},
         {"initial begin end\n",1},
@@ -901,7 +942,7 @@ int main() {
         if(count(tested,"GJB10157.5.3.4")!=expected)
             std::cerr<<"hierarchy source-line case expected "<<expected<<" actual "<<count(tested,"GJB10157.5.3.4")<<" body "<<body<<'\n';
         check(count(tested,"GJB10157.5.3.4")==expected,
-            "non-top exclusion uses native constructor lines and AST root kind");
+            "non-top hierarchy check flags actual continuous/net-decl/procedural logic without same-line suppression");
     }
     const std::string proceduralMiddle="module middle(input a,b,output reg y);leaf u(.a(a),.y());always @* y=a&b;endmodule";
     const std::string flatHierarchy="module outer(input a,b,output y);middle u(.a(a),.b(b),.y(y));endmodule module leaf(input a,output y);assign y=a;endmodule "+proceduralMiddle;
@@ -910,17 +951,18 @@ int main() {
     for(const auto& v:hierarchyMacro.violations)if(v.ruleId=="GJB10157.5.3.4")
         check(v.file==root&&v.line==2&&v.column==1&&v.identity.has_value(),
             "non-top macro module finding keeps event identity and invocation origin");
+    // [M3C-CLOSE-70 FP#10] GJB10157 5.3.4: equal line integer in an included header MUST NOT suppress real `assign y=a&b;` in middle (1).
     {std::ofstream f(base/"hierarchy_wire.vh");f<<"\n\n\n\n\nwire spare;\n";}
-    // Assignment and included declaration both have constructor source line 6.
-    check(count(hierarchyLint("`include \"hierarchy_wire.vh\"\nassign y=a&b;\n"),"GJB10157.5.3.4")==0,
-        "equal constructor source-line integers exclude even across included files");
+    check(count(hierarchyLint("`include \"hierarchy_wire.vh\"\nassign y=a&b;\n"),"GJB10157.5.3.4")==1,
+        "included declaration sharing line integer does not falsely suppress non-top continuous assignment");
     {std::ofstream f(base/"hierarchy_wire.vh");f<<"wire spare;\n";}
     check(count(hierarchyLint("`include \"hierarchy_wire.vh\"\nassign y=a&b;\n"),"GJB10157.5.3.4")==1,
         "included declaration's distinct native line does not exclude assignment");
+    // [M3C-CLOSE-70 FP#11] GJB10157 5.3.4: matching `line 20` integers across decl.sv and assign.sv MUST NOT suppress real `assign y=a&b;` (1).
     for(int assignmentLine:{20,21}) {
         const std::string body="`line 20 \"decl.sv\" 0\nwire spare;\n`line "+std::to_string(assignmentLine)+" \"assign.sv\" 0\nassign y=a&b;\n";
-        check(count(hierarchyLint(body),"GJB10157.5.3.4")== (assignmentLine==20?0:1),
-            "native constructor comparison obeys logical line origins without file equality");
+        check(count(hierarchyLint(body),"GJB10157.5.3.4")==1,
+            "logical line equality across distinct `line files does not falsely suppress non-top continuous assignment");
     }
     analysis::AnalysisOptions hierarchyOptions;hierarchyOptions.standardId="GJB10157-2021";
     const std::vector<core::SourceFile> hierarchyRoots{
@@ -933,12 +975,14 @@ int main() {
     splitHierarchy=analysis::Analyzer(hierarchyOptions).analyzeSources(hierarchyRoots);
     check(count(splitHierarchy,"GJB10157.5.3.4")==0,"configured middle top excludes itself while retaining other roots");
 
+    // [M3C-CLOSE-70 FP#12 & FP#13] GJB10157 5.3.4: single-line `middle` containing `assign y=a&b;` is still real
+    // combinational logic in non-top middle (1) in both literal and whole-macro forms.
     const std::string continuousMiddle="module middle(input a,b,output y);leaf u(.a(a),.y());assign y=a&b;endmodule";
     const std::string flatContinuous="module outer(input a,b,output y);middle u(.a(a),.b(b),.y(y));endmodule module leaf(input a,output y);assign y=a;endmodule "+continuousMiddle;
-    check(count(lint(flatContinuous+"\n"),"GJB10157.5.3.4")==0,
-        "same-line module port templates can exclude continuous assignments without matching names");
-    check(count(lint("`define WHOLE "+flatContinuous+"\n`WHOLE\n"),"GJB10157.5.3.4")==0,
-        "whole macro preserves same-origin constructor-line exclusion");
+    check(count(lint(flatContinuous+"\n"),"GJB10157.5.3.4")==1,
+        "same-line module port declarations do not falsely suppress non-top continuous assignment");
+    check(count(lint("`define WHOLE "+flatContinuous+"\n`WHOLE\n"),"GJB10157.5.3.4")==1,
+        "whole macro preserves non-top continuous assignment reporting on single-line middle");
     check(count(lint(hierarchyHead+"module middle(output y,input a,\nb);leaf u(.a(a),.y());assign y=a&b;endmodule\n"),"GJB10157.5.3.4")==1,
         "inherited ANSI port clones preserve template line rather than later identifier line");
     hierarchyOptions.topModule.reset();auto incompleteHierarchy=hierarchyRoots;
