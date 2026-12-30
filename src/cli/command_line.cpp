@@ -1413,6 +1413,9 @@ int run(std::span<const std::string_view> arguments, std::ostream& out, std::ost
     int exitCode = 0;
     if (hasOperationalError) {
         exitCode = 2;
+        for (const auto& opErr : result.errors) {
+            err << "错误：" << opErr << '\n';
+        }
     } else if (strictIncomplete) {
         exitCode = 3;
         err << "严格完整性门禁未通过（status="

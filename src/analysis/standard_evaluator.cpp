@@ -1622,10 +1622,45 @@ void checkVhdlHierarchyUndrivenReads(
     for (std::size_t index = 0; index + 1 < tokens.size(); ++index) {
         const auto architecture = activeArchitecture[index];
         if (architecture == 0 ||
-            tokens[index].kind != parser::HdlTokenKind::Identifier ||
-            tokens[index + 1].text != "<=") continue;
+            tokens[index].kind != parser::HdlTokenKind::Identifier) continue;
+        // Do not treat record member names (`rec.field <=`) as standalone signal drivers
+        if (index > 0 && tokens[index - 1].text == ".") continue;
         const SignalKey key{architecture, lower(tokens[index].text)};
-        if (candidates.contains(key)) drivers.insert(key);
+        if (!candidates.contains(key)) continue;
+        std::size_t cursor = index + 1;
+        while (cursor < tokens.size() && activeArchitecture[cursor] == architecture) {
+            if (tokens[cursor].text == "(") {
+                std::size_t depth = 1;
+                ++cursor;
+                while (cursor < tokens.size() && depth > 0) {
+                    if (tokens[cursor].text == "(") ++depth;
+                    else if (tokens[cursor].text == ")") --depth;
+                    ++cursor;
+                }
+                continue;
+            }
+            if (tokens[cursor].text == "." && cursor + 1 < tokens.size() &&
+                tokens[cursor + 1].kind == parser::HdlTokenKind::Identifier) {
+                cursor += 2;
+                continue;
+            }
+            break;
+        }
+        if (cursor < tokens.size() && tokens[cursor].text == "<=") {
+            // Guard against relational `<=` inside conditions
+            bool isCondition = false;
+            for (std::size_t back = index; back > 0;) {
+                const auto prev = lower(tokens[--back].text);
+                if (prev == ";" || prev == "begin" || prev == "then" || prev == "else" ||
+                    prev == "loop" || prev == "=>" || prev == "generate") break;
+                if (prev == "if" || prev == "elsif" || prev == "while" || prev == "when" ||
+                    prev == "until" || prev == "assert" || prev == "(" || prev == "<=" || prev == ":=") {
+                    isCondition = true;
+                    break;
+                }
+            }
+            if (!isCondition) drivers.insert(key);
+        }
     }
 
     const auto matchingEntityPorts = [&](std::string_view target)
@@ -1751,16 +1786,17 @@ void checkVhdlHierarchyUndrivenReads(
                 if (namedSeen || ordinal >= ports.size()) continue;
                 formalIndex = ordinal;
             }
-            if (!formalIndex || actual + 1 != association.end ||
+            if (!formalIndex || actual >= association.end ||
                 tokens[actual].kind != parser::HdlTokenKind::Identifier ||
                 lower(tokens[actual].text) == "open") continue;
+            const auto direction = ports[*formalIndex].direction;
             const SignalKey key{architecture, lower(tokens[actual].text)};
             if (!candidates.contains(key)) continue;
-            const auto direction = ports[*formalIndex].direction;
             if (direction == parser::PortDirection::Output ||
                 direction == parser::PortDirection::Inout) {
+                // Both whole-signal and sliced/record actuals (`sig(0)`, `sig.field`) drive `sig`
                 drivers.insert(key);
-            } else if (direction == parser::PortDirection::Input) {
+            } else if (direction == parser::PortDirection::Input && actual + 1 == association.end) {
                 reads.try_emplace(key, HierarchyRead{tokens[actual].text,
                                                      tokens[actual].line,
                                                      tokens[actual].column});
@@ -6722,8 +6758,13 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                      ++rhs) {
                     if (tokens[rhs].kind != parser::HdlTokenKind::Identifier ||
                         !outputPorts.contains(lower(tokens[rhs].text))) continue;
-                    if (rhs + 2 < tokens.size() && tokens[rhs + 1].text == "'" &&
-                        lower(tokens[rhs + 2].text) == "event") continue;
+                    if (rhs + 2 < tokens.size() && tokens[rhs + 1].text == "'") {
+                        const auto attr = lower(tokens[rhs + 2].text);
+                        if (attr == "event" || attr == "range" || attr == "reverse_range" ||
+                            attr == "length" || attr == "left" || attr == "right" ||
+                            attr == "high" || attr == "low" || attr == "ascending" ||
+                            attr == "subtype" || attr == "base") continue;
+                    }
                     emit(result, "GJB9765.4.2.b", source,
                          tokens[rhs].line, tokens[rhs].column,
                          "输出端口被同模块赋值表达式回读：" + tokens[rhs].text);
@@ -7028,6 +7069,9 @@ static void evaluateStandardProfile(AnalysisResult& result,
         if(profile->id=="GJB10157-2021") {
             if(!frontendModuleIndexKnown) {
                 result.errors.push_back("顶层设计无法可靠确认，请先处理宏或包含文件问题："+*options.topModule);
+                std::erase_if(result.violations, [](const Violation& v) {
+                    return !v.ruleId.starts_with("PP-") && !v.ruleId.starts_with("SYNTAX-");
+                });
                 return;
             }
             const auto found=frontendModules.find(std::string(configuredVerilogTop(*options.topModule)));

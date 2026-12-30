@@ -1013,9 +1013,19 @@ void checkVhdlConstantStaticInitializers(
                 continue;
             }
 
+            auto isVhdlStaticAttrAt = [&](std::size_t pos) {
+                if (pos + 2 >= end || tokens[pos + 1].text != "'") return false;
+                const auto attr = lower(tokens[pos + 2].text);
+                return attr == "range" || attr == "reverse_range" || attr == "length" ||
+                       attr == "left" || attr == "right" || attr == "high" || attr == "low" ||
+                       attr == "ascending" || attr == "subtype" || attr == "base" ||
+                       attr == "pos" || attr == "val";
+            };
             std::set<std::string> dependencies;
             for (auto rhs = assignment + 1; rhs < end; ++rhs) {
                 if (tokens[rhs].kind != parser::HdlTokenKind::Identifier) continue;
+                if (rhs > assignment + 1 && tokens[rhs - 1].text == ".") continue;
+                if (isVhdlStaticAttrAt(rhs)) continue;
                 const auto name = lower(tokens[rhs].text);
                 if (!reserved.contains(name)) dependencies.insert(name);
             }
@@ -1161,6 +1171,16 @@ void checkVhdlImplicitNumericConversions(
             const auto target = lower(std::string(targetText));
             for (auto rhs = rhsBegin; rhs < end; ++rhs) {
                 if (tokens[rhs].kind != parser::HdlTokenKind::Identifier) continue;
+                if (rhs > rhsBegin && tokens[rhs - 1].text == ".") continue;
+                if (rhs + 2 < end && tokens[rhs + 1].text == "'") {
+                    const auto attr = lower(tokens[rhs + 2].text);
+                    if (attr == "left" || attr == "right" || attr == "high" || attr == "low" ||
+                        attr == "length" || attr == "pos" || attr == "range" || attr == "reverse_range" ||
+                        attr == "ascending") {
+                        // Static array/index attributes yield integer, not the base vector's type.
+                        continue;
+                    }
+                }
                 const auto sourceName = lower(tokens[rhs].text);
                 const auto sourceType = declared.find(sourceName);
                 if (sourceType == declared.end() ||

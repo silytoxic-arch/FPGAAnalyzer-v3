@@ -1086,9 +1086,26 @@ std::vector<ConstantRange> verilogUnpackedDeclarationRanges(
     for (std::size_t token = name + 1; token < end && tokens[token].text == "[";) {
         const auto after = skipBalanced(tokens, token, end, "[", "]");
         if (!after) return {};
-        const auto range = verilogDeclarationRangeBounds(tokens, token, *after, defaults);
-        if (!range) return {};
-        result.push_back(*range);
+        if (const auto range = verilogDeclarationRangeBounds(tokens, token, *after, defaults)) {
+            result.push_back(*range);
+        } else if (token + 1 < *after - 1) {
+            // SystemVerilog C-style fixed-size unpacked array dimension: `logic [5:0] arr [32];` -> [0..31]
+            bool hasColon = false;
+            for (std::size_t k = token + 1; k < *after - 1; ++k) {
+                if (tokens[k].text == ":") { hasColon = true; break; }
+            }
+            if (!hasColon) {
+                if (const auto sz = verilogDefaultInteger(tokens, token + 1, *after - 1, defaults);
+                    sz && *sz > 0) {
+                    result.push_back(ConstantRange{0, *sz - 1});
+                    token = *after;
+                    continue;
+                }
+            }
+            return {};
+        } else {
+            return {};
+        }
         token = *after;
     }
     return result;
@@ -1895,8 +1912,10 @@ void appendConstantSelectIssues(const core::SourceFile& source,
     const std::string_view closer = vhdl ? ")" : "]";
     for (std::size_t token = begin; token + 2 < end; ++token) {
         if (!identifier(tokens[token]) || tokens[token + 1].text != opener) continue;
+        if (token > begin && tokens[token - 1].text == ".") continue;
         const auto signal = signals.find(vhdl ? lower(tokens[token].text) : tokens[token].text);
         if (signal == signals.end()) continue;
+        if (tokens[token].offset == signal->second.declaration.byteOffset) continue;
         std::size_t chainEnd = token + 1;
         while (chainEnd < end && tokens[chainEnd].text == opener) {
             const auto after = skipBalanced(tokens, chainEnd, end, opener, closer);
@@ -6487,6 +6506,7 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
             while (statementEnd < end && tokens[statementEnd].text != ";") ++statementEnd;
             for (std::size_t sourceToken = rhs; sourceToken < statementEnd; ++sourceToken) {
                 if (!identifier(tokens[sourceToken])) continue;
+                if (sourceToken > rhs && tokens[sourceToken - 1].text == ".") continue;
                 const auto dependency = signals.find(tokens[sourceToken].text);
                 if (dependency == signals.end() || dependency->second.memory) continue;
                 const auto sourceNodes = verilogDependencyNodes(
@@ -6499,10 +6519,14 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
             }
             i = statementEnd < end ? statementEnd : i;
         }
+        std::size_t combProcIdx = 0;
         for (const auto& process : processes) {
             if (!verilogCombinationalProcess(tokens, process, end)) continue;
+            ++combProcIdx;
             std::set<std::size_t> loopHeaderTokens;
-            std::set<std::string> assignedPreviously;
+            std::map<std::string, int> ssaVersion;
+            std::map<std::string, std::string> ssaFinalDisplay;
+            std::map<std::string, core::SourceLocation> ssaFinalLoc;
             for (std::size_t i = process.begin; i + 1 < process.end; ++i) {
                 if (!tokenIs(tokens[i], "for") || tokens[i + 1].text != "(") continue;
                 const auto after = skipBalanced(tokens, i + 1, process.end, "(", ")");
@@ -6510,6 +6534,9 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
                 for (std::size_t token = i; token < *after; ++token) loopHeaderTokens.insert(token);
                 i = *after - 1;
             }
+            const auto ssaNodeName = [&](const std::string& baseNode, int ver) {
+                return "$ssa$" + std::to_string(combProcIdx) + "$" + baseNode + "$" + std::to_string(ver);
+            };
             for (std::size_t i = process.begin; i < process.end; ++i) {
                 if (!identifier(tokens[i]) || loopHeaderTokens.contains(i) ||
                     (i > process.begin && tokens[i - 1].text == ".")) continue;
@@ -6525,22 +6552,43 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
                 while (statementEnd < process.end && tokens[statementEnd].text != ";") {
                     ++statementEnd;
                 }
+                const bool isBlocking = tokens[*op].text == "=";
+                std::vector<std::pair<std::string, std::string>> rhsDeps;
                 for (std::size_t sourceToken = rhs; sourceToken < statementEnd; ++sourceToken) {
                     if (!identifier(tokens[sourceToken])) continue;
+                    if (sourceToken > rhs && tokens[sourceToken - 1].text == ".") continue;
                     const auto dependency = signals.find(tokens[sourceToken].text);
                     if (dependency == signals.end() || dependency->second.memory) continue;
-                    if (dependency->first == target->first && tokens[*op].text == "=" &&
-                        assignedPreviously.contains(target->first)) continue;
                     const auto sourceNodes = verilogDependencyNodes(
                         tokens, sourceToken, statementEnd, dependency->second);
-                    for (const auto& targetNode : targetNodes)
-                        for (const auto& sourceNode : sourceNodes)
-                            addCombinationalDependency(combinationalGraph, targetNode, sourceNode,
-                                location(source, tokens[i]), tokens[i].text,
-                                tokens[sourceToken].text);
+                    for (const auto& sourceNode : sourceNodes) {
+                        const auto vit = ssaVersion.find(sourceNode);
+                        const std::string readNode = (isBlocking && vit != ssaVersion.end())
+                            ? ssaNodeName(sourceNode, vit->second)
+                            : sourceNode;
+                        rhsDeps.emplace_back(readNode, tokens[sourceToken].text);
+                    }
                 }
-                assignedPreviously.insert(target->first);
+                const auto targetLoc = location(source, tokens[i]);
+                for (const auto& targetNode : targetNodes) {
+                    std::string writeNode = targetNode;
+                    if (isBlocking) {
+                        const int nextVer = ++ssaVersion[targetNode];
+                        writeNode = ssaNodeName(targetNode, nextVer);
+                        ssaFinalDisplay.try_emplace(targetNode, tokens[i].text);
+                        ssaFinalLoc.try_emplace(targetNode, targetLoc);
+                    }
+                    for (const auto& [readNode, srcDisp] : rhsDeps) {
+                        addCombinationalDependency(combinationalGraph, writeNode, readNode,
+                            targetLoc, tokens[i].text, srcDisp);
+                    }
+                }
                 i = statementEnd < process.end ? statementEnd : i;
+            }
+            for (const auto& [targetNode, ver] : ssaVersion) {
+                addCombinationalDependency(combinationalGraph, targetNode,
+                    ssaNodeName(targetNode, ver),
+                    ssaFinalLoc[targetNode], ssaFinalDisplay[targetNode], ssaFinalDisplay[targetNode]);
             }
         }
         appendCombinationalLoopIssues(combinationalGraph, issues, moduleName);
@@ -7381,8 +7429,38 @@ void appendVhdlUnreachableComparisons(
     }
 }
 
-std::vector<SemanticIssue> analyzeVhdl(const core::SourceFile& source,
-                                       bool unreachableComparisonsOnly = false) {
+bool isVhdlReservedForSignalDecl(std::string_view word) {
+    static const std::unordered_set<std::string_view> words{
+        "abs", "access", "after", "alias", "all", "and", "architecture", "array",
+        "assert", "attribute", "begin", "block", "body", "buffer", "bus", "case",
+        "component", "configuration", "constant", "disconnect", "downto", "else",
+        "elsif", "end", "entity", "exit", "file", "for", "function", "generate",
+        "generic", "group", "guarded", "if", "impure", "in", "inertial", "inout",
+        "is", "label", "library", "linkage", "literal", "loop", "map", "mod",
+        "nand", "new", "next", "nor", "not", "null", "of", "on", "open", "or",
+        "others", "out", "package", "port", "postponed", "procedure", "process",
+        "pure", "range", "record", "register", "reject", "rem", "report", "return",
+        "rol", "ror", "select", "severity", "shared", "signal", "sla", "sll",
+        "sra", "srl", "subtype", "then", "to", "transport", "type", "unaffected",
+        "units", "until", "use", "variable", "wait", "when", "while", "with",
+        "xnor", "xor"
+    };
+    return words.contains(word);
+}
+
+bool isVhdlStaticAttributeName(std::string_view word) {
+    static const std::unordered_set<std::string_view> attrs{
+        "range", "reverse_range", "length", "left", "right", "high", "low",
+        "ascending", "subtype", "base", "pos", "val", "succ", "pred",
+        "leftof", "rightof", "image", "value"
+    };
+    return attrs.contains(word);
+}
+
+std::vector<SemanticIssue> analyzeVhdl(
+    const core::SourceFile& source,
+    bool unreachableComparisonsOnly = false,
+    const std::map<std::string, std::int64_t>* externalVhdlConstants = nullptr) {
     const auto tokensPtr = tokenizeView(source);
     const auto& tokens = *tokensPtr;
     std::vector<SemanticIssue> issues;
@@ -7480,6 +7558,7 @@ std::vector<SemanticIssue> analyzeVhdl(const core::SourceFile& source,
                 for (std::size_t name = body + 1; name < colon; ++name) {
                     if (identifier(tokens[name])) {
                         const auto key = lower(tokens[name].text);
+                        if (isVhdlReservedForSignalDecl(key)) continue;
                         const auto [signal, inserted] = signals.try_emplace(key,
                             SignalState{Direction::Internal, location(source, tokens[name]), {},
                                         false, false, false, width, range, unsignedNumeric,
@@ -7617,8 +7696,13 @@ std::vector<SemanticIssue> analyzeVhdl(const core::SourceFile& source,
         // VHDL generate condition intersection, local signal scoping, and bit-range overlap.
         std::set<std::string> archSignalNames;
         for (const auto& [sigKey, _] : signals) archSignalNames.insert(sigKey);
-        const auto genEnv = vhdl_gen::buildVhdlGenEnv(
+        auto genEnv = vhdl_gen::buildVhdlGenEnv(
             tokens, architecture, body, unitName, archSignalNames);
+        if (externalVhdlConstants) {
+            for (const auto& [cname, cval] : *externalVhdlConstants) {
+                genEnv.constInts.try_emplace(cname, cval);
+            }
+        }
 
         // Collect OUT/INOUT formal ports of entities and declared components in this file
         // so component/entity instantiations participate in generate/scope/slice driver analysis.
@@ -8501,9 +8585,34 @@ std::vector<SemanticIssue> analyzeVhdl(const core::SourceFile& source,
             if (allOrClocked) continue;
 
             std::map<std::string, std::size_t> reads;
-            for (std::size_t i = *after; i < process.end && i < end; ++i) {
-                if (!identifier(tokens[i]) ||
-                    vhdlAssignmentOperator(tokens, i, process.end)) {
+            const std::size_t procBodyStart = std::max(*after, process.begin);
+            for (std::size_t i = procBodyStart; i < process.end && i < end; ++i) {
+                if (!identifier(tokens[i])) continue;
+                if (i > procBodyStart && tokens[i - 1].text == ".") continue;
+                if (i + 2 < process.end && tokens[i + 1].text == "'" &&
+                    isVhdlStaticAttributeName(lower(tokens[i + 2].text))) continue;
+                if (const auto assignOp = vhdlAssignmentOperator(tokens, i, process.end)) {
+                    // Skip the entire LHS target prefix (including record fields `.field`),
+                    // while still scanning dynamic index expressions inside `(...)` on the LHS.
+                    std::size_t k = i + 1;
+                    while (k < *assignOp) {
+                        if (tokens[k].text == "(") {
+                            const auto afterParen = skipBalanced(tokens, k, *assignOp, "(", ")");
+                            if (!afterParen) break;
+                            for (std::size_t idxTok = k + 1; idxTok + 1 < *afterParen; ++idxTok) {
+                                if (!identifier(tokens[idxTok])) continue;
+                                if (idxTok > k + 1 && tokens[idxTok - 1].text == ".") continue;
+                                if (idxTok + 2 < *afterParen && tokens[idxTok + 1].text == "'" &&
+                                    isVhdlStaticAttributeName(lower(tokens[idxTok + 2].text))) continue;
+                                const auto fIdx = signals.find(lower(tokens[idxTok].text));
+                                if (fIdx != signals.end()) reads.try_emplace(fIdx->first, idxTok);
+                            }
+                            k = *afterParen;
+                            continue;
+                        }
+                        ++k;
+                    }
+                    i = *assignOp;
                     continue;
                 }
                 const auto found = signals.find(lower(tokens[i].text));
@@ -8619,11 +8728,87 @@ std::vector<SemanticIssue> analyzeVhdl(const core::SourceFile& source,
 
 } // namespace detail
 
-std::vector<SemanticIssue> analyzeSemantics(const core::SourceFile& source) {
+std::vector<SemanticIssue> analyzeSemantics(
+    const core::SourceFile& source,
+    const std::map<std::string, std::int64_t>* externalVhdlConstants) {
     if (source.language() == core::HdlLanguage::Verilog ||
         source.language() == core::HdlLanguage::SystemVerilog) return detail::analyzeVerilog(source);
-    if (source.language() == core::HdlLanguage::Vhdl) return detail::analyzeVhdl(source);
+    if (source.language() == core::HdlLanguage::Vhdl)
+        return detail::analyzeVhdl(source, false, externalVhdlConstants);
     return {};
+}
+
+std::map<std::string, std::int64_t>
+collectVhdlPackageIntConstants(const std::vector<core::SourceFile>& sources) {
+    std::map<std::string, std::int64_t> result;
+    for (const auto& source : sources) {
+        if (source.language() != core::HdlLanguage::Vhdl) continue;
+        const auto tokensPtr = tokenizeView(source);
+        const auto& tokens = *tokensPtr;
+        for (std::size_t i = 0; i + 5 < tokens.size(); ++i) {
+            if (!detail::tokenIs(tokens[i], "package") ||
+                (i > 0 && detail::tokenIs(tokens[i - 1], "end"))) continue;
+            if (detail::tokenIs(tokens[i + 1], "body")) continue;
+            std::size_t pEnd = i + 2;
+            while (pEnd + 1 < tokens.size()) {
+                if (detail::tokenIs(tokens[pEnd], "end") &&
+                    (detail::tokenIs(tokens[pEnd + 1], "package") ||
+                     detail::tokenIs(tokens[pEnd + 1], tokens[i + 1].text))) break;
+                ++pEnd;
+            }
+            for (std::size_t k = i + 2; k + 5 < pEnd; ++k) {
+                if (!detail::tokenIs(tokens[k], "constant") ||
+                    !detail::identifier(tokens[k + 1]) ||
+                    tokens[k + 2].text != ":") continue;
+                const auto cname = detail::lower(tokens[k + 1].text);
+                if (detail::isVhdlReservedForSignalDecl(cname)) continue;
+                const auto typeWord = detail::lower(tokens[k + 3].text);
+                if (typeWord != "integer" && typeWord != "natural" && typeWord != "positive") continue;
+                std::size_t assign = k + 4;
+                std::size_t rhsBegin = pEnd;
+                while (assign < pEnd && tokens[assign].text != ";") {
+                    if (tokens[assign].text == ":=") { rhsBegin = assign + 1; break; }
+                    if (tokens[assign].text == ":" && assign + 1 < pEnd && tokens[assign + 1].text == "=") {
+                        rhsBegin = assign + 2;
+                        break;
+                    }
+                    ++assign;
+                }
+                if (rhsBegin >= pEnd) continue;
+                std::size_t semi = rhsBegin;
+                while (semi < pEnd && tokens[semi].text != ";") ++semi;
+                if (semi >= pEnd) break;
+                // Simple integer constant (optional unary +/- + decimal literal or previously known constant)
+                bool neg = false;
+                std::size_t cur = rhsBegin;
+                if (cur < semi && (tokens[cur].text == "-" || tokens[cur].text == "+")) {
+                    neg = (tokens[cur].text == "-");
+                    ++cur;
+                }
+                if (cur + 1 == semi) {
+                    std::int64_t val = 0;
+                    bool ok = false;
+                    if (tokens[cur].kind == HdlTokenKind::Number) {
+                        std::string clean;
+                        for (char ch : tokens[cur].text) if (ch != '_') clean.push_back(ch);
+                        if (!clean.empty() && std::all_of(clean.begin(), clean.end(),
+                                [](unsigned char c) { return std::isdigit(c) != 0; })) {
+                            try { val = std::stoll(clean); ok = true; } catch (...) {}
+                        }
+                    } else if (detail::identifier(tokens[cur])) {
+                        if (const auto it = result.find(detail::lower(tokens[cur].text)); it != result.end()) {
+                            val = it->second;
+                            ok = true;
+                        }
+                    }
+                    if (ok) result.try_emplace(cname, neg ? -val : val);
+                }
+                k = semi;
+            }
+            i = pEnd;
+        }
+    }
+    return result;
 }
 
 std::vector<SemanticIssue> analyzeVhdlUnreachableComparisons(const core::SourceFile& source) {

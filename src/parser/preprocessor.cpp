@@ -100,22 +100,50 @@ PreprocessorResult preprocess(const core::SourceFile& source,
         macros.clear();
         for(const auto& name:validatedFrontend->initialMacroNames) macros[name]="1";
     }
-    std::map<std::size_t,std::vector<const FrontendConditionalDecision*>> decisions;
-    if(validatedFrontend) for(const auto& item:validatedFrontend->conditionalDecisions)
-        if(item.physical.file.lexically_normal()==source.path().lexically_normal())
-            decisions[item.physical.line].push_back(&item);
-    bool projectionUnproved=false;
-
     std::unordered_set<std::size_t> directiveOffsets;
+    std::unordered_set<std::size_t> physicalConditionalLines;
     const auto rawTokensPtr = tokenizeView(source);
     const auto& rawTokens = *rawTokensPtr;
     bool conditionalOnly=true;
     for (std::size_t i=0;i<rawTokens.size();++i) if(rawTokens[i].text=="`") {
         directiveOffsets.insert(rawTokens[i].offset);
         const auto name=i+1<rawTokens.size() ? rawTokens[i+1].text : std::string{};
-        if(name!="ifdef" && name!="ifndef" && name!="elsif" && name!="else" && name!="endif")
+        if(name=="ifdef" || name=="ifndef" || name=="elsif" || name=="else" || name=="endif") {
+            physicalConditionalLines.insert(rawTokens[i].line);
+        } else {
             conditionalOnly=false;
+        }
     }
+    std::map<std::size_t,std::vector<const FrontendConditionalDecision*>> decisions;
+    if(validatedFrontend) {
+        std::map<std::size_t,std::vector<const FrontendConditionalDecision*>> allByLine;
+        for(const auto& item:validatedFrontend->conditionalDecisions)
+            if(item.physical.file.lexically_normal()==source.path().lexically_normal())
+                allByLine[item.physical.line].push_back(&item);
+        for(auto& [ln, list] : allByLine) {
+            if(physicalConditionalLines.contains(ln)) {
+                decisions[ln] = std::move(list);
+                continue;
+            }
+            // Non-physical-conditional line (e.g. macro invocation such as `FFLARNC(...) or `ASSERT(...)):
+            // Only ignore if the macro-expanded conditional directives on this line are self-contained & balanced!
+            // Unbalanced macro-generated conditionals (e.g. `define OPEN `ifdef FOO) MUST remain in `decisions`.
+            int bal = 0;
+            bool selfContainedBalanced = true;
+            for(const auto* dec : list) {
+                if(dec->directive == "ifdef" || dec->directive == "ifndef") ++bal;
+                else if(dec->directive == "endif") {
+                    if(--bal < 0) { selfContainedBalanced = false; break; }
+                } else if(dec->directive == "else" || dec->directive == "elsif") {
+                    if(bal <= 0) { selfContainedBalanced = false; break; }
+                }
+            }
+            if(!selfContainedBalanced || bal != 0) {
+                decisions[ln] = std::move(list);
+            }
+        }
+    }
+    bool projectionUnproved=false;
     bool frontendIncludeValidation=false;
     std::vector<PreprocessorIssue> issues;
     std::vector<ConditionalFrame> conditionals;
@@ -201,11 +229,24 @@ PreprocessorResult preprocess(const core::SourceFile& source,
         if(validatedFrontend && (directive=="ifdef" || directive=="ifndef" ||
             directive=="elsif" || directive=="else" || directive=="endif")) {
             const auto found=decisions.find(lineNumber);
-            if(found!=decisions.end() && found->second.size()==1 &&
-               found->second.front()->directive==directive) {
-                active=found->second.front()->active;
-                decisions.erase(found);
-            } else projectionUnproved=true;
+            if(found!=decisions.end() && !found->second.empty()) {
+                bool allMatch = true;
+                const bool agreedActive = found->second.front()->active;
+                for (const auto* dec : found->second) {
+                    if (dec->directive != directive || dec->active != agreedActive) {
+                        allMatch = false;
+                        break;
+                    }
+                }
+                if (allMatch) {
+                    active = agreedActive;
+                    decisions.erase(found);
+                } else {
+                    projectionUnproved = true;
+                }
+            } else {
+                projectionUnproved = true;
+            }
         }
         output += blank(std::move(line));
         offset += length;

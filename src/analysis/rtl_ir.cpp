@@ -859,8 +859,15 @@ void parseVerilogUnit(UnitIr& unit, const TokenIndex& idx,
         }
     };
 
-    // Scan ANSI port header if present: module name #(...) ( ... );
+    // Scan ANSI port header if present: module name [import pkg::*;]* #(...) ( ... );
     std::size_t cursor = begin + 2;
+    if (cursor < end && (tokens[cursor].text == "automatic" || tokens[cursor].text == "static")) {
+        ++cursor;
+    }
+    while (cursor < end && tokens[cursor].text == "import") {
+        while (cursor < end && tokens[cursor].text != ";") ++cursor;
+        if (cursor < end && tokens[cursor].text == ";") ++cursor;
+    }
     if (cursor < end && tokens[cursor].text == "#") {
         ++cursor;
         if (cursor < end && tokens[cursor].text == "(") {
@@ -871,7 +878,7 @@ void parseVerilogUnit(UnitIr& unit, const TokenIndex& idx,
         const std::size_t portClose = (idx.closeDelim[cursor] < end)
             ? idx.closeDelim[cursor] : skipBalanced(tokens, cursor, end) - 1;
         parser::PortDirection curDir = parser::PortDirection::Unknown;
-        bool curReg = false, curWire = false, curSigned = false;
+        bool curReg = false, curWire = false, curSigned = false, curCustomType = false;
         std::optional<std::pair<std::int64_t, std::int64_t>> curRange;
         bool seenDirInHeader = false;
         for (std::size_t k = cursor + 1; k < portClose; ++k) {
@@ -881,8 +888,9 @@ void parseVerilogUnit(UnitIr& unit, const TokenIndex& idx,
                 curDir = (w == "input") ? parser::PortDirection::Input
                        : (w == "output") ? parser::PortDirection::Output
                        : parser::PortDirection::Inout;
-                curReg = false; curWire = false; curSigned = false; curRange.reset();
-            } else if (w == "reg" || w == "logic") {
+                curReg = false; curWire = false; curSigned = false; curCustomType = false;
+                curRange.reset();
+            } else if (w == "reg" || w == "logic" || w == "bit") {
                 curReg = true;
             } else if (w == "wire" || w == "tri") {
                 curWire = true;
@@ -890,12 +898,80 @@ void parseVerilogUnit(UnitIr& unit, const TokenIndex& idx,
                 curSigned = true;
             } else if (w == "unsigned") {
                 curSigned = false;
+            } else if (w == "int" || w == "integer") {
+                curReg = true; curSigned = true; curRange = std::pair<std::int64_t, std::int64_t>{31, 0};
+            } else if (w == "var" || w == "const" || w == "ref") {
+                continue;
             } else if (w == "[") {
                 curRange = parsePackedRange(k, portClose);
                 k = (idx.closeDelim[k] < portClose) ? idx.closeDelim[k] : skipBalanced(tokens, k, portClose) - 1;
+            } else if (w == "=") {
+                int p = 0, b = 0, br = 0;
+                ++k;
+                while (k < portClose) {
+                    const auto& s = tokens[k].text;
+                    if (s == "(") ++p;
+                    else if (s == ")" && p > 0) --p;
+                    else if (s == "[") ++b;
+                    else if (s == "]" && b > 0) --b;
+                    else if (s == "{") ++br;
+                    else if (s == "}" && br > 0) --br;
+                    else if (s == "," && p == 0 && b == 0 && br == 0) break;
+                    ++k;
+                }
             } else if (tokens[k].kind == parser::HdlTokenKind::Identifier && !isVerilogKeyword(w)) {
+                // Skip package-qualified type prefix `pkg::type_t`
+                if (k + 2 < portClose && tokens[k + 1].text == "::") {
+                    curCustomType = true;
+                    curRange.reset();
+                    k += 2;
+                    while (k + 2 < portClose && tokens[k + 1].text == "::") k += 2;
+                    continue;
+                }
+                // Skip unqualified custom typedef name when followed directly by port name or `[`
+                if (seenDirInHeader && !curReg && !curWire && k + 1 < portClose &&
+                    (tokens[k + 1].kind == parser::HdlTokenKind::Identifier && !isVerilogKeyword(tokens[k + 1].text))) {
+                    curCustomType = true;
+                    if (const auto eIt = svEnumTypes.find(w); eIt != svEnumTypes.end()) {
+                        curRange = std::pair<std::int64_t, std::int64_t>{
+                            static_cast<std::int64_t>(eIt->second.width) - 1, 0};
+                    } else {
+                        curRange.reset();
+                    }
+                    continue;
+                }
                 if (seenDirInHeader) {
-                    registerDecl(w, true, curDir, curReg, curWire, curSigned, curRange, std::nullopt, tokens[k]);
+                    std::optional<std::pair<std::int64_t, std::int64_t>> arrRange;
+                    bool hasUnpacked = false;
+                    std::size_t afterName = k + 1;
+                    if (afterName < portClose && tokens[afterName].text == "[") {
+                        hasUnpacked = true;
+                        arrRange = parsePackedRange(afterName, portClose);
+                        afterName = (idx.closeDelim[afterName] < portClose)
+                            ? idx.closeDelim[afterName] + 1
+                            : skipBalanced(tokens, afterName, portClose);
+                        while (afterName < portClose && tokens[afterName].text == "[") {
+                            afterName = (idx.closeDelim[afterName] < portClose)
+                                ? idx.closeDelim[afterName] + 1
+                                : skipBalanced(tokens, afterName, portClose);
+                        }
+                    }
+                    if (!curCustomType || curRange.has_value()) {
+                        registerDecl(w, true, curDir, curReg, curWire, curSigned, curRange, arrRange,
+                                     tokens[k], hasUnpacked);
+                    } else {
+                        // Unknown width typedef/struct port: mark as port without fabricating 1-bit width
+                        auto& sig = unit.signals[w];
+                        if (sig.name.empty()) {
+                            sig.name = w;
+                            sig.key = w;
+                            sig.location = {unit.source->path(), tokens[k].line, tokens[k].column, tokens[k].offset};
+                        }
+                        sig.isPort = true;
+                        sig.portDirection = curDir;
+                        sig.width = 0;
+                    }
+                    k = afterName - 1;
                 }
             }
         }
@@ -945,6 +1021,10 @@ void parseVerilogUnit(UnitIr& unit, const TokenIndex& idx,
             std::size_t j = i + 1;
             while (j < end && tokens[j].text != ";") {
                 const auto& tw = tokens[j].text;
+                if (tw == "input" || tw == "output" || tw == "inout") {
+                    --j;
+                    break;
+                }
                 if (tw == "reg" || tw == "logic") { isReg = true; ++j; continue; }
                 if (tw == "wire" || tw == "tri") { isWire = true; ++j; continue; }
                 if (tw == "signed") { isSigned = true; ++j; continue; }

@@ -257,7 +257,20 @@ std::vector<SyntaxIssue> checkLexicalBalance(const core::SourceFile& source) {
                 advance(character);
                 continue;
             }
-            if (character == '"') {
+            if (vhdl && character == '\'' && i + 2 < text.size() &&
+            text[i + 1] != '\n' && text[i + 1] != '\r' && text[i + 2] == '\'') {
+            const bool afterIdentOrClose =
+                i > 0 && (std::isalnum(static_cast<unsigned char>(text[i - 1])) ||
+                          text[i - 1] == '_' || text[i - 1] == ')' || text[i - 1] == ']');
+            if (!afterIdentOrClose) {
+                advance(character);
+                advance(text[i + 1]);
+                advance(text[i + 2]);
+                i += 2;
+                continue;
+            }
+        }
+        if (character == '"') {
                 if (vhdl && next == '"') {
                     advance(character);
                     advance(next);
@@ -289,6 +302,19 @@ std::vector<SyntaxIssue> checkLexicalBalance(const core::SourceFile& source) {
             advance(next);
             ++i;
             continue;
+        }
+        if (vhdl && character == '\'' && i + 2 < text.size() &&
+            text[i + 1] != '\n' && text[i + 1] != '\r' && text[i + 2] == '\'') {
+            const bool afterIdentOrClose =
+                i > 0 && (std::isalnum(static_cast<unsigned char>(text[i - 1])) ||
+                          text[i - 1] == '_' || text[i - 1] == ')' || text[i - 1] == ']');
+            if (!afterIdentOrClose) {
+                advance(character);
+                advance(text[i + 1]);
+                advance(text[i + 2]);
+                i += 2;
+                continue;
+            }
         }
         if (character == '"') {
             constructStart = currentLocation(i);
@@ -524,6 +550,38 @@ struct ConnectionShape {
     bool positionalAfterNamed{false};
 };
 
+std::size_t skipVerilogAttributes(const std::vector<Token>& tokens,
+                                  std::size_t pos, std::size_t limit) {
+    while (pos + 3 < limit && tokens[pos].text == "(" && tokens[pos + 1].text == "*") {
+        std::size_t k = pos + 2;
+        bool closed = false;
+        while (k + 1 < limit) {
+            if (tokens[k].text == "*" && tokens[k + 1].text == ")") {
+                pos = k + 2;
+                closed = true;
+                break;
+            }
+            ++k;
+        }
+        if (!closed) break;
+    }
+    return pos;
+}
+
+bool isSvNonModuleTypeKeyword(std::string_view word) {
+    static const std::unordered_set<std::string_view> words{
+        "void", "string", "int", "bit", "byte", "shortint", "longint",
+        "chandle", "event", "typedef", "struct", "enum", "union", "class",
+        "interface", "package", "program", "property", "sequence", "checker",
+        "automatic", "static", "const", "var", "ref", "return", "import",
+        "export", "assert", "assume", "cover", "expect", "logic", "signed",
+        "unsigned", "real", "shortreal", "realtime", "time", "integer",
+        "reg", "wire", "tri", "wand", "wor", "uwire", "input", "output",
+        "inout", "parameter", "localparam", "genvar", "function", "task"
+    };
+    return words.contains(word);
+}
+
 ConnectionShape connectionShape(const std::vector<Token>& tokens,
                                 std::size_t open, std::size_t after, bool vhdl) {
     ConnectionShape shape;
@@ -533,6 +591,7 @@ ConnectionShape connectionShape(const std::vector<Token>& tokens,
     int depth = 0;
     bool seenNamed = false;
     const auto classify = [&](std::size_t begin, std::size_t end) {
+        if (!vhdl) begin = skipVerilogAttributes(tokens, begin, end);
         ++shape.count;
         bool named = !vhdl && begin < end && tokens[begin].text == ".";
         if (vhdl) {
@@ -636,6 +695,7 @@ void appendPositionalPortConnections(
     std::size_t segment = open + 1;
     int depth = 0;
     const auto appendSegment = [&](std::size_t begin, std::size_t end) {
+        if (!vhdl) begin = skipVerilogAttributes(tokens, begin, end);
         bool named = !vhdl && begin < end && tokens[begin].text == ".";
         if (vhdl) {
             int nested = 0;
@@ -836,10 +896,28 @@ std::vector<DesignUnitInfo> parseVerilog(const core::SourceFile& source,
             token = next > token ? next - 1 : token;
         }
 
+        bool inInstanceSubprogram = false;
         for (std::size_t candidate = body; candidate + 2 < end; ++candidate) {
-            if (!isIdentifier(tokens[candidate]) || verilogKeyword(tokens[candidate].text)) continue;
+            const auto& candText = tokens[candidate].text;
+            if (candText == "function" || candText == "task" ||
+                candText == "property" || candText == "sequence" ||
+                candText == "class") {
+                inInstanceSubprogram = true;
+                continue;
+            }
+            if (candText == "endfunction" || candText == "endtask" ||
+                candText == "endproperty" || candText == "endsequence" ||
+                candText == "endclass") {
+                inInstanceSubprogram = false;
+                continue;
+            }
+            if (inInstanceSubprogram) continue;
+            if (!isIdentifier(tokens[candidate]) || verilogKeyword(candText) ||
+                isSvNonModuleTypeKeyword(candText) || candText.starts_with("$")) continue;
             if (candidate > body && (tokens[candidate - 1].text == "." ||
-                                     tokens[candidate - 1].text == "`")) continue;
+                                     tokens[candidate - 1].text == "`" ||
+                                     tokens[candidate - 1].text == "::" ||
+                                     tokens[candidate - 1].text == ":")) continue;
             std::size_t instance = candidate + 1;
             std::optional<std::size_t> parameterOpen;
             std::optional<std::size_t> afterParameters;
@@ -853,7 +931,9 @@ std::vector<DesignUnitInfo> parseVerilog(const core::SourceFile& source,
             const auto& instanceToken = tokens[instance];
             const bool escapedInstance = instanceToken.offset < source.content().size() &&
                 source.content()[instanceToken.offset] == '\\';
-            if (!escapedInstance && verilogKeyword(instanceToken.text)) continue;
+            if (!escapedInstance && (verilogKeyword(instanceToken.text) ||
+                                     isSvNonModuleTypeKeyword(instanceToken.text) ||
+                                     instanceToken.text.starts_with("$"))) continue;
             std::size_t connection = instance + 1;
             if (connection < end && tokens[connection].text == "[") {
                 int bracketDepth = 0;
@@ -865,6 +945,10 @@ std::vector<DesignUnitInfo> parseVerilog(const core::SourceFile& source,
             }
             if (connection >= end || tokens[connection].text != "(") continue;
             const auto afterConnections = skipParenthesized(tokens, connection, end);
+            if (afterConnections && *afterConnections < end) {
+                const auto& trailing = tokens[*afterConnections].text;
+                if (trailing != ";" && trailing != ",") continue;
+            }
             InstanceInfo parsed{tokens[instance].text, tokens[candidate].text,
                                 location(source, tokens[candidate]), false, false, {}, {},
                                 0, false, false, false, false, {}, 0, false, false,

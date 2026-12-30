@@ -842,6 +842,11 @@ target_link_libraries(fpga_m3c_p1_06_r161_pp_tests PRIVATE fpga_core fpga_build_
 add_test(NAME m3c_p1_06_r161_pp_unit COMMAND fpga_m3c_p1_06_r161_pp_tests)
 set_tests_properties(m3c_p1_06_r161_pp_unit PROPERTIES TIMEOUT 120)
 
+add_executable(fpga_v330_p0_p1_optimization_tests v330_p0_p1_optimization_tests.cpp)
+target_link_libraries(fpga_v330_p0_p1_optimization_tests PRIVATE fpga_core fpga_build_options)
+add_test(NAME v330_p0_p1_optimization_unit COMMAND fpga_v330_p0_p1_optimization_tests)
+set_tests_properties(v330_p0_p1_optimization_unit PROPERTIES TIMEOUT 120)
+
 add_executable(fpga_m3_c_soak_driver m3_c_soak_driver.cpp)
 target_link_libraries(fpga_m3_c_soak_driver PRIVATE fpga_core fpga_build_options
     $<$<PLATFORM_ID:Windows>:psapi>)

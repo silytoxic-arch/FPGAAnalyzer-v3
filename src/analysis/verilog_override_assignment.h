@@ -1431,6 +1431,27 @@ private:
         return out;
     }
 
+    static void clearWholeWrites(WriteMap& wm) {
+        for (auto it = wm.begin(); it != wm.end(); ) {
+            if (it->second.whole) it = wm.erase(it);
+            else ++it;
+        }
+    }
+
+    static WriteMap unionWriteMaps(const WriteMap& a, const WriteMap& b) {
+        WriteMap out = a;
+        for (const auto& [name, wb] : b) {
+            auto& dst = out[name];
+            if (wb.whole) {
+                dst.addWhole();
+            } else {
+                for (const auto& iv : wb.intervals) dst.addInterval(iv.lo, iv.hi);
+                for (const auto& [expr, iw] : wb.indexed) dst.addIndexed(iw);
+            }
+        }
+        return out;
+    }
+
     static WriteMap intersectWriteMaps(const WriteMap& a, const WriteMap& b) {
         WriteMap out;
         for (const auto& [name, wa] : a) {
@@ -2832,6 +2853,7 @@ private:
             cursor = skipAttributes(cursor);
             if (cursor >= tokens_.size() || tokens_[cursor].text == "endcase") break;
             PathState branchState = state;
+            clearWholeWrites(branchState.definite);
             const auto next = statement(cursor, branchState, activeGuard, depth + 1);
             branchDefinite.push_back(std::move(branchState.definite));
             const auto branchMod = PathState::diffBlockingVersions(state.blockingVersion, branchState.blockingVersion);
@@ -2845,7 +2867,7 @@ private:
             for (std::size_t i = 1; i < branchDefinite.size(); ++i) {
                 common = intersectWriteMaps(common, branchDefinite[i]);
             }
-            state.definite = std::move(common);
+            state.definite = unionWriteMaps(state.definite, common);
         }
         state.invalidateBlockingOpaque(allBranchBlockingMod);
         return cursor + 1;
@@ -2892,6 +2914,7 @@ private:
             const std::size_t preGuardedSize = state.guarded.size();
             const PathState preState = state;
             PathState thenState = state;
+            clearWholeWrites(thenState.definite);
             const auto afterThen = statement(afterCondition, thenState, thenGuard, depth + 1);
             if (afterThen == tokens_.size()) return afterThen;
 
@@ -2947,21 +2970,23 @@ private:
                 ConditionGuard elseGuard = activeGuard;
                 if (condElse) elseGuard.mergeFrom(*condElse);
                 PathState elseState = preState;
+                clearWholeWrites(elseState.definite);
                 const auto afterElse = statement(afterThenSkip + 1, elseState, elseGuard, depth + 1);
                 if (afterElse == tokens_.size()) return afterElse;
 
-                state.definite = intersectWriteMaps(thenState.definite, elseState.definite);
+                const WriteMap branchCommon = intersectWriteMaps(thenState.definite, elseState.definite);
+                state.definite = unionWriteMaps(preDefinite, branchCommon);
                 auto newlyBlockMod = PathState::diffBlockingVersions(preState.blockingVersion, thenState.blockingVersion);
                 const auto elseMod = PathState::diffBlockingVersions(preState.blockingVersion, elseState.blockingVersion);
                 newlyBlockMod.insert(elseMod.begin(), elseMod.end());
                 mergeBlockingPhi(thenState, elseState, newlyBlockMod);
 
                 if (!thenGuard.contradictory && !thenGuard.hasUnknown && !thenGuard.clauses.empty()) {
-                    auto delta = subtractWriteMaps(thenState.definite, state.definite);
+                    auto delta = subtractWriteMaps(thenState.definite, branchCommon);
                     if (!delta.empty()) state.guarded.push_back({thenGuard, std::move(delta)});
                 }
                 if (condElse && !elseGuard.contradictory && !elseGuard.hasUnknown && !elseGuard.clauses.empty()) {
-                    auto delta = subtractWriteMaps(elseState.definite, state.definite);
+                    auto delta = subtractWriteMaps(elseState.definite, branchCommon);
                     if (!delta.empty()) state.guarded.push_back({elseGuard, std::move(delta)});
                 }
                 for (std::size_t gi = preGuardedSize; gi < thenState.guarded.size(); ++gi) {
@@ -2977,7 +3002,9 @@ private:
             const auto newlyBlockMod = PathState::diffBlockingVersions(preState.blockingVersion, thenState.blockingVersion);
             mergeBlockingPhi(thenState, preState, newlyBlockMod);
             if (!thenGuard.contradictory && !thenGuard.hasUnknown && !thenGuard.clauses.empty()) {
-                auto delta = subtractWriteMaps(thenState.definite, preDefinite);
+                WriteMap preNonWhole = preDefinite;
+                clearWholeWrites(preNonWhole);
+                auto delta = subtractWriteMaps(thenState.definite, preNonWhole);
                 if (!delta.empty()) state.guarded.push_back({thenGuard, std::move(delta)});
             }
             for (std::size_t gi = preGuardedSize; gi < thenState.guarded.size(); ++gi) {

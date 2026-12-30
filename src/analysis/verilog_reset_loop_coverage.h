@@ -658,6 +658,34 @@ inline ResetModuleScopeInfo buildResetModuleScopeInfo(const std::vector<parser::
         }
     }
 
+    // Also collect SystemVerilog `enum ... { EnumA [= val], EnumB, ... }` enumerator constants
+    // within this module so `q <= CmIdle;` is recognized as a constant reset value for R-6-2.
+    for (std::size_t k = m; k + 3 < mEnd; ++k) {
+        if (tokens[k].text != "enum") continue;
+        std::size_t cur = k + 1;
+        while (cur < mEnd && tokens[cur].text != "{" && tokens[cur].text != ";") ++cur;
+        if (cur >= mEnd || tokens[cur].text != "{") continue;
+        const std::size_t closeBrace = findMatchingBracket(cur, mEnd, "{", "}");
+        if (closeBrace >= mEnd) continue;
+        int paren = 0, brack = 0;
+        bool expectName = true;
+        for (std::size_t e = cur + 1; e < closeBrace; ++e) {
+            const auto& et = tokens[e].text;
+            if (et == "(") { ++paren; continue; }
+            if (et == ")" && paren > 0) { --paren; continue; }
+            if (et == "[") { ++brack; continue; }
+            if (et == "]" && brack > 0) { --brack; continue; }
+            if (paren == 0 && brack == 0 && et == ",") { expectName = true; continue; }
+            if (paren == 0 && brack == 0 && et == "=") { expectName = false; continue; }
+            if (expectName && paren == 0 && brack == 0 &&
+                tokens[e].kind == parser::HdlTokenKind::Identifier) {
+                info.parameterNames.insert(et);
+                expectName = false;
+            }
+        }
+        k = closeBrace;
+    }
+
     // Build lexical scope spans for `begin ... end` inside `generate` (and skip function/task/class/always bodies).
     struct ScopeSpan { std::size_t begin; std::size_t end; };
     std::vector<ScopeSpan> genBeginSpans;

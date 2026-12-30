@@ -2631,6 +2631,7 @@ struct DimSel {
 struct TargetSel {
     std::vector<std::string> recordPath;
     std::vector<DimSel> dims;
+    std::vector<std::string> suffixRecordPath;
     bool hasUnknownSuffix{false};
 };
 
@@ -2922,11 +2923,21 @@ inline bool driverSitesMayConflict(const DriverSite& a,
         }
     }
 
-    // 2. Record field path disjointness (e.g. rec.a vs rec.b)
+    // 2. Record field path disjointness (e.g. rec.a vs rec.b, or arr(1).set vs arr(1).addr)
     const std::size_t sharedRec = std::min(a.target.recordPath.size(), b.target.recordPath.size());
     for (std::size_t i = 0; i < sharedRec; ++i) {
         if (a.target.recordPath[i] != b.target.recordPath[i]) {
             return false;
+        }
+    }
+    if (a.target.recordPath.size() == b.target.recordPath.size() &&
+        a.target.dims.size() == b.target.dims.size()) {
+        const std::size_t sharedSuffix =
+            std::min(a.target.suffixRecordPath.size(), b.target.suffixRecordPath.size());
+        for (std::size_t i = 0; i < sharedSuffix; ++i) {
+            if (a.target.suffixRecordPath[i] != b.target.suffixRecordPath[i]) {
+                return false;
+            }
         }
     }
 
@@ -2996,16 +3007,19 @@ inline TargetSel parseTargetSel(const std::vector<HdlToken>& tokens,
     while (pos < limit) {
         if (tokens[pos].text == "." && pos + 1 < limit &&
             tokens[pos + 1].kind == HdlTokenKind::Identifier) {
-            // If we already parsed index dims before `.field`, mark suffix unknown if mixed
             if (!sel.dims.empty()) {
-                sel.hasUnknownSuffix = true;
-                break;
+                sel.suffixRecordPath.push_back(toLower(tokens[pos + 1].text));
+            } else {
+                sel.recordPath.push_back(toLower(tokens[pos + 1].text));
             }
-            sel.recordPath.push_back(toLower(tokens[pos + 1].text));
             pos += 2;
             continue;
         }
         if (tokens[pos].text == "(") {
+            if (!sel.suffixRecordPath.empty()) {
+                sel.hasUnknownSuffix = true;
+                break;
+            }
             int depth = 1;
             std::size_t close = pos + 1;
             while (close < limit && depth > 0) {

@@ -283,7 +283,8 @@ private:
     analyzeSourceImpl(const core::SourceFile& source, bool runTimingRules,
                       const parser::FrontendPreprocessorResult* frontend,
                       std::vector<parser::DesignUnitInfo>* sourceBoundStructure=nullptr,
-                      std::size_t inputOrdinal=0) const;
+                      std::size_t inputOrdinal=0,
+                      const std::map<std::string, std::int64_t>* externalVhdlConstants=nullptr) const;
 
     AnalysisOptions options_;
 };

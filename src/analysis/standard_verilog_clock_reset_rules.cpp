@@ -1470,6 +1470,41 @@ void checkFlipFlopAsyncResetCoverage(
         return found;
     };
 
+    // Collect file-level / package-level SystemVerilog enum enumerators & package parameters
+    // so reset assignments referencing imported enum constants (e.g. `pkg::Idle` or `CmIdle`) are recognized.
+    std::set<std::string> fileEnumConstants;
+    for (std::size_t k = 0; k + 3 < tokens.size(); ++k) {
+        if (tokens[k].text != "enum") continue;
+        std::size_t cur = k + 1;
+        while (cur < tokens.size() && tokens[cur].text != "{" && tokens[cur].text != ";") ++cur;
+        if (cur >= tokens.size() || tokens[cur].text != "{") continue;
+        int braceD = 1;
+        std::size_t closeBrace = cur + 1;
+        while (closeBrace < tokens.size() && braceD > 0) {
+            if (tokens[closeBrace].text == "{") ++braceD;
+            else if (tokens[closeBrace].text == "}") --braceD;
+            if (braceD > 0) ++closeBrace;
+        }
+        if (braceD != 0) continue;
+        int paren = 0, brack = 0;
+        bool expectName = true;
+        for (std::size_t e = cur + 1; e < closeBrace; ++e) {
+            const auto& et = tokens[e].text;
+            if (et == "(") { ++paren; continue; }
+            if (et == ")" && paren > 0) { --paren; continue; }
+            if (et == "[") { ++brack; continue; }
+            if (et == "]" && brack > 0) { --brack; continue; }
+            if (paren == 0 && brack == 0 && et == ",") { expectName = true; continue; }
+            if (paren == 0 && brack == 0 && et == "=") { expectName = false; continue; }
+            if (expectName && paren == 0 && brack == 0 &&
+                tokens[e].kind == parser::HdlTokenKind::Identifier) {
+                fileEnumConstants.insert(et);
+                expectName = false;
+            }
+        }
+        k = closeBrace;
+    }
+
     // Precompute module boundaries, lexical-scoped parameter/localparam symbols, and packed/unpacked
     // register dimensions once per module (O(N)) for sound symbolic bounded-loop reset coverage.
     std::vector<detail::ResetModuleScopeInfo> moduleParams;
@@ -1529,8 +1564,17 @@ void checkFlipFlopAsyncResetCoverage(
                 for (auto rhs = op + 1; rhs < rhsEnd; ++rhs) {
                     const auto& token = tokens[rhs];
                     if (token.kind == parser::HdlTokenKind::Identifier) {
+                        // Treat package-qualified constant `pkg::CONST` as a constant parameter/enum reference
+                        if (rhs + 2 < rhsEnd && tokens[rhs + 1].text == "::" &&
+                            tokens[rhs + 2].kind == parser::HdlTokenKind::Identifier) {
+                            hasIdentifier = true;
+                            hasParameter = true;
+                            rhs += 2;
+                            continue;
+                        }
                         hasIdentifier = true;
-                        hasParameter |= parameterNames.contains(token.text);
+                        hasParameter |= parameterNames.contains(token.text) ||
+                                        fileEnumConstants.contains(token.text);
                         if (rhs + 1 < rhsEnd && tokens[rhs + 1].text == "(") supported = false;
                     }
                     if (token.text.starts_with("$") || token.text == ";" ||
