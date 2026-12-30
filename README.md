@@ -1,6 +1,10 @@
-# FPGA HDL Static Analyzer (v3.2.0)
+# FPGA HDL Static Analyzer (v3.3.0)
 
 面向 FPGA RTL 工程的工业级跨平台静态编码规范、设计风险与软件度量分析工具，原生支持 **macOS (Apple Silicon)** 与 **Windows 10 / 11 (x64)**，覆盖 **Verilog / SystemVerilog** 与 **VHDL**。
+
+[下载 v3.3.0](https://github.com/silytoxic-arch/FPGAAnalyzer-v3/releases/tag/v3.3.0) · [更新记录](CHANGELOG.md)
+
+Windows 安装器和便携包未签名。macOS 仅提供临时签名的内部验证包，未经 Apple 公证，Gatekeeper 评估未通过。尚未完成 macOS 14 实机验证。
 
 > 详细使用手册、架构原理、度量口径与全参数参考请阅读：[**软件详细说明与使用手册 (`docs/software_manual.md`)**](docs/software_manual.md)
 
@@ -16,7 +20,7 @@
 
 ---
 
-## 核心特性（v3.2.0）
+## 核心特性
 
 1. **细化 RTL IR + 内置 Yosys RTLIL 综合细化校验**
    - 递归下降常量求值（`parameter` / `localparam` / `generic` / `` `include `` 宏 / `$clog2` / `**`）、参数化位宽推导、组合逻辑可达图、跨时钟域（CDC/RDC）与两级同步器链路分析、多进程 FSM 转移图与汉明距离检查。
@@ -46,17 +50,19 @@
 ## 快速构建与运行
 
 ### macOS (arm64)
+
+脚本使用官方 Qt 6.8.3 和 Rust。请先按[构建说明](docs/release_policy.md)配置 `QT_ROOT` 和 `FPGA_MAC_RUNTIME_ROOT`。默认生成临时签名的内部验证包。
+
 ```sh
-# 一键编译、执行全部 155 项 CTest 回归并生成签名后的 macOS .app 与 ZIP 发行包
 MAC_BUILD_JOBS=8 ./scripts/build_macos.sh
 ```
 
 ### Windows 10 / 11 (x64)
 ```powershell
-# 一键编译 MSVC 2022 Release、执行 155 项测试、部署 Qt 6 + MSVC 运行库并生成便携 ZIP 与 Setup.exe 安装包
+# 一键编译 MSVC 2022 Release、执行 CTest 回归、部署 Qt 6 + MSVC 运行库并生成便携 ZIP 与 Setup.exe 安装包
 .\scripts\package_windows.ps1 -QtRoot "C:\Qt\6.8.3\msvc2022_64"
 ```
-> 本仓库已配置 GitHub Actions（[`.github/workflows/windows-build.yml`](.github/workflows/windows-build.yml)），每次推送至 `main` 会自动在 `windows-2022` 云端完成编译、155 项测试、运行库完整性校验并产出 `Setup.exe` 与自包含便携 `.zip`（内置 Qt 6 与 MSVC 运行库，兼容 Windows 10 1903+ / Windows 11）。
+> 本仓库已配置 GitHub Actions（[`.github/workflows/windows-build.yml`](.github/workflows/windows-build.yml)），每次推送至 `main` 会自动在 `windows-2022` 云端完成编译、自动化测试、运行库完整性校验并产出 `Setup.exe` 与自包含便携 `.zip`（内置 Qt 6 与 MSVC 运行库，兼容 Windows 10 1903+ / Windows 11）。
 
 ### 命令行工具示例（macOS / Windows 通用）
 ```sh
@@ -73,8 +79,8 @@ fpga_analyzer_cli --standard gjb10157 --mandatory-only --compare-report prev.jso
 
 | 文档 | 说明 |
 | :--- | :--- |
-| [**`CHANGELOG.md`**](CHANGELOG.md) | **V3.2.0 / V3.1.0 / V3.0.0 版本演进与修改日志** |
-| [**`docs/software_manual.md`**](docs/software_manual.md) | **软件详细说明与完整使用手册（v3.2.0 总览）** |
+| [**`CHANGELOG.md`**](CHANGELOG.md) | **V3.3.0 / V3.2.0 / V3.1.0 / V3.0.0 版本演进与修改日志** |
+| [**`docs/software_manual.md`**](docs/software_manual.md) | **软件详细说明与完整使用手册（v3.3.0 总览）** |
 | [`docs/architecture.md`](docs/architecture.md) | 核心分析引擎与模块架构说明 |
 | [`docs/gjb_rule_matrix.md`](docs/gjb_rule_matrix.md) | GJB 10157-2021 / GJB 9765-2020 规则实现矩阵 |
 | [`docs/rules.md`](docs/rules.md) | 全量规则编号、说明与判定边界 |
@@ -96,7 +102,7 @@ fpga_analyzer_cli --standard gjb10157 --mandatory-only --compare-report prev.jso
 - `src/core/`、`src/parser/`、`src/analysis/`、`src/database/`、`src/project/`、`src/report/`：纯 C++20 核心分析库 `fpga_core`（无 Qt 依赖）
 - `src/cli/`：跨平台命令行工具 `fpga_analyzer_cli`
 - `src/gui/`：Qt 6 中文桌面工作台 `fpga_analyzer`（含跨平台统一控件与主题系统）
-- `tests/`：155 项单元、精度、压力与 GUI 离屏冒烟测试集
+- `tests/`：单元、精度、压力与 GUI 离屏冒烟测试集
 - `assets/`：应用图标（`.icns` / `.ico`）、Windows 清单与资源脚本
 - `installer/`：Windows Inno Setup 6 安装包脚本
 - `scripts/`：macOS / Windows 构建打包与自包含完整性校验脚本

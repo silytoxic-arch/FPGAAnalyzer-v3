@@ -4,6 +4,13 @@
 
 ---
 
+## [3.3.0] - 2026-12-30
+
+- 修正参数化实例路径、内部三态和复位条件等 RTL 规则的误报与漏报。
+- 改进分析完整性检查、缓存及 GUI 取消任务时的进程管理。
+- 修正 macOS 的 QtSvg 和 Yosys 运行库打包。Windows x64 验证覆盖全新安装、升级及卸载。
+- M5 在 Rust ON 配置下通过 198 项 CTest 测试。详见 [Windows 构建记录](https://github.com/silytoxic-arch/FPGAAnalyzer-v3/actions/runs/52547694902)。
+
 ## [3.2.0] - 2026-12-11
 
 ### 🦀 Rust 分析内核深度升级（ABI v3：4 大独立 Crate 全链路贯通）

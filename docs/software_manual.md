@@ -1,6 +1,6 @@
-# FPGA HDL Static Analyzer v3.2.0 软件详细说明与使用手册
+# FPGA HDL Static Analyzer v3.3.0 软件详细说明与使用手册
 
-本文档全面介绍 **FPGA HDL Static Analyzer v3.2.0** 的设计目标、系统架构、规则体系、8 项软件度量指标、桌面工作台操作方法、命令行参数、配置文件格式、多形态报告以及 macOS / Windows 双端部署说明。
+本文档全面介绍 **FPGA HDL Static Analyzer v3.3.0** 的设计目标、系统架构、规则体系、8 项软件度量指标、桌面工作台操作方法、命令行参数、配置文件格式、多形态报告以及 macOS / Windows 双端部署说明。
 
 ---
 
@@ -134,8 +134,9 @@ fpga_analyzer_cli [选项] <文件或目录...>
 ## 七、双平台构建、打包与排障
 
 ### macOS (Apple Silicon)
-- 环境要求：macOS 14+、Xcode Command Line Tools、CMake 3.24+、Qt 6（Homebrew）。
-- 构建命令：`MAC_BUILD_JOBS=8 ./scripts/build_macos.sh`，产物位于 `releases/FPGA-HDL-Static-Analyzer-3.2.0-macOS-arm64.zip`。
+- 构建需要 Apple Silicon、Xcode 命令行工具、CMake 3.24+、Ninja、Rust、Python 3.10+ 和官方 Qt 6.8.3。按[本地构建说明](release_policy.md)配置环境和依赖。
+- 执行 `bash scripts/build_macos.sh`，默认输出到 `releases/local-时间戳/`。名称包含 `INTERNAL` 的 ZIP 仅用于内部验证，未经 Apple 公证。
+- 部署目标为 macOS 14.0，实测系统为 macOS 26.6.2。macOS 14 实机兼容性待验证。
 
 ### Windows 10 / 11 (x64)
 - 环境要求：Windows 10（1903 及以上）或 Windows 11 x64；编译需 Visual Studio 2022（MSVC v143）、CMake 3.24+、Qt 6.8+（msvc2022_64），可选 Inno Setup 6。
