@@ -6523,72 +6523,399 @@ std::vector<SemanticIssue> analyzeVerilog(const core::SourceFile& source) {
         for (const auto& process : processes) {
             if (!verilogCombinationalProcess(tokens, process, end)) continue;
             ++combProcIdx;
-            std::set<std::size_t> loopHeaderTokens;
-            std::map<std::string, int> ssaVersion;
+            using ReachMap = std::map<std::string, std::set<std::string>>;
+            std::size_t nextSsaDefId = 0;
             std::map<std::string, std::string> ssaFinalDisplay;
             std::map<std::string, core::SourceLocation> ssaFinalLoc;
-            for (std::size_t i = process.begin; i + 1 < process.end; ++i) {
-                if (!tokenIs(tokens[i], "for") || tokens[i + 1].text != "(") continue;
-                const auto after = skipBalanced(tokens, i + 1, process.end, "(", ")");
-                if (!after) continue;
-                for (std::size_t token = i; token < *after; ++token) loopHeaderTokens.insert(token);
-                i = *after - 1;
-            }
-            const auto ssaNodeName = [&](const std::string& baseNode, int ver) {
-                return "$ssa$" + std::to_string(combProcIdx) + "$" + baseNode + "$" + std::to_string(ver);
+
+            const auto getReaching = [](const ReachMap& reach, const std::string& node) -> std::set<std::string> {
+                if (const auto it = reach.find(node); it != reach.end() && !it->second.empty()) {
+                    return it->second;
+                }
+                return {node};
             };
-            for (std::size_t i = process.begin; i < process.end; ++i) {
-                if (!identifier(tokens[i]) || loopHeaderTokens.contains(i) ||
-                    (i > process.begin && tokens[i - 1].text == ".")) continue;
-                const auto target = signals.find(tokens[i].text);
-                if (target == signals.end() || target->second.memory) continue;
-                const auto op = verilogAssignmentOperator(
-                    tokens, i, process.begin, process.end);
-                if (!op) continue;
-                const auto targetNodes = verilogDependencyNodes(
-                    tokens, i, *op, target->second);
-                const auto rhs = tokens[*op].text == "<" ? *op + 2 : *op + 1;
-                std::size_t statementEnd = rhs;
-                while (statementEnd < process.end && tokens[statementEnd].text != ";") {
-                    ++statementEnd;
+            const auto mergeReach = [&](const ReachMap& a, const ReachMap& b) -> ReachMap {
+                ReachMap out;
+                std::set<std::string> keys;
+                for (const auto& [k, _] : a) keys.insert(k);
+                for (const auto& [k, _] : b) keys.insert(k);
+                for (const auto& k : keys) {
+                    auto ra = getReaching(a, k);
+                    auto rb = getReaching(b, k);
+                    ra.insert(rb.begin(), rb.end());
+                    out.emplace(k, std::move(ra));
                 }
-                const bool isBlocking = tokens[*op].text == "=";
-                std::vector<std::pair<std::string, std::string>> rhsDeps;
-                for (std::size_t sourceToken = rhs; sourceToken < statementEnd; ++sourceToken) {
-                    if (!identifier(tokens[sourceToken])) continue;
-                    if (sourceToken > rhs && tokens[sourceToken - 1].text == ".") continue;
-                    const auto dependency = signals.find(tokens[sourceToken].text);
-                    if (dependency == signals.end() || dependency->second.memory) continue;
-                    const auto sourceNodes = verilogDependencyNodes(
-                        tokens, sourceToken, statementEnd, dependency->second);
-                    for (const auto& sourceNode : sourceNodes) {
-                        const auto vit = ssaVersion.find(sourceNode);
-                        const std::string readNode = (isBlocking && vit != ssaVersion.end())
-                            ? ssaNodeName(sourceNode, vit->second)
-                            : sourceNode;
-                        rhsDeps.emplace_back(readNode, tokens[sourceToken].text);
+                return out;
+            };
+            const auto skipAttrs = [&](std::size_t pos, std::size_t limit) -> std::size_t {
+                while (pos + 3 < limit && tokens[pos].text == "(" && tokens[pos + 1].text == "*") {
+                    std::size_t k = pos + 2;
+                    bool closed = false;
+                    while (k + 1 < limit) {
+                        if (tokens[k].text == "*" && tokens[k + 1].text == ")") {
+                            pos = k + 2;
+                            closed = true;
+                            break;
+                        }
+                        ++k;
+                    }
+                    if (!closed) break;
+                }
+                return pos;
+            };
+            const auto isDynamicIndexedLhs = [&](std::size_t nameIdx, std::size_t firstSuffixEnd,
+                                                 std::size_t fullEnd) -> bool {
+                if (firstSuffixEnd < fullEnd) return true; // chained `[...][...]` or `.member` is partial
+                if (nameIdx + 1 >= firstSuffixEnd || tokens[nameIdx + 1].text != "[") return false;
+                const auto after = skipBalanced(tokens, nameIdx + 1, firstSuffixEnd, "[", "]");
+                if (!after || *after != firstSuffixEnd) return true;
+                if (*after == nameIdx + 4 && verilogIntegerValue(tokens[nameIdx + 2].text)) return false;
+                if (*after == nameIdx + 6 && tokens[nameIdx + 3].text == ":" &&
+                    verilogIntegerValue(tokens[nameIdx + 2].text) &&
+                    verilogIntegerValue(tokens[nameIdx + 4].text)) return false;
+                return true;
+            };
+            const auto processAssignment = [&](std::size_t stmtBegin, std::size_t lhsEnd,
+                                               std::size_t rhsBegin, std::size_t stmtEnd,
+                                               bool isBlocking, bool isCompound, ReachMap& reach) {
+                // Structural LValue parser: handles concatenations `{a, b[i]}` and hierarchical/indexed
+                // lvalues `base[idx].field[j]` without ever descending into `[...]` index expressions
+                // or memory/undeclared targets as LHS targets.
+                struct LhsTargetInfo {
+                    std::size_t tokIdx;
+                    std::string display;
+                    std::vector<std::string> nodes;
+                    bool partialWrite;
+                    std::vector<std::pair<std::size_t, std::size_t>> indexReadRanges;
+                };
+                std::vector<LhsTargetInfo> lhsList;
+                std::function<void(std::size_t, std::size_t, int)> parseLhsRange =
+                    [&](std::size_t lBegin, std::size_t lEnd, int lDepth) {
+                    if (lDepth > 16) return;
+                    lBegin = skipAttrs(lBegin, lEnd);
+                    while (lBegin < lEnd && tokens[lBegin].text == "(" && lEnd > lBegin + 1 &&
+                           tokens[lEnd - 1].text == ")") {
+                        const auto afterP = skipBalanced(tokens, lBegin, lEnd, "(", ")");
+                        if (afterP && *afterP == lEnd) {
+                            ++lBegin;
+                            --lEnd;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (lBegin >= lEnd) return;
+                    if (tokens[lBegin].text == "{") {
+                        const auto afterBrace = skipBalanced(tokens, lBegin, lEnd, "{", "}");
+                        if (!afterBrace) return;
+                        std::size_t itemStart = lBegin + 1;
+                        const std::size_t innerEnd = *afterBrace - 1;
+                        int p = 0, b = 0, br = 0;
+                        for (std::size_t k = itemStart; k < innerEnd; ++k) {
+                            const auto& t = tokens[k].text;
+                            if (t == "(") ++p;
+                            else if (t == ")" && p > 0) --p;
+                            else if (t == "[") ++b;
+                            else if (t == "]" && b > 0) --b;
+                            else if (t == "{") ++br;
+                            else if (t == "}" && br > 0) --br;
+                            else if (t == "," && p == 0 && b == 0 && br == 0) {
+                                parseLhsRange(itemStart, k, lDepth + 1);
+                                itemStart = k + 1;
+                            }
+                        }
+                        if (itemStart < innerEnd) parseLhsRange(itemStart, innerEnd, lDepth + 1);
+                        return;
+                    }
+                    // Single lvalue: optional package/hier prefix, base identifier, then `.member` / `[...]` suffixes
+                    if (!identifier(tokens[lBegin])) return;
+                    const std::size_t baseIdx = lBegin;
+                    std::size_t cur = baseIdx + 1;
+                    std::size_t firstSuffixEnd = cur;
+                    bool hasMemberSuffix = false;
+                    std::vector<std::pair<std::size_t, std::size_t>> indexReads;
+                    while (cur < lEnd) {
+                        if (tokens[cur].text == "[") {
+                            const auto afterBr = skipBalanced(tokens, cur, lEnd, "[", "]");
+                            if (!afterBr) break;
+                            if (*afterBr > cur + 2) {
+                                indexReads.emplace_back(cur + 1, *afterBr - 1);
+                            }
+                            if (firstSuffixEnd == baseIdx + 1 && !hasMemberSuffix) {
+                                firstSuffixEnd = *afterBr;
+                            }
+                            cur = *afterBr;
+                        } else if (tokens[cur].text == "." && cur + 1 < lEnd && identifier(tokens[cur + 1])) {
+                            hasMemberSuffix = true;
+                            cur += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    const auto tIt = signals.find(tokens[baseIdx].text);
+                    if (tIt == signals.end() || tIt->second.memory) return;
+                    const bool partial = hasMemberSuffix ||
+                                         isDynamicIndexedLhs(baseIdx, firstSuffixEnd, cur);
+                    lhsList.push_back({baseIdx, tokens[baseIdx].text,
+                                       verilogDependencyNodes(tokens, baseIdx, firstSuffixEnd, tIt->second),
+                                       partial, std::move(indexReads)});
+                };
+                parseLhsRange(stmtBegin, lhsEnd, 0);
+                if (lhsList.empty()) return;
+
+                // Collect RHS reads
+                const auto appendReadsInRange = [&](std::size_t rBegin, std::size_t rEnd,
+                                                    std::vector<std::pair<std::string, std::string>>& outDeps) {
+                    for (std::size_t st = rBegin; st < rEnd; ++st) {
+                        if (!identifier(tokens[st])) continue;
+                        if (st > 0 && tokens[st - 1].text == ".") continue;
+                        if (st >= 2 && tokens[st - 1].text == ":" && tokens[st - 2].text == ":") continue;
+                        if (st > 0 && tokens[st - 1].text == "::") continue;
+                        if (st + 1 < rEnd && tokens[st + 1].text == "'") continue;
+                        const auto dep = signals.find(tokens[st].text);
+                        if (dep == signals.end() || dep->second.memory) continue;
+                        const auto srcNodes = verilogDependencyNodes(tokens, st, rEnd, dep->second);
+                        for (const auto& sn : srcNodes) {
+                            for (const auto& reachNode : getReaching(reach, sn)) {
+                                outDeps.emplace_back(reachNode, tokens[st].text);
+                            }
+                        }
+                    }
+                };
+                std::vector<std::pair<std::string, std::string>> commonRhsDeps;
+                appendReadsInRange(rhsBegin, stmtEnd, commonRhsDeps);
+
+                // Compute per-target dependencies BEFORE updating `reach` (exact simultaneous RHS evaluation)
+                struct PendingWrite {
+                    std::size_t lhsIdx;
+                    std::vector<std::pair<std::string, std::string>> deps;
+                };
+                std::vector<PendingWrite> pending;
+                pending.reserve(lhsList.size());
+                for (std::size_t li = 0; li < lhsList.size(); ++li) {
+                    const auto& lt = lhsList[li];
+                    auto deps = commonRhsDeps;
+                    for (const auto& [idxBegin, idxEnd] : lt.indexReadRanges) {
+                        appendReadsInRange(idxBegin, idxEnd, deps);
+                    }
+                    if (isCompound) {
+                        for (const auto& tn : lt.nodes) {
+                            for (const auto& reachNode : getReaching(reach, tn)) {
+                                deps.emplace_back(reachNode, lt.display);
+                            }
+                        }
+                    }
+                    pending.push_back({li, std::move(deps)});
+                }
+
+                for (const auto& pw : pending) {
+                    const auto& lt = lhsList[pw.lhsIdx];
+                    const auto tLoc = location(source, tokens[lt.tokIdx]);
+                    for (const auto& tn : lt.nodes) {
+                        std::string writeNode = tn;
+                        if (isBlocking) {
+                            writeNode = "$ssa$" + std::to_string(combProcIdx) + "$" + tn + "$" +
+                                        std::to_string(++nextSsaDefId);
+                            ssaFinalDisplay.try_emplace(tn, lt.display);
+                            ssaFinalLoc.try_emplace(tn, tLoc);
+                            if (lt.partialWrite) {
+                                auto cur = getReaching(reach, tn);
+                                cur.insert(writeNode);
+                                reach[tn] = std::move(cur);
+                            } else {
+                                reach[tn] = {writeNode};
+                            }
+                        }
+                        for (const auto& [readNode, srcDisp] : pw.deps) {
+                            addCombinationalDependency(combinationalGraph, writeNode, readNode,
+                                tLoc, lt.display, srcDisp);
+                        }
                     }
                 }
-                const auto targetLoc = location(source, tokens[i]);
-                for (const auto& targetNode : targetNodes) {
-                    std::string writeNode = targetNode;
-                    if (isBlocking) {
-                        const int nextVer = ++ssaVersion[targetNode];
-                        writeNode = ssaNodeName(targetNode, nextVer);
-                        ssaFinalDisplay.try_emplace(targetNode, tokens[i].text);
-                        ssaFinalLoc.try_emplace(targetNode, targetLoc);
-                    }
-                    for (const auto& [readNode, srcDisp] : rhsDeps) {
-                        addCombinationalDependency(combinationalGraph, writeNode, readNode,
-                            targetLoc, tokens[i].text, srcDisp);
-                    }
+            };
+
+            std::function<std::size_t(std::size_t, std::size_t, ReachMap&, int)> walkStmt;
+            walkStmt = [&](std::size_t pos, std::size_t limit, ReachMap& reach, int depth) -> std::size_t {
+                pos = skipAttrs(pos, limit);
+                if (pos >= limit || depth > 64) return limit;
+                const auto& w = tokens[pos].text;
+                if (w == ";") return pos + 1;
+                if ((w == "unique" || w == "unique0" || w == "priority") && pos + 1 < limit &&
+                    (tokens[pos + 1].text == "if" || tokens[pos + 1].text == "case" ||
+                     tokens[pos + 1].text == "casex" || tokens[pos + 1].text == "casez")) {
+                    return walkStmt(pos + 1, limit, reach, depth + 1);
                 }
-                i = statementEnd < process.end ? statementEnd : i;
-            }
-            for (const auto& [targetNode, ver] : ssaVersion) {
-                addCombinationalDependency(combinationalGraph, targetNode,
-                    ssaNodeName(targetNode, ver),
-                    ssaFinalLoc[targetNode], ssaFinalDisplay[targetNode], ssaFinalDisplay[targetNode]);
+                if (w == "begin") {
+                    std::size_t cur = pos + 1;
+                    if (cur + 1 < limit && tokens[cur].text == ":") cur += 2;
+                    while (cur < limit) {
+                        cur = skipAttrs(cur, limit);
+                        if (cur >= limit || tokens[cur].text == "end") break;
+                        const auto next = walkStmt(cur, limit, reach, depth + 1);
+                        if (next <= cur) break;
+                        cur = next;
+                    }
+                    if (cur < limit && tokens[cur].text == "end") {
+                        ++cur;
+                        if (cur + 1 < limit && tokens[cur].text == ":") cur += 2;
+                    }
+                    return cur;
+                }
+                if (w == "if") {
+                    if (pos + 1 >= limit || tokens[pos + 1].text != "(") return pos + 1;
+                    const auto afterCond = skipBalanced(tokens, pos + 1, limit, "(", ")");
+                    if (!afterCond) return limit;
+                    const ReachMap entryReach = reach;
+                    ReachMap thenReach = entryReach;
+                    const auto afterThen = walkStmt(*afterCond, limit, thenReach, depth + 1);
+                    const auto maybeElse = skipAttrs(afterThen, limit);
+                    if (maybeElse < limit && tokens[maybeElse].text == "else") {
+                        ReachMap elseReach = entryReach;
+                        const auto afterElse = walkStmt(maybeElse + 1, limit, elseReach, depth + 1);
+                        reach = mergeReach(thenReach, elseReach);
+                        return afterElse;
+                    }
+                    reach = mergeReach(thenReach, entryReach);
+                    return afterThen;
+                }
+                if (w == "case" || w == "casex" || w == "casez") {
+                    if (pos + 1 >= limit || tokens[pos + 1].text != "(") return pos + 1;
+                    const auto afterSel = skipBalanced(tokens, pos + 1, limit, "(", ")");
+                    if (!afterSel) return limit;
+                    std::size_t cur = *afterSel;
+                    const ReachMap entryReach = reach;
+                    std::vector<ReachMap> armReaches;
+                    bool hasDefault = false;
+                    while (cur < limit) {
+                        cur = skipAttrs(cur, limit);
+                        if (cur >= limit || tokens[cur].text == "endcase") break;
+                        const std::size_t labelStart = cur;
+                        int nest = 0, tern = 0;
+                        while (cur < limit) {
+                            const auto& t = tokens[cur].text;
+                            if (t == "endcase" && nest == 0) break;
+                            if (t == "(" || t == "[" || t == "{") ++nest;
+                            else if (t == ")" || t == "]" || t == "}") --nest;
+                            else if (t == "?" && nest == 0) ++tern;
+                            else if (t == ":" && nest == 0) {
+                                if (tern > 0) --tern;
+                                else break;
+                            }
+                            ++cur;
+                        }
+                        if (cur >= limit || tokens[cur].text == "endcase") break;
+                        for (std::size_t k = labelStart; k < cur; ++k) {
+                            if (tokens[k].text == "default") hasDefault = true;
+                        }
+                        ++cur; // skip ':'
+                        ReachMap armReach = entryReach;
+                        const auto next = walkStmt(cur, limit, armReach, depth + 1);
+                        armReaches.push_back(std::move(armReach));
+                        if (next <= cur) break;
+                        cur = next;
+                    }
+                    if (!hasDefault || armReaches.empty()) armReaches.push_back(entryReach);
+                    ReachMap merged = armReaches.front();
+                    for (std::size_t k = 1; k < armReaches.size(); ++k) {
+                        merged = mergeReach(merged, armReaches[k]);
+                    }
+                    reach = std::move(merged);
+                    return (cur < limit && tokens[cur].text == "endcase") ? cur + 1 : cur;
+                }
+                if (w == "for" || w == "while" || w == "repeat") {
+                    if (pos + 1 >= limit || tokens[pos + 1].text != "(") return pos + 1;
+                    const auto afterHdr = skipBalanced(tokens, pos + 1, limit, "(", ")");
+                    if (!afterHdr) return limit;
+                    const ReachMap entryReach = reach;
+                    // 2-pass fixpoint captures both 0-iteration bypass and loop-carried feedback
+                    ReachMap pass1 = entryReach;
+                    const auto afterBody = walkStmt(*afterHdr, limit, pass1, depth + 1);
+                    ReachMap loopIn = mergeReach(entryReach, pass1);
+                    ReachMap pass2 = loopIn;
+                    (void)walkStmt(*afterHdr, limit, pass2, depth + 1);
+                    reach = mergeReach(entryReach, pass2);
+                    return afterBody;
+                }
+                // Simple statement (assignment or declaration/call): scan to `;`
+                std::size_t assignLhsEnd = limit;
+                std::size_t assignRhsBegin = limit;
+                bool isBlocking = true;
+                bool isCompound = false;
+                int p = 0, b = 0, br = 0;
+                for (std::size_t cur = pos; cur < limit; ++cur) {
+                    const auto& t = tokens[cur].text;
+                    if (t == "(") ++p;
+                    else if (t == ")" && p > 0) --p;
+                    else if (t == "[") ++b;
+                    else if (t == "]" && b > 0) --b;
+                    else if (t == "{") ++br;
+                    else if (t == "}" && br > 0) --br;
+                    if (p || b || br) continue;
+                    if (assignLhsEnd == limit) {
+                        // Arithmetic/logical shift compound assignments: <<<=, >>>=, <<=, >>=
+                        if ((t == "<" || t == ">") && cur + 3 < limit &&
+                            tokens[cur + 1].text == t && tokens[cur + 2].text == t &&
+                            tokens[cur + 3].text == "=") {
+                            assignLhsEnd = cur;
+                            assignRhsBegin = cur + 4;
+                            isBlocking = true;
+                            isCompound = true;
+                            cur += 3;
+                            continue;
+                        }
+                        if ((t == "<" || t == ">") && cur + 2 < limit &&
+                            tokens[cur + 1].text == t && tokens[cur + 2].text == "=") {
+                            assignLhsEnd = cur;
+                            assignRhsBegin = cur + 3;
+                            isBlocking = true;
+                            isCompound = true;
+                            cur += 2;
+                            continue;
+                        }
+                        if (t == "<" && cur + 1 < limit && tokens[cur + 1].text == "=") {
+                            assignLhsEnd = cur;
+                            assignRhsBegin = cur + 2;
+                            isBlocking = false;
+                            isCompound = false;
+                            ++cur;
+                            continue;
+                        }
+                        if (t == "=" &&
+                            !(cur + 1 < limit && tokens[cur + 1].text == "=") &&
+                            !(cur > pos && (tokens[cur - 1].text == "=" || tokens[cur - 1].text == "!" ||
+                                            tokens[cur - 1].text == ">" || tokens[cur - 1].text == "<"))) {
+                            assignRhsBegin = cur + 1;
+                            isBlocking = true;
+                            if (cur > pos && (tokens[cur - 1].text == "|" || tokens[cur - 1].text == "&" ||
+                                              tokens[cur - 1].text == "^" || tokens[cur - 1].text == "+" ||
+                                              tokens[cur - 1].text == "-" || tokens[cur - 1].text == "*" ||
+                                              tokens[cur - 1].text == "/" || tokens[cur - 1].text == "%")) {
+                                assignLhsEnd = cur - 1;
+                                isCompound = true;
+                            } else {
+                                assignLhsEnd = cur;
+                                isCompound = false;
+                            }
+                        }
+                    }
+                    if (t == ";") {
+                        if (assignLhsEnd < cur && assignRhsBegin <= cur && !typeKeyword(tokens[pos])) {
+                            processAssignment(pos, assignLhsEnd, assignRhsBegin, cur, isBlocking, isCompound, reach);
+                        }
+                        return cur + 1;
+                    }
+                    if (t == "end" || t == "else" || t == "endcase") return cur;
+                }
+                return limit;
+            };
+
+            ReachMap reach;
+            (void)walkStmt(process.begin, process.end, reach, 0);
+            for (const auto& [targetNode, defSet] : reach) {
+                for (const auto& defNode : defSet) {
+                    if (defNode == targetNode) continue; // untouched entry path is not a comb feedback edge
+                    addCombinationalDependency(combinationalGraph, targetNode, defNode,
+                        ssaFinalLoc[targetNode], ssaFinalDisplay[targetNode], ssaFinalDisplay[targetNode]);
+                }
             }
         }
         appendCombinationalLoopIssues(combinationalGraph, issues, moduleName);
@@ -7460,9 +7787,12 @@ bool isVhdlStaticAttributeName(std::string_view word) {
 std::vector<SemanticIssue> analyzeVhdl(
     const core::SourceFile& source,
     bool unreachableComparisonsOnly = false,
-    const std::map<std::string, std::int64_t>* externalVhdlConstants = nullptr) {
+    const VhdlProjectTypeContext* externalVhdlTypeCtx = nullptr) {
     const auto tokensPtr = tokenizeView(source);
     const auto& tokens = *tokensPtr;
+    VhdlProjectTypeContext fileTypeCtx;
+    if (externalVhdlTypeCtx) fileTypeCtx = *externalVhdlTypeCtx;
+    vhdl_cov_detail::collectRecordsAndConstantsFromTokens(tokens, fileTypeCtx, false);
     std::vector<SemanticIssue> issues;
     std::set<std::size_t> reportedSharedVariables;
     bool stdLogicUnsignedImported = false;
@@ -7530,6 +7860,7 @@ std::vector<SemanticIssue> analyzeVhdl(
         const auto unitName = tokens[architecture + 3].text;
         const auto ports = entityPorts[lower(unitName)];
         auto signals = ports;
+        std::map<std::string, VhdlSignalDeclInfo> signalDeclInfos;
         std::size_t body = architecture + 4;
         while (body < tokens.size() && !tokenIs(tokens[body], "begin")) {
             if (tokenIs(tokens[body], "shared") && body + 1 < tokens.size() &&
@@ -7555,10 +7886,13 @@ std::vector<SemanticIssue> analyzeVhdl(
                     (tokenIs(tokens[colon + 1], "unsigned") ||
                      (stdLogicUnsignedImported &&
                       tokenIs(tokens[colon + 1], "std_logic_vector")));
+                const auto declInfo = vhdl_cov_detail::resolveSignalDeclInfo(
+                    tokens, colon + 1, declarationEnd, fileTypeCtx);
                 for (std::size_t name = body + 1; name < colon; ++name) {
                     if (identifier(tokens[name])) {
                         const auto key = lower(tokens[name].text);
                         if (isVhdlReservedForSignalDecl(key)) continue;
+                        signalDeclInfos.try_emplace(key, declInfo);
                         const auto [signal, inserted] = signals.try_emplace(key,
                             SignalState{Direction::Internal, location(source, tokens[name]), {},
                                         false, false, false, width, range, unsignedNumeric,
@@ -7698,11 +8032,27 @@ std::vector<SemanticIssue> analyzeVhdl(
         for (const auto& [sigKey, _] : signals) archSignalNames.insert(sigKey);
         auto genEnv = vhdl_gen::buildVhdlGenEnv(
             tokens, architecture, body, unitName, archSignalNames);
-        if (externalVhdlConstants) {
-            for (const auto& [cname, cval] : *externalVhdlConstants) {
+        if (externalVhdlTypeCtx) {
+            for (const auto& [cname, cval] : externalVhdlTypeCtx->intConstants) {
                 genEnv.constInts.try_emplace(cname, cval);
             }
         }
+        // Build architecture-scoped integer constant map (entity generics + arch constants + package constants)
+        auto archTypeCtx = fileTypeCtx;
+        for (const auto& [cname, cval] : genEnv.constInts) {
+            archTypeCtx.intConstants[cname] = cval;
+        }
+        for (auto& [sigKey, dinfo] : signalDeclInfos) {
+            if (!dinfo.bitRange) {
+                const auto sit = signals.find(sigKey);
+                if (sit != signals.end() && sit->second.range) {
+                    dinfo.bitRange = std::pair<std::int64_t, std::int64_t>{
+                        static_cast<std::int64_t>(sit->second.range->low),
+                        static_cast<std::int64_t>(sit->second.range->high)};
+                }
+            }
+        }
+        std::map<std::string, VhdlDriverCoverage> archDriverCov;
 
         // Collect OUT/INOUT formal ports of entities and declared components in this file
         // so component/entity instantiations participate in generate/scope/slice driver analysis.
@@ -8432,6 +8782,9 @@ std::vector<SemanticIssue> analyzeVhdl(
             if (*resolvedScope == 0) {
                 if (const auto found = signals.find(sigName); found != signals.end()) {
                     addDriver(found->second, driverId, loc);
+                    const auto drvSpec = vhdl_cov_detail::parseVhdlAccessSpec(
+                        tokens, i + 1, *assignOp, archTypeCtx.intConstants);
+                    archDriverCov[sigName].addAccess(drvSpec);
                 }
             }
             assignmentTargets.insert(tokens[i].offset);
@@ -8635,6 +8988,12 @@ std::vector<SemanticIssue> analyzeVhdl(
                     location(source, tokens[token]), unitName, name});
             }
         }
+        struct LocalVhdlRead {
+            core::SourceLocation loc;
+            VhdlAccessSpec spec;
+        };
+        std::map<std::string, std::vector<LocalVhdlRead>> localReads;
+        std::set<std::size_t> portMapActualOffsets;
         for (std::size_t i = body; i + 2 < end; ++i) {
             if (!tokenIs(tokens[i], "port") || !tokenIs(tokens[i + 1], "map") ||
                 tokens[i + 2].text != "(") continue;
@@ -8644,6 +9003,7 @@ std::vector<SemanticIssue> analyzeVhdl(
                 if (!identifier(tokens[actual])) continue;
                 if (actual + 2 < *after && tokens[actual + 1].text == "=" &&
                     tokens[actual + 2].text == ">") continue;
+                portMapActualOffsets.insert(tokens[actual].offset);
                 const auto found = signals.find(lower(tokens[actual].text));
                 if (found != signals.end()) found->second.connected = true;
             }
@@ -8651,11 +9011,19 @@ std::vector<SemanticIssue> analyzeVhdl(
         }
         for (std::size_t i = body; i < end; ++i) {
             if (!identifier(tokens[i]) || assignmentTargets.contains(tokens[i].offset)) continue;
+            if (i > body && tokens[i - 1].text == ".") continue;
+            if (i + 2 < end && tokens[i + 1].text == "'" &&
+                isVhdlStaticAttributeName(lower(tokens[i + 2].text))) continue;
             const auto found = signals.find(lower(tokens[i].text));
             if (found != signals.end() && tokens[i].offset != found->second.declaration.byteOffset) {
                 found->second.read = true;
                 if (!found->second.firstRead)
                     found->second.firstRead = location(source, tokens[i]);
+                if (!portMapActualOffsets.contains(tokens[i].offset)) {
+                    const auto rSpec = vhdl_cov_detail::parseVhdlAccessSpec(
+                        tokens, i + 1, end, archTypeCtx.intConstants);
+                    localReads[found->first].push_back({location(source, tokens[i]), rSpec});
+                }
             }
         }
         for (const auto& [scopeAndName, sites] : scopedDriverSites) {
@@ -8697,12 +9065,28 @@ std::vector<SemanticIssue> analyzeVhdl(
                     "Remove the unused input, connect it to the intended logic, or suppress the rule for an intentionally reserved interface pin.",
                     signal.declaration, unitName, name});
             }
-            if (signal.direction == Direction::Internal && signal.drivers.empty() &&
-                signal.read && !signal.connected) {
-                issues.push_back({"RTL-UNDRIVEN-SIGNAL", "Signal is read but has no driver: " + name,
-                    "The internal signal is consumed but no process or concurrent driver was found.",
-                    "Add the missing assignment or connect the intended source.",
-                    signal.firstRead.value_or(signal.declaration), unitName, name});
+            if (signal.direction == Direction::Internal && signal.read && !signal.connected) {
+                const auto& cov = archDriverCov[name];
+                const auto dIt = signalDeclInfos.find(name);
+                const VhdlSignalDeclInfo emptyDecl;
+                const auto& decl = (dIt != signalDeclInfos.end()) ? dIt->second : emptyDecl;
+                if (signal.drivers.empty()) {
+                    issues.push_back({"RTL-UNDRIVEN-SIGNAL", "Signal is read but has no driver: " + name,
+                        "The internal signal is consumed but no process or concurrent driver was found.",
+                        "Add the missing assignment or connect the intended source.",
+                        signal.firstRead.value_or(signal.declaration), unitName, name});
+                } else if (const auto rIt = localReads.find(name); rIt != localReads.end()) {
+                    for (const auto& rd : rIt->second) {
+                        if (!cov.coversAccess(rd.spec, decl)) {
+                            issues.push_back({"RTL-UNDRIVEN-SIGNAL",
+                                "Signal is partially driven and read on uncovered bits/fields: " + name,
+                                "The internal signal has only partial bit-slice or record-field drivers that do not cover this read.",
+                                "Drive all read bits or record fields before reading the signal.",
+                                rd.loc, unitName, name});
+                            break;
+                        }
+                    }
+                }
             }
             if (signal.direction == Direction::Internal && !signal.read && !signal.connected) {
                 issues.push_back({"RTL-UNUSED-SIGNAL", "Declared signal is never read: " + name,
@@ -8730,85 +9114,23 @@ std::vector<SemanticIssue> analyzeVhdl(
 
 std::vector<SemanticIssue> analyzeSemantics(
     const core::SourceFile& source,
-    const std::map<std::string, std::int64_t>* externalVhdlConstants) {
+    const VhdlProjectTypeContext* externalVhdlTypeCtx) {
     if (source.language() == core::HdlLanguage::Verilog ||
         source.language() == core::HdlLanguage::SystemVerilog) return detail::analyzeVerilog(source);
     if (source.language() == core::HdlLanguage::Vhdl)
-        return detail::analyzeVhdl(source, false, externalVhdlConstants);
+        return detail::analyzeVhdl(source, false, externalVhdlTypeCtx);
     return {};
 }
 
-std::map<std::string, std::int64_t>
-collectVhdlPackageIntConstants(const std::vector<core::SourceFile>& sources) {
-    std::map<std::string, std::int64_t> result;
+VhdlProjectTypeContext
+collectVhdlProjectTypeContext(const std::vector<core::SourceFile>& sources) {
+    VhdlProjectTypeContext ctx;
     for (const auto& source : sources) {
         if (source.language() != core::HdlLanguage::Vhdl) continue;
         const auto tokensPtr = tokenizeView(source);
-        const auto& tokens = *tokensPtr;
-        for (std::size_t i = 0; i + 5 < tokens.size(); ++i) {
-            if (!detail::tokenIs(tokens[i], "package") ||
-                (i > 0 && detail::tokenIs(tokens[i - 1], "end"))) continue;
-            if (detail::tokenIs(tokens[i + 1], "body")) continue;
-            std::size_t pEnd = i + 2;
-            while (pEnd + 1 < tokens.size()) {
-                if (detail::tokenIs(tokens[pEnd], "end") &&
-                    (detail::tokenIs(tokens[pEnd + 1], "package") ||
-                     detail::tokenIs(tokens[pEnd + 1], tokens[i + 1].text))) break;
-                ++pEnd;
-            }
-            for (std::size_t k = i + 2; k + 5 < pEnd; ++k) {
-                if (!detail::tokenIs(tokens[k], "constant") ||
-                    !detail::identifier(tokens[k + 1]) ||
-                    tokens[k + 2].text != ":") continue;
-                const auto cname = detail::lower(tokens[k + 1].text);
-                if (detail::isVhdlReservedForSignalDecl(cname)) continue;
-                const auto typeWord = detail::lower(tokens[k + 3].text);
-                if (typeWord != "integer" && typeWord != "natural" && typeWord != "positive") continue;
-                std::size_t assign = k + 4;
-                std::size_t rhsBegin = pEnd;
-                while (assign < pEnd && tokens[assign].text != ";") {
-                    if (tokens[assign].text == ":=") { rhsBegin = assign + 1; break; }
-                    if (tokens[assign].text == ":" && assign + 1 < pEnd && tokens[assign + 1].text == "=") {
-                        rhsBegin = assign + 2;
-                        break;
-                    }
-                    ++assign;
-                }
-                if (rhsBegin >= pEnd) continue;
-                std::size_t semi = rhsBegin;
-                while (semi < pEnd && tokens[semi].text != ";") ++semi;
-                if (semi >= pEnd) break;
-                // Simple integer constant (optional unary +/- + decimal literal or previously known constant)
-                bool neg = false;
-                std::size_t cur = rhsBegin;
-                if (cur < semi && (tokens[cur].text == "-" || tokens[cur].text == "+")) {
-                    neg = (tokens[cur].text == "-");
-                    ++cur;
-                }
-                if (cur + 1 == semi) {
-                    std::int64_t val = 0;
-                    bool ok = false;
-                    if (tokens[cur].kind == HdlTokenKind::Number) {
-                        std::string clean;
-                        for (char ch : tokens[cur].text) if (ch != '_') clean.push_back(ch);
-                        if (!clean.empty() && std::all_of(clean.begin(), clean.end(),
-                                [](unsigned char c) { return std::isdigit(c) != 0; })) {
-                            try { val = std::stoll(clean); ok = true; } catch (...) {}
-                        }
-                    } else if (detail::identifier(tokens[cur])) {
-                        if (const auto it = result.find(detail::lower(tokens[cur].text)); it != result.end()) {
-                            val = it->second;
-                            ok = true;
-                        }
-                    }
-                    if (ok) result.try_emplace(cname, neg ? -val : val);
-                }
-                k = semi;
-            }
-            i = pEnd;
-        }
+        vhdl_cov_detail::collectRecordsAndConstantsFromTokens(*tokensPtr, ctx, true);
     }
-    return result;
+    return ctx;
 }
 
 std::vector<SemanticIssue> analyzeVhdlUnreachableComparisons(const core::SourceFile& source) {

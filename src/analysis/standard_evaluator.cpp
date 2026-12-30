@@ -1577,11 +1577,18 @@ void checkVhdlCrossHierarchySignalNames(
 
 void checkVhdlHierarchyUndrivenReads(
     AnalysisResult& result, const core::SourceFile& source,
-    const std::vector<parser::HdlToken>& tokens) {
+    const std::vector<parser::HdlToken>& tokens,
+    const parser::VhdlProjectTypeContext* projectTypeCtx = nullptr) {
     const auto architectureAt = vhdlArchitectureOrdinals(tokens);
     const auto components = localVhdlComponentPorts(tokens, architectureAt);
 
+    parser::VhdlProjectTypeContext localTypeCtx;
+    if (projectTypeCtx) localTypeCtx = *projectTypeCtx;
+    parser::vhdl_cov_detail::collectRecordsAndConstantsFromTokens(tokens, localTypeCtx, false);
+
     std::vector<std::size_t> activeArchitecture(tokens.size());
+    std::map<std::size_t, std::size_t> archBodyBegin;
+    std::map<std::size_t, std::size_t> archEndTok;
     for (std::size_t index = 0; index + 3 < tokens.size(); ++index) {
         if (lower(tokens[index].text) != "architecture" ||
             tokens[index + 1].kind != parser::HdlTokenKind::Identifier ||
@@ -1594,13 +1601,20 @@ void checkVhdlHierarchyUndrivenReads(
             if (suffix == "architecture" || suffix == architectureName) break;
         }
         const auto finish = end + 1 < tokens.size() ? end + 2 : tokens.size();
+        const auto archId = architectureAt[index];
         for (auto token = index; token < finish; ++token)
-            activeArchitecture[token] = architectureAt[index];
+            activeArchitecture[token] = archId;
+        // Locate architecture `begin` (skipping subprogram declarations if any)
+        std::size_t bodyPos = index + 4;
+        while (bodyPos < finish && lower(tokens[bodyPos].text) != "begin") ++bodyPos;
+        archBodyBegin[archId] = bodyPos;
+        archEndTok[archId] = finish;
         index = finish == 0 ? index : finish - 1;
     }
 
     using SignalKey = std::pair<std::size_t, std::string>;
     std::map<SignalKey, core::SourceLocation> candidates;
+    std::map<SignalKey, parser::VhdlSignalDeclInfo> candidateDecls;
     for (std::size_t index = 0; index + 1 < tokens.size(); ++index) {
         const auto architecture = activeArchitecture[index];
         if (architecture == 0 || lower(tokens[index].text) != "signal") continue;
@@ -1608,45 +1622,37 @@ void checkVhdlHierarchyUndrivenReads(
         while (colon < tokens.size() && activeArchitecture[colon] == architecture &&
                tokens[colon].text != ":" && tokens[colon].text != ";") ++colon;
         if (colon >= tokens.size() || tokens[colon].text != ":") continue;
+        auto semi = colon + 1;
+        while (semi < tokens.size() && activeArchitecture[semi] == architecture &&
+               tokens[semi].text != ";") ++semi;
+        const auto declInfo = parser::vhdl_cov_detail::resolveSignalDeclInfo(
+            tokens, colon + 1, semi, localTypeCtx);
         for (auto name = index + 1; name < colon; ++name) {
             if (tokens[name].kind != parser::HdlTokenKind::Identifier) continue;
+            const SignalKey key{architecture, lower(tokens[name].text)};
             candidates.try_emplace(
-                SignalKey{architecture, lower(tokens[name].text)},
+                key,
                 core::SourceLocation{source.path(), tokens[name].line,
                                      tokens[name].column, tokens[name].offset});
+            candidateDecls.try_emplace(key, declInfo);
         }
         index = colon;
     }
 
-    std::set<SignalKey> drivers;
+    std::map<SignalKey, parser::VhdlDriverCoverage> driverCov;
+    std::set<std::size_t> assignTargetOffsets;
     for (std::size_t index = 0; index + 1 < tokens.size(); ++index) {
         const auto architecture = activeArchitecture[index];
         if (architecture == 0 ||
             tokens[index].kind != parser::HdlTokenKind::Identifier) continue;
-        // Do not treat record member names (`rec.field <=`) as standalone signal drivers
         if (index > 0 && tokens[index - 1].text == ".") continue;
         const SignalKey key{architecture, lower(tokens[index].text)};
         if (!candidates.contains(key)) continue;
-        std::size_t cursor = index + 1;
-        while (cursor < tokens.size() && activeArchitecture[cursor] == architecture) {
-            if (tokens[cursor].text == "(") {
-                std::size_t depth = 1;
-                ++cursor;
-                while (cursor < tokens.size() && depth > 0) {
-                    if (tokens[cursor].text == "(") ++depth;
-                    else if (tokens[cursor].text == ")") --depth;
-                    ++cursor;
-                }
-                continue;
-            }
-            if (tokens[cursor].text == "." && cursor + 1 < tokens.size() &&
-                tokens[cursor + 1].kind == parser::HdlTokenKind::Identifier) {
-                cursor += 2;
-                continue;
-            }
-            break;
-        }
-        if (cursor < tokens.size() && tokens[cursor].text == "<=") {
+        std::size_t afterSuffix = index + 1;
+        const auto drvSpec = parser::vhdl_cov_detail::parseVhdlAccessSpec(
+            tokens, index + 1, tokens.size(), localTypeCtx.intConstants, &afterSuffix);
+        if (afterSuffix < tokens.size() && activeArchitecture[afterSuffix] == architecture &&
+            tokens[afterSuffix].text == "<=") {
             // Guard against relational `<=` inside conditions
             bool isCondition = false;
             for (std::size_t back = index; back > 0;) {
@@ -1659,7 +1665,10 @@ void checkVhdlHierarchyUndrivenReads(
                     break;
                 }
             }
-            if (!isCondition) drivers.insert(key);
+            if (!isCondition) {
+                driverCov[key].addAccess(drvSpec);
+                assignTargetOffsets.insert(tokens[index].offset);
+            }
         }
     }
 
@@ -1690,8 +1699,12 @@ void checkVhdlHierarchyUndrivenReads(
         std::string spelling;
         std::size_t line{};
         std::size_t column{};
+        parser::VhdlAccessSpec spec;
     };
-    std::map<SignalKey, HierarchyRead> reads;
+    std::map<SignalKey, std::vector<HierarchyRead>> reads;
+    std::set<SignalKey> resolvedPortMapSignals;
+    std::set<SignalKey> unresolvedPortMapSignals;
+    std::set<std::size_t> portMapActualOffsets;
     for (std::size_t label = 0; label + 4 < tokens.size(); ++label) {
         const auto architecture = activeArchitecture[label];
         if (architecture == 0 ||
@@ -1722,18 +1735,29 @@ void checkVhdlHierarchyUndrivenReads(
         if (close == tokens.size()) continue;
 
         std::vector<VhdlComponentPort> ports;
+        bool unitResolved = false;
         if (directEntity) {
-            const auto entity = matchingEntityPorts(targetName);
-            if (!entity) continue;
-            ports = *entity;
+            if (const auto entity = matchingEntityPorts(targetName)) {
+                ports = *entity;
+                unitResolved = true;
+            }
         } else if (const auto component = components.find(
                        {architectureAt[label], targetName});
                    component != components.end()) {
             ports = component->second;
-        } else {
+            unitResolved = true;
+        }
+        if (!unitResolved || ports.empty()) {
+            // Mark any candidate actual in an unresolved component port map as opaque
+            for (std::size_t t = portMap + 1; t < close; ++t) {
+                if (tokens[t].kind != parser::HdlTokenKind::Identifier) continue;
+                if (t + 1 < close && tokens[t + 1].text == "=>") continue;
+                const SignalKey key{architecture, lower(tokens[t].text)};
+                if (candidates.contains(key)) unresolvedPortMapSignals.insert(key);
+            }
+            label = close;
             continue;
         }
-        if (ports.empty()) continue;
 
         struct Association {
             std::size_t begin{};
@@ -1772,9 +1796,9 @@ void checkVhdlHierarchyUndrivenReads(
             std::size_t actual = association.begin;
             if (association.arrow) {
                 namedSeen = true;
-                if (*association.arrow != association.begin + 1 ||
-                    tokens[association.begin].kind != parser::HdlTokenKind::Identifier)
+                if (tokens[association.begin].kind != parser::HdlTokenKind::Identifier)
                     continue;
+                // Allow sliced/indexed formal port names like `p_o(0) => sig`
                 const auto formal = lower(tokens[association.begin].text);
                 const auto found = std::ranges::find_if(ports, [&](const auto& port) {
                     return lower(port.name) == formal;
@@ -1792,24 +1816,59 @@ void checkVhdlHierarchyUndrivenReads(
             const auto direction = ports[*formalIndex].direction;
             const SignalKey key{architecture, lower(tokens[actual].text)};
             if (!candidates.contains(key)) continue;
+            std::size_t actualEnd = actual + 1;
+            const auto accessSpec = parser::vhdl_cov_detail::parseVhdlAccessSpec(
+                tokens, actual + 1, association.end, localTypeCtx.intConstants, &actualEnd);
+            if (actualEnd != association.end) continue; // skip complex expression actuals like `a and b`
+            portMapActualOffsets.insert(tokens[actual].offset);
+            resolvedPortMapSignals.insert(key);
             if (direction == parser::PortDirection::Output ||
                 direction == parser::PortDirection::Inout) {
-                // Both whole-signal and sliced/record actuals (`sig(0)`, `sig.field`) drive `sig`
-                drivers.insert(key);
-            } else if (direction == parser::PortDirection::Input && actual + 1 == association.end) {
-                reads.try_emplace(key, HierarchyRead{tokens[actual].text,
-                                                     tokens[actual].line,
-                                                     tokens[actual].column});
+                driverCov[key].addAccess(accessSpec);
+            } else if (direction == parser::PortDirection::Input) {
+                reads[key].push_back(HierarchyRead{tokens[actual].text,
+                                                   tokens[actual].line,
+                                                   tokens[actual].column,
+                                                   accessSpec});
             }
         }
         label = close;
     }
 
-    for (const auto& [key, read] : reads) {
-        if (drivers.contains(key)) continue;
-        emit(result, "GJB9765.4.6.a", source, read.line, read.column,
-             "内部信号在没有赋值或层次驱动时被实例输入端口读取：" +
-                 read.spelling, read.spelling);
+    // Also inspect local reads of signals that participate ONLY in resolved port maps
+    // (because semantic_analyzer.cpp skips any signal connected to a port map).
+    for (const auto& [archId, bodyPos] : archBodyBegin) {
+        const auto endPos = archEndTok[archId];
+        for (std::size_t t = bodyPos; t < endPos; ++t) {
+            if (tokens[t].kind != parser::HdlTokenKind::Identifier) continue;
+            if (t > bodyPos && tokens[t - 1].text == ".") continue;
+            if (assignTargetOffsets.contains(tokens[t].offset) ||
+                portMapActualOffsets.contains(tokens[t].offset)) continue;
+            if (t + 2 < endPos && tokens[t + 1].text == "'" &&
+                parser::vhdl_cov_detail::isStaticAttrName(lower(tokens[t + 2].text))) continue;
+            const SignalKey key{archId, lower(tokens[t].text)};
+            if (!resolvedPortMapSignals.contains(key) || unresolvedPortMapSignals.contains(key)) continue;
+            const auto readSpec = parser::vhdl_cov_detail::parseVhdlAccessSpec(
+                tokens, t + 1, endPos, localTypeCtx.intConstants);
+            reads[key].push_back(HierarchyRead{tokens[t].text, tokens[t].line, tokens[t].column, readSpec});
+        }
+    }
+
+    for (const auto& [key, readList] : reads) {
+        if (unresolvedPortMapSignals.contains(key)) continue;
+        const auto& cov = driverCov[key];
+        const auto dIt = candidateDecls.find(key);
+        const parser::VhdlSignalDeclInfo emptyDecl;
+        const auto& decl = (dIt != candidateDecls.end()) ? dIt->second : emptyDecl;
+        for (const auto& read : readList) {
+            if (cov.coversAccess(read.spec, decl)) continue;
+            emit(result, "GJB9765.4.6.a", source, read.line, read.column,
+                 cov.empty()
+                     ? ("内部信号在没有赋值或层次驱动时被实例输入端口读取：" + read.spelling)
+                     : ("内部信号仅部分位/字段有驱动，读取位置存在未驱动部分：" + read.spelling),
+                 read.spelling);
+            break;
+        }
     }
 }
 
@@ -4170,6 +4229,24 @@ void checkExpandedClockAndResetRules(AnalysisResult& result,
     std::span<const core::SourceFile> sources,const AnalysisOptions& options,
     const FrontendInputMap& inputs,
     bool runProjectAsyncResetPass = true) {
+    SvPackageSymbolIndex projectPackages;
+    {
+        std::vector<std::optional<parser::FrontendSourceView>> pkgFallbackViews;
+        if (!activeStandardEvalCache) pkgFallbackViews.resize(sources.size());
+        for (std::size_t idx = 0; idx < sources.size(); ++idx) {
+            const auto& original = sources[idx];
+            if (original.language() != core::HdlLanguage::Verilog &&
+                original.language() != core::HdlLanguage::SystemVerilog) continue;
+            const auto found = inputs.find(&original);
+            if (found == inputs.end() || !found->second) continue;
+            std::optional<parser::FrontendSourceView> dummy;
+            auto& fb = pkgFallbackViews.empty() ? dummy : pkgFallbackViews[idx];
+            const auto& view = cachedFrontendSourceView(original, *found->second, fb);
+            if (!view.admitted()) continue;
+            const auto tokPtr = standardTokensView(view.input());
+            collectSvPackageSymbols(*tokPtr, projectPackages);
+        }
+    }
     std::vector<ExpandedAsyncResetFile> asyncResetFiles;
     std::vector<std::optional<parser::FrontendSourceView>> retainedViews;
     if (runProjectAsyncResetPass) {
@@ -4185,7 +4262,7 @@ void checkExpandedClockAndResetRules(AnalysisResult& result,
         const auto& tokens=*tokensPtr;
         checkRegisterOutputUsedAsClock(model, source);
         checkSequentiallyGeneratedAsyncReset(model, source, tokens);
-        checkFlipFlopAsyncResetCoverage(model, source, tokens);
+        checkFlipFlopAsyncResetCoverage(model, source, tokens, &projectPackages);
         checkResetConditionEdgePolarity(model, source, tokens);
         checkAsyncResetConnectedToNonResetUse(model, source, tokens);
         checkSynchronousUseOfAsynchronousReset(model, source, tokens);
@@ -4610,7 +4687,8 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
                   const std::map<std::string,std::size_t>& frontendModules,
                   bool frontendModuleIndexKnown,
                   const std::vector<Violation>& frozenGenericFacts,
-                  const detail::VhdlTriStateProjectContext* vhdlTriStateProjectCtx = nullptr) {
+                  const detail::VhdlTriStateProjectContext* vhdlTriStateProjectCtx = nullptr,
+                  const parser::VhdlProjectTypeContext* vhdlTypeCtx = nullptr) {
     const bool vhdl = standardId == "GJB9765-2020";
     const auto lines = linesOf(source.content());
     const auto tokensPtr = standardTokensView(source);
@@ -5359,7 +5437,7 @@ void directChecks(AnalysisResult& result, const core::SourceFile& source,
         checkVhdlResetPortsNotOpen(result, source, tokens);
         checkVhdlSingleResetDomain(result, source, tokens);
         checkVhdlCrossHierarchySignalNames(result, source, tokens);
-        checkVhdlHierarchyUndrivenReads(result, source, tokens);
+        checkVhdlHierarchyUndrivenReads(result, source, tokens, vhdlTypeCtx);
         checkVhdlPortlessComponents(result, source, tokens);
         checkVhdlEntityPortDirectionSuffixes(result, source, tokens);
         checkVhdlIdentifierFoundation(result, source, tokens);
@@ -7100,13 +7178,16 @@ static void evaluateStandardProfile(AnalysisResult& result,
     // C2: Build project-wide VHDL entity/architecture hierarchy context ONCE before directChecks
     // so split-file entities/architectures, file ordering, and top vs child port boundaries resolve identically.
     std::optional<detail::VhdlTriStateProjectContext> vhdlTriStateProjectCtx;
+    std::optional<parser::VhdlProjectTypeContext> vhdlTypeProjectCtx;
     if (profile->id == "GJB9765-2020" && !applicableIndices.empty()) {
         std::vector<std::shared_ptr<const std::vector<parser::HdlToken>>> vhdlTokOwners;
         std::vector<const std::vector<parser::HdlToken>*> vhdlTokPtrs;
         vhdlTokOwners.reserve(applicableIndices.size());
         vhdlTokPtrs.reserve(applicableIndices.size());
+        vhdlTypeProjectCtx.emplace();
         for (const auto i : applicableIndices) {
             auto tp = standardTokensView(sources[i]);
+            parser::vhdl_cov_detail::collectRecordsAndConstantsFromTokens(*tp, *vhdlTypeProjectCtx, true);
             vhdlTokPtrs.push_back(tp.get());
             vhdlTokOwners.push_back(std::move(tp));
         }
@@ -7114,6 +7195,7 @@ static void evaluateStandardProfile(AnalysisResult& result,
             result.structure, vhdlTokPtrs, options);
     }
     const auto* vhdlTriStateCtxPtr = vhdlTriStateProjectCtx ? &*vhdlTriStateProjectCtx : nullptr;
+    const auto* vhdlTypeCtxPtr = vhdlTypeProjectCtx ? &*vhdlTypeProjectCtx : nullptr;
 
     if (applicableIndices.size() >= 4 && directWorkers >= 2) {
         std::vector<std::vector<Violation>> perFileViolations(applicableIndices.size());
@@ -7135,7 +7217,7 @@ static void evaluateStandardProfile(AnalysisResult& result,
                     directChecks(localResult, sources[i], profile->id, options,
                                  i < frontendInputs.size() ? frontendInputs[i] : nullptr,
                                  frontendModules, frontendModuleIndexKnown, frozenGenericFacts,
-                                 vhdlTriStateCtxPtr);
+                                 vhdlTriStateCtxPtr, vhdlTypeCtxPtr);
                     perFileViolations[slot] = std::move(localResult.violations);
                 }
             });
@@ -7151,7 +7233,7 @@ static void evaluateStandardProfile(AnalysisResult& result,
             directChecks(result, sources[i], profile->id, options,
                          i < frontendInputs.size() ? frontendInputs[i] : nullptr,
                          frontendModules, frontendModuleIndexKnown, frozenGenericFacts,
-                         vhdlTriStateCtxPtr);
+                         vhdlTriStateCtxPtr, vhdlTypeCtxPtr);
         }
     }
     const bool parallelizeVerilogPasses =

@@ -2,6 +2,7 @@
 
 #include "core/source.h"
 #include "parser/design_parser.h"
+#include "parser/vhdl_signal_coverage.h"
 
 #include <cstdint>
 #include <map>
@@ -34,10 +35,10 @@ struct UnitTimingInfo {
 // are emitted only for declared signals/ports and distinct procedural/concurrent sources.
 [[nodiscard]] std::vector<SemanticIssue>
 analyzeSemantics(const core::SourceFile& source,
-                 const std::map<std::string, std::int64_t>* externalVhdlConstants = nullptr);
+                 const VhdlProjectTypeContext* externalVhdlTypeCtx = nullptr);
 
-[[nodiscard]] std::map<std::string, std::int64_t>
-collectVhdlPackageIntConstants(const std::vector<core::SourceFile>& sources);
+[[nodiscard]] VhdlProjectTypeContext
+collectVhdlProjectTypeContext(const std::vector<core::SourceFile>& sources);
 
 // Bounded, source-mapped range-comparison records, separate from the broader
 // constant-condition analysis. Unknown widths and overloaded types are deferred.

@@ -234,8 +234,22 @@ void checkSequentiallyGeneratedAsyncReset(AnalysisResult& result, const core::So
                                           const std::vector<parser::HdlToken>& tokens);
 void checkResetConditionEdgePolarity(AnalysisResult& result, const core::SourceFile& source,
                                      const std::vector<parser::HdlToken>& tokens);
+enum class SvSymbolKind { Constant, NonConstant };
+
+struct SvPackageSymbols {
+    std::map<std::string, SvSymbolKind> members;
+};
+
+struct SvPackageSymbolIndex {
+    std::map<std::string, SvPackageSymbols> packages;
+};
+
+void collectSvPackageSymbols(const std::vector<parser::HdlToken>& tokens,
+                             SvPackageSymbolIndex& index);
+
 void checkFlipFlopAsyncResetCoverage(AnalysisResult& result, const core::SourceFile& source,
-                                     const std::vector<parser::HdlToken>& tokens);
+                                     const std::vector<parser::HdlToken>& tokens,
+                                     const SvPackageSymbolIndex* projectPackages = nullptr);
 void checkInternalVerilogTristate(AnalysisResult& result, const core::SourceFile& source,
                                   const std::vector<parser::HdlToken>& tokens);
 void checkCombinationalTristateEnable(AnalysisResult& result, const core::SourceFile& source,

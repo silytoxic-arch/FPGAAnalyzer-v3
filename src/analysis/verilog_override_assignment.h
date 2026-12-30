@@ -89,7 +89,8 @@ public:
                     if (body >= mEnd) continue;
                     PathState state;
                     ConditionGuard activeGuard;
-                    const auto after = statement(body, state, activeGuard, 0);
+                    std::vector<BranchStep> branchSteps;
+                    const auto after = statement(body, state, activeGuard, branchSteps, 0);
                     if (after > body && after <= mEnd) i = after - 1;
                 }
                 for (const auto idx : found_) unionFound.insert(idx);
@@ -1317,9 +1318,23 @@ private:
         WriteMap writes;
     };
 
+    struct BranchStep {
+        std::optional<ConditionGuard> negatedCond;
+        bool provablyTautology{false};
+        bool opaque{false};
+        std::string canonicalText;
+    };
+
+    struct EnclosingDefault {
+        ConditionGuard guard;
+        std::size_t branchDepth{0};
+        WriteMap writes;
+    };
+
     struct PathState {
         WriteMap definite;
         std::vector<GuardedWrite> guarded;
+        std::vector<EnclosingDefault> enclosingDefaults;
         // SSA blocking write-version counter & deterministic RHS bindings per signal.
         // Non-blocking `<=` updates take effect in NBA region and do NOT advance
         // active-region blocking versions within the same process activation.
@@ -1346,6 +1361,9 @@ private:
             for (auto& gw : guarded) {
                 for (auto& [_, ws] : gw.writes) ws.invalidateDeps(mod);
             }
+            for (auto& ed : enclosingDefaults) {
+                for (auto& [_, ws] : ed.writes) ws.invalidateDeps(mod);
+            }
         }
 
         void invalidateBlockingOpaque(const std::set<std::string>& newlyModified) {
@@ -1357,6 +1375,9 @@ private:
             for (auto& [_, ws] : definite) ws.invalidateDeps(newlyModified);
             for (auto& gw : guarded) {
                 for (auto& [_, ws] : gw.writes) ws.invalidateDeps(newlyModified);
+            }
+            for (auto& ed : enclosingDefaults) {
+                for (auto& [_, ws] : ed.writes) ws.invalidateDeps(newlyModified);
             }
         }
 
@@ -1431,11 +1452,53 @@ private:
         return out;
     }
 
+    static WriteMap extractWholeWrites(WriteMap& wm) {
+        WriteMap wholes;
+        for (auto it = wm.begin(); it != wm.end(); ) {
+            if (it->second.whole) {
+                wholes.emplace(it->first, std::move(it->second));
+                it = wm.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return wholes;
+    }
+
     static void clearWholeWrites(WriteMap& wm) {
         for (auto it = wm.begin(); it != wm.end(); ) {
             if (it->second.whole) it = wm.erase(it);
             else ++it;
         }
+    }
+
+    std::string canonicalConditionText(std::size_t begin, std::size_t end) const {
+        std::string out;
+        for (std::size_t k = begin; k < end && k < tokens_.size(); ++k) {
+            if (!out.empty()) out.push_back(' ');
+            out += tokens_[k].text;
+        }
+        return out;
+    }
+
+    static bool isStrictlyOptionalOverride(const EnclosingDefault& enc,
+                                           const std::vector<BranchStep>& branchSteps) {
+        if (enc.branchDepth >= branchSteps.size()) return false;
+        // An enclosing default write remains live on at least one untaken path iff at least one
+        // branch step entered after `enc` is NOT provably tautological under `enc.guard`.
+        for (std::size_t k = enc.branchDepth; k < branchSteps.size(); ++k) {
+            const auto& step = branchSteps[k];
+            if (step.provablyTautology) continue;
+            if (step.negatedCond) {
+                if (ConditionGuard::checkIntersection(enc.guard, *step.negatedCond, false) ==
+                    GuardRelation::Disjoint) {
+                    continue; // `enc.guard => cond_k`, so this step cannot be false
+                }
+                return true; // `enc.guard && !cond_k` is satisfiable (or unknown): genuinely optional
+            }
+            if (step.opaque) return true;
+        }
+        return false; // Every intermediate branch step is implied/tautological -> same-condition override!
     }
 
     static WriteMap unionWriteMaps(const WriteMap& a, const WriteMap& b) {
@@ -2818,43 +2881,154 @@ private:
     }
 
     [[nodiscard]] std::size_t parseCase(std::size_t begin, PathState& state,
-                                        const ConditionGuard& activeGuard, int depth) {
+                                        const ConditionGuard& activeGuard,
+                                        const std::vector<BranchStep>& branchSteps, int depth) {
         std::size_t cursor = begin + 1;
         if (cursor >= tokens_.size() || tokens_[cursor].text != "(") return tokens_.size();
+        const std::size_t selOpen = cursor;
         cursor = afterBalanced(cursor, "(", ")");
         if (cursor >= tokens_.size()) return tokens_.size();
+        const auto selAst = parseConditionAst(selOpen + 1, cursor - 1, &state);
+        const bool isCaseWildcard = (tokens_[begin].text == "casex" || tokens_[begin].text == "casez");
 
         std::vector<WriteMap> branchDefinite;
         std::set<std::string> allBranchBlockingMod;
         bool hasDefault = false;
+        std::size_t nonDefaultArmCount = 0;
+        std::vector<std::shared_ptr<ExprNode>> priorArmConds;
+        bool anyPriorArmUnknown = false;
+
         while (cursor < tokens_.size()) {
             cursor = skipAttributes(cursor);
             if (cursor >= tokens_.size() || tokens_[cursor].text == "endcase") break;
             const auto labelBegin = cursor;
             int nest = 0;
             int ternary = 0;
+            std::vector<std::pair<std::size_t, std::size_t>> labelItems;
+            std::size_t itemStart = cursor;
             while (cursor < tokens_.size()) {
                 const auto& t = tokens_[cursor].text;
                 if (t == "endcase" && nest == 0) break;
                 if (t == "(" || t == "[" || t == "{") ++nest;
                 else if (t == ")" || t == "]" || t == "}") --nest;
                 else if (t == "?" && nest == 0) ++ternary;
-                else if (t == ":" && nest == 0) {
+                else if (t == "," && nest == 0 && ternary == 0) {
+                    if (itemStart < cursor) labelItems.emplace_back(itemStart, cursor);
+                    itemStart = cursor + 1;
+                } else if (t == ":" && nest == 0) {
                     if (ternary > 0) --ternary;
                     else break;
                 }
                 ++cursor;
             }
             if (cursor >= tokens_.size() || tokens_[cursor].text == "endcase") break;
+            if (itemStart < cursor) labelItems.emplace_back(itemStart, cursor);
+
+            bool isDefaultArm = false;
             for (std::size_t k = labelBegin; k < cursor; ++k) {
-                if (tokens_[k].text == "default") hasDefault = true;
+                if (tokens_[k].text == "default") { hasDefault = true; isDefaultArm = true; }
             }
             ++cursor; // skip ':'
             cursor = skipAttributes(cursor);
             if (cursor >= tokens_.size() || tokens_[cursor].text == "endcase") break;
+
+            // Build exact ConditionGuard and BranchStep for this case arm
+            ConditionGuard armGuard = activeGuard;
+            BranchStep step;
+            if (isDefaultArm) {
+                if (nonDefaultArmCount == 0) {
+                    // Single-arm `case (sel) default: ... endcase` is unconditionally tautological!
+                    step.provablyTautology = true;
+                } else if (!anyPriorArmUnknown && !priorArmConds.empty()) {
+                    std::shared_ptr<ExprNode> anyPrior = priorArmConds.front();
+                    for (std::size_t pi = 1; pi < priorArmConds.size(); ++pi) {
+                        anyPrior = makeBinaryNode("||", anyPrior, priorArmConds[pi]);
+                    }
+                    auto notAny = std::make_shared<ExprNode>();
+                    notAny->kind = ExprKind::Unary;
+                    notAny->op = "!";
+                    notAny->width = 1;
+                    notAny->sized = true;
+                    notAny->lhs = anyPrior;
+
+                    ConditionGuard defCond;
+                    defCond.addClause(notAny);
+                    ConditionGuard negDefCond;
+                    negDefCond.addClause(anyPrior);
+
+                    if (ConditionGuard::checkIntersection(activeGuard, defCond, false) == GuardRelation::Disjoint) {
+                        armGuard.contradictory = true;
+                    } else if (ConditionGuard::checkIntersection(activeGuard, negDefCond, false) == GuardRelation::Disjoint) {
+                        step.provablyTautology = true;
+                    }
+                    armGuard.mergeFrom(defCond);
+                    step.negatedCond = std::move(negDefCond);
+                } else {
+                    step.opaque = true;
+                }
+            } else {
+                ++nonDefaultArmCount;
+                std::shared_ptr<ExprNode> armDisj;
+                bool armUnknown = isCaseWildcard || !selAst || exprContainsUnknown(selAst);
+                if (!armUnknown) {
+                    for (const auto& [ib, ie] : labelItems) {
+                        auto lblAst = parseConditionAst(ib, ie, &state);
+                        if (!lblAst || exprContainsUnknown(lblAst)) { armUnknown = true; break; }
+                        auto eq = makeBinaryNode("==", selAst, lblAst);
+                        armDisj = armDisj ? makeBinaryNode("||", armDisj, eq) : eq;
+                    }
+                }
+                if (!armUnknown && armDisj) {
+                    // Arm matches only if NOT matched by any prior arm AND matches this arm
+                    std::shared_ptr<ExprNode> armEffective = armDisj;
+                    if (!anyPriorArmUnknown && !priorArmConds.empty()) {
+                        std::shared_ptr<ExprNode> anyPrior = priorArmConds.front();
+                        for (std::size_t pi = 1; pi < priorArmConds.size(); ++pi) {
+                            anyPrior = makeBinaryNode("||", anyPrior, priorArmConds[pi]);
+                        }
+                        auto notPrior = std::make_shared<ExprNode>();
+                        notPrior->kind = ExprKind::Unary;
+                        notPrior->op = "!";
+                        notPrior->width = 1;
+                        notPrior->sized = true;
+                        notPrior->lhs = anyPrior;
+                        armEffective = makeBinaryNode("&&", notPrior, armDisj);
+                    }
+                    ConditionGuard thisCond;
+                    thisCond.addClause(armEffective);
+                    auto negArm = std::make_shared<ExprNode>();
+                    negArm->kind = ExprKind::Unary;
+                    negArm->op = "!";
+                    negArm->width = 1;
+                    negArm->sized = true;
+                    negArm->lhs = armEffective;
+                    ConditionGuard negCond;
+                    negCond.addClause(negArm);
+
+                    if (ConditionGuard::checkIntersection(activeGuard, thisCond, false) == GuardRelation::Disjoint) {
+                        armGuard.contradictory = true;
+                    } else if (ConditionGuard::checkIntersection(activeGuard, negCond, false) == GuardRelation::Disjoint) {
+                        step.provablyTautology = true;
+                    }
+                    armGuard.mergeFrom(thisCond);
+                    step.negatedCond = std::move(negCond);
+                    priorArmConds.push_back(armDisj);
+                } else {
+                    anyPriorArmUnknown = true;
+                    step.opaque = true;
+                    armGuard.hasUnknown = true;
+                }
+            }
+
             PathState branchState = state;
-            clearWholeWrites(branchState.definite);
-            const auto next = statement(cursor, branchState, activeGuard, depth + 1);
+            auto outerWholes = extractWholeWrites(branchState.definite);
+            if (!outerWholes.empty()) {
+                branchState.enclosingDefaults.push_back({activeGuard, branchSteps.size(), std::move(outerWholes)});
+            }
+            auto armSteps = branchSteps;
+            armSteps.push_back(std::move(step));
+
+            const auto next = statement(cursor, branchState, armGuard, armSteps, depth + 1);
             branchDefinite.push_back(std::move(branchState.definite));
             const auto branchMod = PathState::diffBlockingVersions(state.blockingVersion, branchState.blockingVersion);
             allBranchBlockingMod.insert(branchMod.begin(), branchMod.end());
@@ -2874,7 +3048,8 @@ private:
     }
 
     [[nodiscard]] std::size_t statement(std::size_t begin, PathState& state,
-                                        const ConditionGuard& activeGuard, int depth) {
+                                        const ConditionGuard& activeGuard,
+                                        const std::vector<BranchStep>& branchSteps, int depth) {
         begin = skipAttributes(begin);
         if (begin >= tokens_.size() || depth > 64) return tokens_.size();
         const auto& word = tokens_[begin].text;
@@ -2883,7 +3058,7 @@ private:
             begin + 1 < tokens_.size() &&
             (tokens_[begin + 1].text == "if" || tokens_[begin + 1].text == "case" ||
              tokens_[begin + 1].text == "casex" || tokens_[begin + 1].text == "casez")) {
-            return statement(begin + 1, state, activeGuard, depth + 1);
+            return statement(begin + 1, state, activeGuard, branchSteps, depth + 1);
         }
         if (word == "begin") {
             auto i = begin + 1;
@@ -2891,7 +3066,7 @@ private:
             while (i < tokens_.size()) {
                 i = skipAttributes(i);
                 if (i >= tokens_.size() || tokens_[i].text == "end") break;
-                const auto next = statement(i, state, activeGuard, depth + 1);
+                const auto next = statement(i, state, activeGuard, branchSteps, depth + 1);
                 if (next <= i || next == tokens_.size()) return tokens_.size();
                 i = next;
             }
@@ -2907,15 +3082,43 @@ private:
 
             auto condAst = parseConditionAst(begin + 2, afterCondition - 1, &state);
             const auto [condThen, condElse] = parseIfCondition(begin + 2, afterCondition - 1, &state);
+            const std::string canonCond = canonicalConditionText(begin + 2, afterCondition - 1);
+
             ConditionGuard thenGuard = activeGuard;
             thenGuard.mergeFrom(condThen);
+            if (!thenGuard.contradictory && !condThen.hasUnknown &&
+                ConditionGuard::checkIntersection(activeGuard, condThen, false) == GuardRelation::Disjoint) {
+                thenGuard.contradictory = true;
+            }
+
+            BranchStep thenStep;
+            thenStep.canonicalText = canonCond;
+            if (condElse) {
+                if (ConditionGuard::checkIntersection(activeGuard, *condElse, false) == GuardRelation::Disjoint) {
+                    thenStep.provablyTautology = true;
+                }
+                thenStep.negatedCond = *condElse;
+            } else {
+                thenStep.opaque = true;
+                for (const auto& prevStep : branchSteps) {
+                    if (!prevStep.canonicalText.empty() && prevStep.canonicalText == canonCond) {
+                        thenStep.provablyTautology = true;
+                        break;
+                    }
+                }
+            }
 
             const WriteMap preDefinite = state.definite;
             const std::size_t preGuardedSize = state.guarded.size();
             const PathState preState = state;
             PathState thenState = state;
-            clearWholeWrites(thenState.definite);
-            const auto afterThen = statement(afterCondition, thenState, thenGuard, depth + 1);
+            auto thenOuterWholes = extractWholeWrites(thenState.definite);
+            if (!thenOuterWholes.empty()) {
+                thenState.enclosingDefaults.push_back({activeGuard, branchSteps.size(), std::move(thenOuterWholes)});
+            }
+            auto thenSteps = branchSteps;
+            thenSteps.push_back(thenStep);
+            const auto afterThen = statement(afterCondition, thenState, thenGuard, thenSteps, depth + 1);
             if (afterThen == tokens_.size()) return afterThen;
 
             auto mergeBlockingPhi = [&](const PathState& tState, const PathState& eState,
@@ -2968,10 +3171,31 @@ private:
             const auto afterThenSkip = skipAttributes(afterThen);
             if (afterThenSkip < tokens_.size() && tokens_[afterThenSkip].text == "else") {
                 ConditionGuard elseGuard = activeGuard;
-                if (condElse) elseGuard.mergeFrom(*condElse);
+                if (condElse) {
+                    elseGuard.mergeFrom(*condElse);
+                    if (!elseGuard.contradictory &&
+                        ConditionGuard::checkIntersection(activeGuard, *condElse, false) == GuardRelation::Disjoint) {
+                        elseGuard.contradictory = true;
+                    }
+                }
+                BranchStep elseStep;
+                if (!condThen.hasUnknown) {
+                    if (ConditionGuard::checkIntersection(activeGuard, condThen, false) == GuardRelation::Disjoint) {
+                        elseStep.provablyTautology = true;
+                    }
+                    elseStep.negatedCond = condThen;
+                } else {
+                    elseStep.opaque = true;
+                }
+
                 PathState elseState = preState;
-                clearWholeWrites(elseState.definite);
-                const auto afterElse = statement(afterThenSkip + 1, elseState, elseGuard, depth + 1);
+                auto elseOuterWholes = extractWholeWrites(elseState.definite);
+                if (!elseOuterWholes.empty()) {
+                    elseState.enclosingDefaults.push_back({activeGuard, branchSteps.size(), std::move(elseOuterWholes)});
+                }
+                auto elseSteps = branchSteps;
+                elseSteps.push_back(std::move(elseStep));
+                const auto afterElse = statement(afterThenSkip + 1, elseState, elseGuard, elseSteps, depth + 1);
                 if (afterElse == tokens_.size()) return afterElse;
 
                 const WriteMap branchCommon = intersectWriteMaps(thenState.definite, elseState.definite);
@@ -3013,7 +3237,7 @@ private:
             return afterThen;
         }
         if (word == "case" || word == "casex" || word == "casez") {
-            return parseCase(begin, state, activeGuard, depth + 1);
+            return parseCase(begin, state, activeGuard, branchSteps, depth + 1);
         }
         if (word == "for" || word == "while" || word == "repeat") {
             if (begin + 1 >= tokens_.size()) return tokens_.size();
@@ -3030,7 +3254,7 @@ private:
                 }
             }
             loopState.invalidateBlockingOpaque(headerMod);
-            const auto afterBody = statement(afterHeader, loopState, activeGuard, depth + 1);
+            const auto afterBody = statement(afterHeader, loopState, activeGuard, branchSteps, depth + 1);
             std::set<std::string> newlyMod = headerMod;
             const auto bodyMod = PathState::diffBlockingVersions(state.blockingVersion, loopState.blockingVersion);
             newlyMod.insert(bodyMod.begin(), bodyMod.end());
@@ -3039,19 +3263,19 @@ private:
         }
         if (word == "forever") {
             PathState loopState = state;
-            return statement(begin + 1, loopState, activeGuard, depth + 1);
+            return statement(begin + 1, loopState, activeGuard, branchSteps, depth + 1);
         }
         if (word == "@" && begin + 1 < tokens_.size()) {
             std::size_t next = begin + 1;
             if (tokens_[next].text == "(") next = afterBalanced(next, "(", ")");
             else ++next;
-            return statement(next, state, activeGuard, depth + 1);
+            return statement(next, state, activeGuard, branchSteps, depth + 1);
         }
         if (word == "#" && begin + 1 < tokens_.size()) {
             std::size_t next = begin + 1;
             if (tokens_[next].text == "(") next = afterBalanced(next, "(", ")");
             else ++next;
-            return statement(next, state, activeGuard, depth + 1);
+            return statement(next, state, activeGuard, branchSteps, depth + 1);
         }
         if (word == "fork") return tokens_.size();
 
@@ -3084,6 +3308,15 @@ private:
                             writtenSignals.insert(t.signal);
                             if (targetOverlapsWriteMap(t, state.definite, emptyGuard, activeGuard, true)) {
                                 anyOverlap = true;
+                            }
+                            if (!anyOverlap && !activeGuard.contradictory) {
+                                for (const auto& enc : state.enclosingDefaults) {
+                                    if (!isStrictlyOptionalOverride(enc, branchSteps) &&
+                                        targetOverlapsWriteMap(t, enc.writes, enc.guard, activeGuard, false)) {
+                                        anyOverlap = true;
+                                        break;
+                                    }
+                                }
                             }
                             if (!anyOverlap && !activeGuard.contradictory) {
                                 for (const auto& gw : state.guarded) {

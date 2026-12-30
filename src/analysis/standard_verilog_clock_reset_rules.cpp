@@ -1189,9 +1189,511 @@ void checkResetConditionEdgePolarity(
     }
 }
 
+namespace {
+
+bool isSvKeywordNotIdent(std::string_view w) {
+    static const std::set<std::string_view> kws{
+        "module", "endmodule", "macromodule", "package", "endpackage",
+        "function", "endfunction", "task", "endtask", "class", "endclass",
+        "interface", "endinterface", "program", "endprogram", "struct", "union",
+        "enum", "typedef", "packed", "signed", "unsigned", "input", "output",
+        "inout", "ref", "wire", "reg", "logic", "bit", "byte", "shortint",
+        "int", "longint", "integer", "real", "shortreal", "realtime", "time",
+        "string", "void", "chandle", "event", "tri", "tri0", "tri1", "wand",
+        "wor", "uwire", "supply0", "supply1", "parameter", "localparam", "var",
+        "const", "static", "automatic", "genvar", "import", "export", "begin",
+        "end", "if", "else", "case", "casex", "casez", "endcase", "default",
+        "for", "while", "repeat", "forever", "do", "always", "always_ff",
+        "always_comb", "always_latch", "initial", "final", "assign", "generate",
+        "endgenerate", "posedge", "negedge", "edge", "or", "and", "not", "return",
+        "type"
+    };
+    return kws.contains(w);
+}
+
+bool isSvDataTypeDeclKeyword(std::string_view w) {
+    static const std::set<std::string_view> kws{
+        "wire", "reg", "logic", "bit", "byte", "shortint", "int", "longint",
+        "integer", "real", "shortreal", "realtime", "time", "string", "tri",
+        "tri0", "tri1", "wand", "wor", "uwire", "supply0", "supply1", "var"
+    };
+    return kws.contains(w);
+}
+
+std::size_t findMatchingDelimiterToken(const std::vector<parser::HdlToken>& tokens,
+                                       std::size_t openPos, std::size_t limit,
+                                       std::string_view openTok, std::string_view closeTok) {
+    if (openPos >= limit || tokens[openPos].text != openTok) return limit;
+    int depth = 0;
+    for (std::size_t k = openPos; k < limit; ++k) {
+        if (tokens[k].text == openTok) ++depth;
+        else if (tokens[k].text == closeTok && --depth == 0) return k;
+    }
+    return limit;
+}
+
+void collectEnumEnumerators(const std::vector<parser::HdlToken>& tokens,
+                            std::size_t openBrace, std::size_t closeBrace,
+                            std::map<std::string, SvSymbolKind>& out) {
+    int paren = 0, brack = 0;
+    bool expectName = true;
+    for (std::size_t e = openBrace + 1; e < closeBrace; ++e) {
+        const auto& et = tokens[e].text;
+        if (et == "(") { ++paren; continue; }
+        if (et == ")" && paren > 0) { --paren; continue; }
+        if (et == "[") { ++brack; continue; }
+        if (et == "]" && brack > 0) { --brack; continue; }
+        if (paren == 0 && brack == 0 && et == ",") { expectName = true; continue; }
+        if (paren == 0 && brack == 0 && et == "=") { expectName = false; continue; }
+        if (expectName && paren == 0 && brack == 0 &&
+            tokens[e].kind == parser::HdlTokenKind::Identifier && !isSvKeywordNotIdent(et)) {
+            out[et] = SvSymbolKind::Constant;
+            expectName = false;
+        }
+    }
+}
+
+void collectDeclaratorsInStatement(const std::vector<parser::HdlToken>& tokens,
+                                   std::size_t begin, std::size_t semi,
+                                   SvSymbolKind kind,
+                                   std::map<std::string, SvSymbolKind>& out) {
+    // Parse comma-separated declarators `name [dim] [= init], name2 [= init]`
+    // Skip leading type/qualifiers/packed-dimensions until the declarator identifier before `=`, `,`, `[`, or `;`.
+    int p = 0, b = 0, br = 0;
+    std::size_t segStart = begin;
+    auto processSeg = [&](std::size_t sBegin, std::size_t sEnd) {
+        if (sBegin >= sEnd) return;
+        // Find top-level `=` (initializer)
+        std::size_t eqPos = sEnd;
+        int dp = 0, db = 0, dbr = 0;
+        for (std::size_t k = sBegin; k < sEnd; ++k) {
+            const auto& t = tokens[k].text;
+            if (t == "(") ++dp;
+            else if (t == ")" && dp > 0) --dp;
+            else if (t == "[") ++db;
+            else if (t == "]" && db > 0) --db;
+            else if (t == "{") ++dbr;
+            else if (t == "}" && dbr > 0) --dbr;
+            else if (dp == 0 && db == 0 && dbr == 0 && t == "=") { eqPos = k; break; }
+        }
+        // The declarator identifier is the last identifier at depth 0 before `eqPos` (skipping unpacked `[...]`)
+        std::size_t scanEnd = eqPos;
+        while (scanEnd > sBegin && tokens[scanEnd - 1].text == "]") {
+            int d = 0;
+            std::size_t k = scanEnd;
+            while (k > sBegin) {
+                --k;
+                if (tokens[k].text == "]") ++d;
+                else if (tokens[k].text == "[" && --d == 0) { scanEnd = k; break; }
+            }
+            if (d != 0) break;
+        }
+        if (scanEnd > sBegin && tokens[scanEnd - 1].kind == parser::HdlTokenKind::Identifier &&
+            !isSvKeywordNotIdent(tokens[scanEnd - 1].text)) {
+            out[tokens[scanEnd - 1].text] = kind;
+        }
+    };
+    for (std::size_t k = begin; k <= semi; ++k) {
+        if (k < semi) {
+            const auto& t = tokens[k].text;
+            if (t == "(") { ++p; continue; }
+            if (t == ")" && p > 0) { --p; continue; }
+            if (t == "[") { ++b; continue; }
+            if (t == "]" && b > 0) { --b; continue; }
+            if (t == "{") { ++br; continue; }
+            if (t == "}" && br > 0) { --br; continue; }
+            if (!(p == 0 && b == 0 && br == 0 && t == ",")) continue;
+        }
+        processSeg(segStart, k);
+        segStart = k + 1;
+    }
+}
+
+void scanSvDeclarativeRegion(const std::vector<parser::HdlToken>& tokens,
+                             std::size_t begin, std::size_t end,
+                             std::map<std::string, SvSymbolKind>& symbols,
+                             std::vector<std::string>* wildcardImports = nullptr,
+                             std::map<std::string, std::string>* explicitImports = nullptr,
+                             bool skipModuleAndPackageBlocks = false) {
+    for (std::size_t k = begin; k < end; ++k) {
+        const auto& w = tokens[k].text;
+        if (skipModuleAndPackageBlocks &&
+            (w == "module" || w == "macromodule" || w == "package" || w == "interface")) {
+            const std::string endKw = (w == "package") ? "endpackage"
+                                    : (w == "interface") ? "endinterface" : "endmodule";
+            while (k < end && tokens[k].text != endKw) ++k;
+            continue;
+        }
+        if (w == "function" || w == "task" || w == "class" || w == "property" || w == "sequence") {
+            // Record function/task name as NonConstant before skipping its body
+            if ((w == "function" || w == "task") && k + 1 < end) {
+                std::size_t fcur = k + 1;
+                while (fcur < end && tokens[fcur].text != "(" && tokens[fcur].text != ";") ++fcur;
+                if (fcur > k + 1 && tokens[fcur - 1].kind == parser::HdlTokenKind::Identifier &&
+                    !isSvKeywordNotIdent(tokens[fcur - 1].text)) {
+                    symbols[tokens[fcur - 1].text] = SvSymbolKind::NonConstant;
+                }
+            }
+            const std::string endKw = (w == "function") ? "endfunction"
+                                    : (w == "task") ? "endtask"
+                                    : (w == "class") ? "endclass"
+                                    : (w == "property") ? "endproperty" : "endsequence";
+            while (k < end && tokens[k].text != endKw) ++k;
+            continue;
+        }
+        if (w == "import") {
+            std::size_t cur = k + 1;
+            while (cur < end && tokens[cur].text != ";") {
+                if (cur + 2 < end && tokens[cur].kind == parser::HdlTokenKind::Identifier &&
+                    tokens[cur + 1].text == "::") {
+                    const std::string pkg = tokens[cur].text;
+                    const std::string item = tokens[cur + 2].text;
+                    if (item == "*") {
+                        if (wildcardImports) wildcardImports->push_back(pkg);
+                    } else if (tokens[cur + 2].kind == parser::HdlTokenKind::Identifier) {
+                        if (explicitImports) (*explicitImports)[item] = pkg;
+                    }
+                    cur += 3;
+                    continue;
+                }
+                ++cur;
+            }
+            k = cur;
+            continue;
+        }
+        if (w == "typedef") {
+            std::size_t cur = k + 1;
+            if (cur < end && tokens[cur].text == "enum") {
+                while (cur < end && tokens[cur].text != "{" && tokens[cur].text != ";") ++cur;
+                if (cur < end && tokens[cur].text == "{") {
+                    const auto closeB = findMatchingDelimiterToken(tokens, cur, end, "{", "}");
+                    if (closeB < end) {
+                        collectEnumEnumerators(tokens, cur, closeB, symbols);
+                        cur = closeB + 1;
+                    }
+                }
+            }
+            while (cur < end && tokens[cur].text != ";") {
+                if (tokens[cur].text == "{") {
+                    const auto cb = findMatchingDelimiterToken(tokens, cur, end, "{", "}");
+                    cur = (cb < end) ? cb + 1 : end;
+                } else {
+                    ++cur;
+                }
+            }
+            k = cur;
+            continue;
+        }
+        if (w == "enum") {
+            std::size_t cur = k + 1;
+            while (cur < end && tokens[cur].text != "{" && tokens[cur].text != ";") ++cur;
+            if (cur < end && tokens[cur].text == "{") {
+                const auto closeB = findMatchingDelimiterToken(tokens, cur, end, "{", "}");
+                if (closeB < end) {
+                    collectEnumEnumerators(tokens, cur, closeB, symbols);
+                    std::size_t semi = closeB + 1;
+                    while (semi < end && tokens[semi].text != ";") ++semi;
+                    if (closeB + 1 < semi) {
+                        collectDeclaratorsInStatement(tokens, closeB + 1, semi, SvSymbolKind::NonConstant, symbols);
+                    }
+                    k = semi;
+                    continue;
+                }
+            }
+        }
+        if (w == "parameter" || w == "localparam") {
+            std::size_t semi = k + 1;
+            int p = 0, b = 0, br = 0;
+            while (semi < end) {
+                const auto& t = tokens[semi].text;
+                if (t == "(") ++p;
+                else if (t == ")" && p > 0) --p;
+                else if (t == "[") ++b;
+                else if (t == "]" && b > 0) --b;
+                else if (t == "{") ++br;
+                else if (t == "}" && br > 0) --br;
+                else if (p == 0 && b == 0 && br == 0 && t == ";") break;
+                ++semi;
+            }
+            // Skip `parameter type T = ...` (type param, not a value constant)
+            if (k + 1 < semi && tokens[k + 1].text != "type") {
+                collectDeclaratorsInStatement(tokens, k + 1, semi, SvSymbolKind::Constant, symbols);
+            }
+            k = semi;
+            continue;
+        }
+        if (w == "input" || w == "output" || w == "inout" || w == "const" ||
+            w == "static" || w == "automatic" || isSvDataTypeDeclKeyword(w)) {
+            if ((w == "static" || w == "automatic") && k + 1 < end &&
+                (tokens[k + 1].text == "function" || tokens[k + 1].text == "task")) {
+                continue;
+            }
+            std::size_t semi = k + 1;
+            int p = 0, b = 0, br = 0;
+            while (semi < end) {
+                const auto& t = tokens[semi].text;
+                if (t == "(") ++p;
+                else if (t == ")" && p > 0) --p;
+                else if (t == "[") ++b;
+                else if (t == "]" && b > 0) --b;
+                else if (t == "{") ++br;
+                else if (t == "}" && br > 0) --br;
+                else if (p == 0 && b == 0 && br == 0 && t == ";") break;
+                ++semi;
+            }
+            if (semi < end) {
+                // `const` variable in SV is still a variable unless parameter/localparam; treat as NonConstant
+                // unless explicitly `parameter`/`localparam` handled above.
+                collectDeclaratorsInStatement(tokens, k + 1, semi, SvSymbolKind::NonConstant, symbols);
+                k = semi;
+            }
+            continue;
+        }
+        // Custom-typed variable declaration inside a package or module: `my_type_t var_a, var_b;` or `pkg::t_e var_a;`
+        if (tokens[k].kind == parser::HdlTokenKind::Identifier && !isSvKeywordNotIdent(w)) {
+            const bool atStmtBoundary = (k == begin) ||
+                tokens[k - 1].text == ";" || tokens[k - 1].text == "begin" ||
+                tokens[k - 1].text == "end" || tokens[k - 1].text == "endmodule" ||
+                tokens[k - 1].text == "endpackage" ||
+                (k >= 2 && tokens[k - 2].text == "package");
+            if (atStmtBoundary) {
+                std::size_t typeEnd = k + 1;
+                if (typeEnd + 1 < end && tokens[typeEnd].text == "::" &&
+                    tokens[typeEnd + 1].kind == parser::HdlTokenKind::Identifier) {
+                    typeEnd += 2;
+                }
+                while (typeEnd < end && tokens[typeEnd].text == "[") {
+                    const auto cb = findMatchingDelimiterToken(tokens, typeEnd, end, "[", "]");
+                    typeEnd = (cb < end) ? cb + 1 : end;
+                }
+                if (typeEnd < end && tokens[typeEnd].kind == parser::HdlTokenKind::Identifier &&
+                    !isSvKeywordNotIdent(tokens[typeEnd].text)) {
+                    // Distinguish `<type_t> var_name;` from module instantiation `mod_name inst_name (...);`
+                    std::size_t afterVar = typeEnd + 1;
+                    while (afterVar < end && tokens[afterVar].text == "[") {
+                        const auto cb = findMatchingDelimiterToken(tokens, afterVar, end, "[", "]");
+                        afterVar = (cb < end) ? cb + 1 : end;
+                    }
+                    if (afterVar < end && (tokens[afterVar].text == ";" || tokens[afterVar].text == "," ||
+                                           tokens[afterVar].text == "=")) {
+                        std::size_t semi = afterVar;
+                        int p = 0, b = 0, br = 0;
+                        while (semi < end) {
+                            const auto& t = tokens[semi].text;
+                            if (t == "(") ++p;
+                            else if (t == ")" && p > 0) --p;
+                            else if (t == "[") ++b;
+                            else if (t == "]" && b > 0) --b;
+                            else if (t == "{") ++br;
+                            else if (t == "}" && br > 0) --br;
+                            else if (p == 0 && b == 0 && br == 0 && t == ";") break;
+                            ++semi;
+                        }
+                        if (semi < end) {
+                            collectDeclaratorsInStatement(tokens, typeEnd, semi, SvSymbolKind::NonConstant, symbols);
+                            k = semi;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ScopedSvDecls {
+    std::size_t begin{0};
+    std::size_t end{0};
+    std::map<std::string, SvSymbolKind> symbols;
+    std::vector<std::string> wildcardImports;
+    std::map<std::string, std::string> explicitImports;
+};
+
+struct ModuleResetSymbolContext {
+    std::size_t begin{0};
+    std::size_t end{0};
+    // Sorted outer-to-inner block scopes within this module (index 0 is the module itself)
+    std::vector<ScopedSvDecls> scopes;
+};
+
+ModuleResetSymbolContext buildModuleResetSymbolContext(
+    const std::vector<parser::HdlToken>& tokens, std::size_t m, std::size_t mEnd) {
+    ModuleResetSymbolContext ctx;
+    ctx.begin = m;
+    ctx.end = mEnd;
+
+    ScopedSvDecls modScope;
+    modScope.begin = m;
+    modScope.end = mEnd;
+
+    // 1. Parse module header: `module name [import ...;]* [#(params)] [(ports)];`
+    std::size_t cur = m + 1;
+    if (cur < mEnd && (tokens[cur].text == "automatic" || tokens[cur].text == "static")) ++cur;
+    if (cur < mEnd && tokens[cur].kind == parser::HdlTokenKind::Identifier) ++cur;
+    while (cur < mEnd && tokens[cur].text == "import") {
+        ++cur;
+        while (cur < mEnd && tokens[cur].text != ";") {
+            if (cur + 2 < mEnd && tokens[cur].kind == parser::HdlTokenKind::Identifier &&
+                tokens[cur + 1].text == "::") {
+                const std::string pkg = tokens[cur].text;
+                const std::string item = tokens[cur + 2].text;
+                if (item == "*") modScope.wildcardImports.push_back(pkg);
+                else if (tokens[cur + 2].kind == parser::HdlTokenKind::Identifier)
+                    modScope.explicitImports[item] = pkg;
+                cur += 3;
+                continue;
+            }
+            ++cur;
+        }
+        if (cur < mEnd && tokens[cur].text == ";") ++cur;
+    }
+    if (cur + 1 < mEnd && tokens[cur].text == "#" && tokens[cur + 1].text == "(") {
+        const auto closeP = findMatchingDelimiterToken(tokens, cur + 1, mEnd, "(", ")");
+        if (closeP < mEnd) {
+            // Collect ANSI parameter names inside `#(...)` (skipping `parameter type T`)
+            int p = 0, b = 0, br = 0;
+            std::size_t seg = cur + 2;
+            bool isTypeParam = false;
+            for (std::size_t k = cur + 2; k <= closeP; ++k) {
+                if (k < closeP) {
+                    const auto& t = tokens[k].text;
+                    if (t == "(") { ++p; continue; }
+                    if (t == ")" && p > 0) { --p; continue; }
+                    if (t == "[") { ++b; continue; }
+                    if (t == "]" && b > 0) { --b; continue; }
+                    if (t == "{") { ++br; continue; }
+                    if (t == "}" && br > 0) { --br; continue; }
+                    if (!(p == 0 && b == 0 && br == 0 && t == ",")) continue;
+                }
+                if (seg < k) {
+                    for (std::size_t q = seg; q < k; ++q) {
+                        if (tokens[q].text == "parameter" || tokens[q].text == "localparam") {
+                            isTypeParam = (q + 1 < k && tokens[q + 1].text == "type");
+                            break;
+                        }
+                    }
+                    if (!isTypeParam) {
+                        collectDeclaratorsInStatement(tokens, seg, k, SvSymbolKind::Constant, modScope.symbols);
+                    }
+                }
+                seg = k + 1;
+            }
+            cur = closeP + 1;
+        }
+    }
+    if (cur < mEnd && tokens[cur].text == "(") {
+        const auto closeP = findMatchingDelimiterToken(tokens, cur, mEnd, "(", ")");
+        if (closeP < mEnd) {
+            // Collect ALL port names as NonConstant (shadows any imported package constant!)
+            int p = 0, b = 0, br = 0;
+            std::size_t seg = cur + 1;
+            for (std::size_t k = cur + 1; k <= closeP; ++k) {
+                if (k < closeP) {
+                    const auto& t = tokens[k].text;
+                    if (t == "(") { ++p; continue; }
+                    if (t == ")" && p > 0) { --p; continue; }
+                    if (t == "[") { ++b; continue; }
+                    if (t == "]" && b > 0) { --b; continue; }
+                    if (t == "{") { ++br; continue; }
+                    if (t == "}" && br > 0) { --br; continue; }
+                    if (!(p == 0 && b == 0 && br == 0 && t == ",")) continue;
+                }
+                if (seg < k) {
+                    collectDeclaratorsInStatement(tokens, seg, k, SvSymbolKind::NonConstant, modScope.symbols);
+                }
+                seg = k + 1;
+            }
+            cur = closeP + 1;
+        }
+    }
+    if (cur < mEnd && tokens[cur].text == ";") ++cur;
+
+    // 2. Scan module body at top level, isolating nested `begin ... end` block declarations
+    // into their own ScopedSvDecls so block-local enums/params/vars don't leak to sibling blocks
+    // while still shadowing outer declarations inside their own block!
+    std::vector<ScopedSvDecls> nestedScopes;
+    std::vector<std::size_t> beginStack;
+    std::vector<std::pair<std::size_t, std::size_t>> topBlocks;
+    for (std::size_t k = cur; k < mEnd; ++k) {
+        const auto& w = tokens[k].text;
+        if (w == "function" || w == "task" || w == "class" || w == "property" || w == "sequence") {
+            const std::string endKw = (w == "function") ? "endfunction"
+                                    : (w == "task") ? "endtask"
+                                    : (w == "class") ? "endclass"
+                                    : (w == "property") ? "endproperty" : "endsequence";
+            while (k < mEnd && tokens[k].text != endKw) ++k;
+            continue;
+        }
+        if (w == "begin") {
+            beginStack.push_back(k);
+        } else if (w == "end" && !beginStack.empty()) {
+            const auto bStart = beginStack.back();
+            beginStack.pop_back();
+            ScopedSvDecls blk;
+            blk.begin = bStart;
+            blk.end = k;
+            // Scan only direct declarations inside `[bStart+1, k)` (skipping deeper nested begin..end)
+            std::size_t inner = bStart + 1;
+            if (inner + 1 < k && tokens[inner].text == ":") inner += 2;
+            scanSvDeclarativeRegion(tokens, inner, k, blk.symbols, &blk.wildcardImports, &blk.explicitImports, false);
+            if (!blk.symbols.empty() || !blk.wildcardImports.empty() || !blk.explicitImports.empty()) {
+                nestedScopes.push_back(std::move(blk));
+            }
+            if (beginStack.empty()) {
+                topBlocks.emplace_back(bStart, k);
+            }
+        }
+    }
+
+    // Scan module-level declarations excluding top-level `begin ... end` bodies (which belong to nestedScopes)
+    std::size_t segStart = cur;
+    for (const auto& [bStart, bEnd] : topBlocks) {
+        if (segStart < bStart) {
+            scanSvDeclarativeRegion(tokens, segStart, bStart, modScope.symbols,
+                                    &modScope.wildcardImports, &modScope.explicitImports, false);
+        }
+        segStart = bEnd + 1;
+    }
+    if (segStart < mEnd) {
+        scanSvDeclarativeRegion(tokens, segStart, mEnd, modScope.symbols,
+                                &modScope.wildcardImports, &modScope.explicitImports, false);
+    }
+
+    ctx.scopes.push_back(std::move(modScope));
+    // Sort nested scopes from outer to inner (larger span first)
+    std::sort(nestedScopes.begin(), nestedScopes.end(), [](const auto& a, const auto& b) {
+        return (a.end - a.begin) > (b.end - b.begin);
+    });
+    for (auto& ns : nestedScopes) ctx.scopes.push_back(std::move(ns));
+    return ctx;
+}
+
+} // namespace
+
+void collectSvPackageSymbols(const std::vector<parser::HdlToken>& tokens,
+                             SvPackageSymbolIndex& index) {
+    for (std::size_t k = 0; k + 2 < tokens.size(); ++k) {
+        if (tokens[k].text != "package") continue;
+        std::size_t nameIdx = k + 1;
+        if (nameIdx < tokens.size() &&
+            (tokens[nameIdx].text == "automatic" || tokens[nameIdx].text == "static")) {
+            ++nameIdx;
+        }
+        if (nameIdx >= tokens.size() || tokens[nameIdx].kind != parser::HdlTokenKind::Identifier) continue;
+        const std::string pkgName = tokens[nameIdx].text;
+        std::size_t pBegin = nameIdx + 1;
+        if (pBegin < tokens.size() && tokens[pBegin].text == ";") ++pBegin;
+        std::size_t pEnd = pBegin;
+        while (pEnd < tokens.size() && tokens[pEnd].text != "endpackage") ++pEnd;
+        scanSvDeclarativeRegion(tokens, pBegin, pEnd, index.packages[pkgName].members, nullptr, nullptr, false);
+        k = pEnd;
+    }
+}
+
 void checkFlipFlopAsyncResetCoverage(
     AnalysisResult& result, const core::SourceFile& source,
-    const std::vector<parser::HdlToken>& tokens) {
+    const std::vector<parser::HdlToken>& tokens,
+    const SvPackageSymbolIndex* projectPackages) {
     const auto constantBit = [](const parser::HdlToken& token) -> std::optional<bool> {
         if (token.kind != parser::HdlTokenKind::Number) return std::nullopt;
         auto text = lower(token.text);
@@ -1470,49 +1972,27 @@ void checkFlipFlopAsyncResetCoverage(
         return found;
     };
 
-    // Collect file-level / package-level SystemVerilog enum enumerators & package parameters
-    // so reset assignments referencing imported enum constants (e.g. `pkg::Idle` or `CmIdle`) are recognized.
-    std::set<std::string> fileEnumConstants;
-    for (std::size_t k = 0; k + 3 < tokens.size(); ++k) {
-        if (tokens[k].text != "enum") continue;
-        std::size_t cur = k + 1;
-        while (cur < tokens.size() && tokens[cur].text != "{" && tokens[cur].text != ";") ++cur;
-        if (cur >= tokens.size() || tokens[cur].text != "{") continue;
-        int braceD = 1;
-        std::size_t closeBrace = cur + 1;
-        while (closeBrace < tokens.size() && braceD > 0) {
-            if (tokens[closeBrace].text == "{") ++braceD;
-            else if (tokens[closeBrace].text == "}") --braceD;
-            if (braceD > 0) ++closeBrace;
-        }
-        if (braceD != 0) continue;
-        int paren = 0, brack = 0;
-        bool expectName = true;
-        for (std::size_t e = cur + 1; e < closeBrace; ++e) {
-            const auto& et = tokens[e].text;
-            if (et == "(") { ++paren; continue; }
-            if (et == ")" && paren > 0) { --paren; continue; }
-            if (et == "[") { ++brack; continue; }
-            if (et == "]" && brack > 0) { --brack; continue; }
-            if (paren == 0 && brack == 0 && et == ",") { expectName = true; continue; }
-            if (paren == 0 && brack == 0 && et == "=") { expectName = false; continue; }
-            if (expectName && paren == 0 && brack == 0 &&
-                tokens[e].kind == parser::HdlTokenKind::Identifier) {
-                fileEnumConstants.insert(et);
-                expectName = false;
-            }
-        }
-        k = closeBrace;
-    }
+    // Build scoped package symbol index (project packages + same-file packages) and same-file $unit scope.
+    SvPackageSymbolIndex localAndProjectPackages;
+    if (projectPackages) localAndProjectPackages = *projectPackages;
+    collectSvPackageSymbols(tokens, localAndProjectPackages);
+
+    ScopedSvDecls unitScope;
+    unitScope.begin = 0;
+    unitScope.end = tokens.size();
+    scanSvDeclarativeRegion(tokens, 0, tokens.size(), unitScope.symbols,
+                            &unitScope.wildcardImports, &unitScope.explicitImports, true);
 
     // Precompute module boundaries, lexical-scoped parameter/localparam symbols, and packed/unpacked
     // register dimensions once per module (O(N)) for sound symbolic bounded-loop reset coverage.
     std::vector<detail::ResetModuleScopeInfo> moduleParams;
+    std::vector<ModuleResetSymbolContext> moduleSymbolContexts;
     for (std::size_t m = 0; m < tokens.size(); ++m) {
-        if (tokens[m].text != "module") continue;
+        if (tokens[m].text != "module" && tokens[m].text != "macromodule") continue;
         std::size_t mEnd = m + 1;
         while (mEnd < tokens.size() && tokens[mEnd].text != "endmodule") ++mEnd;
         moduleParams.push_back(detail::buildResetModuleScopeInfo(tokens, m, mEnd));
+        moduleSymbolContexts.push_back(buildModuleResetSymbolContext(tokens, m, mEnd));
         m = mEnd;
     }
     static const detail::ResetModuleScopeInfo emptyModuleParams{};
@@ -1525,8 +2005,67 @@ void checkFlipFlopAsyncResetCoverage(
         }
         return emptyModuleParams;
     };
-    const auto paramsForToken = [&](std::size_t pos) -> const std::set<std::string>& {
-        return moduleInfoForToken(pos).parameterNames;
+    static const ModuleResetSymbolContext emptyModuleSymCtx{};
+    const auto moduleSymCtxForToken = [&](std::size_t pos) -> const ModuleResetSymbolContext& {
+        auto it = std::upper_bound(moduleSymbolContexts.begin(), moduleSymbolContexts.end(), pos,
+            [](std::size_t p, const ModuleResetSymbolContext& entry) { return p < entry.begin; });
+        if (it != moduleSymbolContexts.begin()) {
+            --it;
+            if (pos >= it->begin && pos <= it->end) return *it;
+        }
+        return emptyModuleSymCtx;
+    };
+
+    const auto lookupPackageSymbol = [&](const std::string& pkg, const std::string& member)
+        -> std::optional<SvSymbolKind> {
+        const auto pit = localAndProjectPackages.packages.find(pkg);
+        if (pit == localAndProjectPackages.packages.end()) return std::nullopt;
+        const auto mit = pit->second.members.find(member);
+        if (mit == pit->second.members.end()) return std::nullopt;
+        return mit->second;
+    };
+
+    const auto isScopedConstantAt = [&](std::size_t pos, const std::string& name) -> bool {
+        const auto& mctx = moduleSymCtxForToken(pos);
+        // 1. Check enclosing scopes within this module from INNERMOST to OUTERMOST (shadowing!)
+        std::vector<const ScopedSvDecls*> activeScopes;
+        for (const auto& sc : mctx.scopes) {
+            if (pos >= sc.begin && pos <= sc.end) activeScopes.push_back(&sc);
+        }
+        for (auto it = activeScopes.rbegin(); it != activeScopes.rend(); ++it) {
+            const auto& sc = **it;
+            if (const auto sit = sc.symbols.find(name); sit != sc.symbols.end()) {
+                return sit->second == SvSymbolKind::Constant;
+            }
+            if (const auto eit = sc.explicitImports.find(name); eit != sc.explicitImports.end()) {
+                const auto kind = lookupPackageSymbol(eit->second, name);
+                return kind.has_value() && *kind == SvSymbolKind::Constant;
+            }
+            bool foundConst = false, foundNonConst = false;
+            for (const auto& pkg : sc.wildcardImports) {
+                if (const auto kind = lookupPackageSymbol(pkg, name)) {
+                    if (*kind == SvSymbolKind::Constant) foundConst = true;
+                    else foundNonConst = true;
+                }
+            }
+            if (foundConst || foundNonConst) return foundConst && !foundNonConst;
+        }
+        // 2. Fallback to same-file $unit declarations and $unit imports (never unrelated modules!)
+        if (const auto sit = unitScope.symbols.find(name); sit != unitScope.symbols.end()) {
+            return sit->second == SvSymbolKind::Constant;
+        }
+        if (const auto eit = unitScope.explicitImports.find(name); eit != unitScope.explicitImports.end()) {
+            const auto kind = lookupPackageSymbol(eit->second, name);
+            return kind.has_value() && *kind == SvSymbolKind::Constant;
+        }
+        bool foundConst = false, foundNonConst = false;
+        for (const auto& pkg : unitScope.wildcardImports) {
+            if (const auto kind = lookupPackageSymbol(pkg, name)) {
+                if (*kind == SvSymbolKind::Constant) foundConst = true;
+                else foundNonConst = true;
+            }
+        }
+        return foundConst && !foundNonConst;
     };
 
     for (std::size_t index = 0; index + 3 < tokens.size(); ++index) {
@@ -1546,7 +2085,6 @@ void checkFlipFlopAsyncResetCoverage(
         const auto bodyEnd = statementEnd(tokens, bodyStart);
         if (bodyEnd <= bodyStart || bodyEnd > tokens.size()) continue;
 
-        const auto& parameterNames = paramsForToken(index);
         const auto checkNativeCoverage = [&](std::size_t bodyStart, std::size_t bodyEnd,
                                               bool singleEdge) {
             auto processTargets = targets(bodyStart, bodyEnd);
@@ -1560,21 +2098,28 @@ void checkFlipFlopAsyncResetCoverage(
                 auto rhsEnd = op + 1;
                 while (rhsEnd < bodyEnd && tokens[rhsEnd].text != ";") ++rhsEnd;
                 if (rhsEnd == bodyEnd) continue;
-                bool hasIdentifier = false, hasParameter = false, supported = true;
+                bool hasIdentifier = false, hasNonConstantIdent = false, supported = true;
                 for (auto rhs = op + 1; rhs < rhsEnd; ++rhs) {
                     const auto& token = tokens[rhs];
                     if (token.kind == parser::HdlTokenKind::Identifier) {
-                        // Treat package-qualified constant `pkg::CONST` as a constant parameter/enum reference
+                        // Package-qualified `pkg::member`: verify pkg::member is a resolved Constant!
                         if (rhs + 2 < rhsEnd && tokens[rhs + 1].text == "::" &&
                             tokens[rhs + 2].kind == parser::HdlTokenKind::Identifier) {
                             hasIdentifier = true;
-                            hasParameter = true;
+                            const auto kind = lookupPackageSymbol(token.text, tokens[rhs + 2].text);
+                            if (!kind.has_value() || *kind != SvSymbolKind::Constant) {
+                                hasNonConstantIdent = true;
+                            }
+                            if (rhs + 3 < rhsEnd && tokens[rhs + 3].text == "(") supported = false;
                             rhs += 2;
                             continue;
                         }
+                        // Ignore struct/member field names after `.` (the base object already decides constness)
+                        if (rhs > op + 1 && tokens[rhs - 1].text == ".") continue;
                         hasIdentifier = true;
-                        hasParameter |= parameterNames.contains(token.text) ||
-                                        fileEnumConstants.contains(token.text);
+                        if (!isScopedConstantAt(rhs, token.text)) {
+                            hasNonConstantIdent = true;
+                        }
                         if (rhs + 1 < rhsEnd && tokens[rhs + 1].text == "(") supported = false;
                     }
                     if (token.text.starts_with("$") || token.text == ";" ||
@@ -1591,14 +2136,22 @@ void checkFlipFlopAsyncResetCoverage(
                 if (!supported) {
                     for (const auto target : assignmentTargets)
                         coverage.try_emplace(tokens[target].text, false);
-                } else if (!hasIdentifier || hasParameter) {
+                } else if (!hasIdentifier || !hasNonConstantIdent) {
                     for (const auto target : assignmentTargets) coverage[tokens[target].text] = true;
                 } else {
-                    // Each non-parameter RHS identifier inserts only the first
+                    // Each non-constant RHS identifier inserts only the first
                     // absent target, then breaks. Do not eagerly seed every
                     // concat target: absent keys do not produce native reports.
                     for (auto rhs = op + 1; rhs < rhsEnd; ++rhs) {
                         if (tokens[rhs].kind != parser::HdlTokenKind::Identifier) continue;
+                        if (rhs + 2 < rhsEnd && tokens[rhs + 1].text == "::" &&
+                            tokens[rhs + 2].kind == parser::HdlTokenKind::Identifier) {
+                            const auto kind = lookupPackageSymbol(tokens[rhs].text, tokens[rhs + 2].text);
+                            rhs += 2;
+                            if (kind.has_value() && *kind == SvSymbolKind::Constant) continue;
+                        } else if (isScopedConstantAt(rhs, tokens[rhs].text)) {
+                            continue;
+                        }
                         for (const auto target : assignmentTargets) {
                             if (coverage.try_emplace(tokens[target].text, false).second) break;
                         }

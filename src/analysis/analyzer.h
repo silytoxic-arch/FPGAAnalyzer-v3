@@ -21,7 +21,7 @@
 #include <string_view>
 #include <vector>
 
-namespace fpga::parser { struct FrontendPreprocessorResult; }
+namespace fpga::parser { struct FrontendPreprocessorResult; struct VhdlProjectTypeContext; }
 
 namespace fpga::analysis {
 
@@ -284,7 +284,7 @@ private:
                       const parser::FrontendPreprocessorResult* frontend,
                       std::vector<parser::DesignUnitInfo>* sourceBoundStructure=nullptr,
                       std::size_t inputOrdinal=0,
-                      const std::map<std::string, std::int64_t>* externalVhdlConstants=nullptr) const;
+                      const parser::VhdlProjectTypeContext* externalVhdlTypeCtx=nullptr) const;
 
     AnalysisOptions options_;
 };

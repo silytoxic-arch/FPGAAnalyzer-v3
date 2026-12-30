@@ -1574,7 +1574,7 @@ AnalysisResult Analyzer::analyzeSourceImpl(const core::SourceFile& source,
                                            const parser::FrontendPreprocessorResult* frontend,
                                            std::vector<parser::DesignUnitInfo>* sourceBoundStructure,
                                            std::size_t inputOrdinal,
-                                           const std::map<std::string, std::int64_t>* externalVhdlConstants) const {
+                                           const parser::VhdlProjectTypeContext* externalVhdlTypeCtx) const {
     AnalysisResult result;
     result.severityOverrides = options_.severityOverrides;
     result.standardId = options_.standardId;
@@ -1699,7 +1699,7 @@ AnalysisResult Analyzer::analyzeSourceImpl(const core::SourceFile& source,
         });
     }
     const auto semanticIssues=modelAdmitted
-        ? parser::analyzeSemantics(*modelInput, externalVhdlConstants)
+        ? parser::analyzeSemantics(*modelInput, externalVhdlTypeCtx)
         : std::vector<parser::SemanticIssue>{};
     std::size_t semanticOccurrence{};
     for (const auto& issue : semanticIssues) {
@@ -1962,15 +1962,17 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         bool cacheHit{false};
         bool cacheMiss{false};
     };
-    const auto projectVhdlConstants = options_.countOnly
-        ? std::map<std::string, std::int64_t>{}
-        : parser::collectVhdlPackageIntConstants(sources);
-    const auto* projectVhdlConstantsPtr =
-        projectVhdlConstants.empty() ? nullptr : &projectVhdlConstants;
+    const auto projectVhdlTypeCtx = options_.countOnly
+        ? parser::VhdlProjectTypeContext{}
+        : parser::collectVhdlProjectTypeContext(sources);
+    const auto* projectVhdlTypeCtxPtr =
+        (projectVhdlTypeCtx.intConstants.empty() && projectVhdlTypeCtx.recordTypes.empty())
+            ? nullptr
+            : &projectVhdlTypeCtx;
     const auto tParseStart = Clock::now();
     const auto runOneFile = [&](std::size_t index, PerFileWork& slot) {
         const auto& source = sources[index];
-        const bool canCache = options_.enableIncrementalCache && !options_.countOnly && !projectVhdlConstantsPtr;
+        const bool canCache = options_.enableIncrementalCache && !options_.countOnly && !projectVhdlTypeCtxPtr;
         std::uint64_t cacheKey = 0;
         if (canCache) {
             cacheKey = computeFileCacheKey(source, options_, frontendViews[index], index);
@@ -1985,7 +1987,7 @@ AnalysisResult Analyzer::analyzeSources(const std::vector<core::SourceFile>& sou
         }
         if (options_.isCancelled()) return;
         slot.result = analyzeSourceImpl(source, false, frontendViews[index], &slot.bound, index,
-                                        projectVhdlConstantsPtr);
+                                        projectVhdlTypeCtxPtr);
         if (!options_.countOnly && source.language() == core::HdlLanguage::Vhdl) {
             slot.preprocessedVhdl.emplace(
                 parser::preprocess(source, {options_.includeDirectories, options_.defines}).source);
